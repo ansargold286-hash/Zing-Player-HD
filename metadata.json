@@ -1,0 +1,6 @@
+{
+  "name": "Zing Player",
+  "description": "HD video player with automatic 9:16 and 16:9 aspect detection, local and URL playback, brightness, speed, rotation, and subtitle controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
