@@ -2,14 +2,17 @@ package com.example.ui
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import kotlin.math.roundToInt
 import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -82,6 +85,7 @@ data class ZingUiState(
     val previousVolumeBeforeMute: Int = 75,
     val aspectMode: AspectMode = AspectMode.AUTO,
     val detectedPortrait: Boolean? = null,
+    val detectedAspectRatio: Float? = null,
     val isPreviewFallbackMode: Boolean = false,
     val playbackErrorMessage: String? = null,
     val toastMessage: String? = null,
@@ -91,6 +95,7 @@ data class ZingUiState(
     val isAudioOnlyMode: Boolean = false,
     val isQuickRowExpanded: Boolean = false,
     val showPlayerControls: Boolean = true,
+    val isSpeedBoostActive: Boolean = false,
     // GitHub Update states
     val availableUpdate: GitHubReleaseInfo? = null,
     val updatePopupVisible: Boolean = false,
@@ -103,6 +108,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     private val appContext = application.applicationContext
     private val prefsRepo = UserPreferencesRepository(appContext)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
 
@@ -116,6 +122,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var loadedPersistedMedia = false
     private var checkedAutoUpdate = false
     private var previewClockRemainderSec = 0f
+    private var speedBeforeBoost: Float? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -152,8 +159,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width > 0 && videoSize.height > 0) {
+                val effectiveWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).coerceAtLeast(1f)
+                val ratio = (effectiveWidth / videoSize.height.toFloat()).coerceIn(0.25f, 4.0f)
                 _uiState.update {
-                    it.copy(detectedPortrait = videoSize.height > videoSize.width)
+                    it.copy(
+                        detectedPortrait = ratio < 1f,
+                        detectedAspectRatio = ratio
+                    )
                 }
             }
         }
@@ -179,8 +191,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     init {
+        val initialVolPct = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
+        _uiState.update {
+            it.copy(
+                volumePercent = initialVolPct,
+                previousVolumeBeforeMute = if (initialVolPct > 0) initialVolPct else 75
+            )
+        }
         exoPlayer.addListener(playerListener)
-        exoPlayer.volume = 0.75f
+        exoPlayer.volume = if (initialVolPct == 0) 0f else 1.0f
         exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
 
         viewModelScope.launch {
@@ -534,18 +553,21 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun openVideo(video: VideoItem, startFromBeginning: Boolean = true) {
         previewClockRemainderSec = 0f
+        speedBeforeBoost = null
         _uiState.update {
             it.copy(
                 currentVideo = video,
                 currentPositionSec = 0L,
                 durationSec = video.durationSec.coerceAtLeast(1L),
                 detectedPortrait = null,
+                detectedAspectRatio = null,
                 liveCueText = null,
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
                 isBuffering = true,
                 rotationDegrees = 0,
-                showPlayerControls = true
+                showPlayerControls = true,
+                isSpeedBoostActive = false
             )
         }
         loadMediaInPlayer(video.mediaUrl, startFromBeginning)
@@ -594,7 +616,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             exoPlayer.seekTo(0L)
         }
         exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
-        exoPlayer.volume = _uiState.value.volumePercent / 100f
+        val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
+        exoPlayer.volume = if (liveVol == 0) 0f else 1.0f
         exoPlayer.repeatMode = _uiState.value.repeatMode
         exoPlayer.playWhenReady = true
     }
@@ -660,10 +683,46 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun seekBySeconds(deltaSec: Long) {
+        val state = _uiState.value
+        if (state.controlsLocked) return
+        val durSec = state.durationSec.coerceAtLeast(1L)
+        val targetSec = (state.currentPositionSec + deltaSec).coerceIn(0L, durSec)
+        if (!state.isPreviewFallbackMode) {
+            exoPlayer.seekTo(targetSec * 1000L)
+        }
+        _uiState.update { it.copy(currentPositionSec = targetSec) }
+    }
+
+    fun setTemporarySpeedBoost(active: Boolean) {
+        val state = _uiState.value
+        if (state.controlsLocked && active) return
+        if (active) {
+            if (speedBeforeBoost == null) {
+                speedBeforeBoost = state.playbackSpeed
+                exoPlayer.setPlaybackSpeed(2.0f)
+                _uiState.update { it.copy(playbackSpeed = 2.0f, isSpeedBoostActive = true) }
+            }
+        } else {
+            val restore = speedBeforeBoost ?: return
+            speedBeforeBoost = null
+            exoPlayer.setPlaybackSpeed(restore)
+            _uiState.update { it.copy(playbackSpeed = restore, isSpeedBoostActive = false) }
+        }
+    }
+
     fun toggleLock() {
         val newLocked = !_uiState.value.controlsLocked
+        if (newLocked) {
+            setTemporarySpeedBoost(false)
+        }
         _uiState.update { it.copy(controlsLocked = newLocked) }
         showToast(if (newLocked) "Controls Locked" else "Controls Unlocked")
+    }
+
+    fun setBrightnessPercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        _uiState.update { it.copy(brightnessPercent = clamped) }
     }
 
     fun cycleBrightness() {
@@ -686,10 +745,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     fun cycleSpeed() {
         val state = _uiState.value
         if (state.controlsLocked) return
+        speedBeforeBoost = null
         val idx = state.speedOptions.indexOf(state.playbackSpeed)
         val next = state.speedOptions[(idx + 1) % state.speedOptions.size]
         exoPlayer.setPlaybackSpeed(next)
-        _uiState.update { it.copy(playbackSpeed = next) }
+        _uiState.update { it.copy(playbackSpeed = next, isSpeedBoostActive = false) }
         showToast("Speed: ${next}x")
     }
 
@@ -715,7 +775,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val state = _uiState.value
         if (state.controlsLocked) return
         val next = !state.isHeadphoneMode
-        exoPlayer.volume = if (next) 1.0f else (state.volumePercent / 100f)
+        if (next && state.volumePercent < 80) {
+            setVolume(100)
+        }
         _uiState.update { it.copy(isHeadphoneMode = next) }
         showToast(if (next) "Headphone Audio Boost On" else "Headphone Audio Boost Off")
     }
@@ -808,15 +870,35 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         showToast("Aspect Ratio: ${next.label}")
     }
 
-    fun setVolume(percent: Int) {
-        val clamped = percent.coerceIn(0, 100)
-        exoPlayer.volume = clamped / 100f
+    fun readSystemVolumeFraction(): Float {
+        val am = audioManager ?: return (_uiState.value.volumePercent / 100f).coerceIn(0f, 1f)
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        return (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun setSystemVolumeFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val am = audioManager
+        if (am != null) {
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val targetStreamVol = (clamped * maxVol).roundToInt().coerceIn(0, maxVol)
+            runCatching {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
+            }
+        }
+        val percent = (clamped * 100f).roundToInt().coerceIn(0, 100)
+        exoPlayer.volume = if (percent == 0) 0f else 1.0f
         _uiState.update {
             it.copy(
-                volumePercent = clamped,
-                previousVolumeBeforeMute = if (clamped > 0) clamped else it.previousVolumeBeforeMute
+                volumePercent = percent,
+                previousVolumeBeforeMute = if (percent > 0) percent else it.previousVolumeBeforeMute
             )
         }
+    }
+
+    fun setVolume(percent: Int) {
+        setSystemVolumeFraction(percent.coerceIn(0, 100) / 100f)
     }
 
     fun toggleMute() {

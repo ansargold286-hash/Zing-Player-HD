@@ -7,7 +7,10 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -17,8 +20,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,7 +47,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -57,6 +68,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,12 +84,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,9 +104,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -114,16 +133,59 @@ import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.GoldHdLight
 import com.example.ui.theme.TextSlate
 import com.example.ui.theme.TextWhite
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val SkyBlueThumb = Color(0xFF54B6F9)
 private val PeriwinkleActive = Color(0xFF8199FF)
 private val CircleOverlayBg = Color(0x8A000000)
 
+private enum class TouchGestureMode {
+    UNDECIDED,
+    BRIGHTNESS,
+    VOLUME,
+    PINCH_ZOOM,
+    LONG_PRESS_SPEED,
+    IGNORED_DRAG
+}
+
+private sealed interface GestureHudState {
+    data class Brightness(val percent: Int) : GestureHudState
+    data class Volume(val percent: Int) : GestureHudState
+    data class Zoom(val percent: Int) : GestureHudState
+    data class SeekSkip(val deltaSec: Long, val isRightSide: Boolean) : GestureHudState
+}
+
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+private fun readCurrentWindowBrightness(activity: Activity?, context: Context): Float {
+    val winVal = activity?.window?.attributes?.screenBrightness ?: -1f
+    if (winVal >= 0f) return winVal.coerceIn(0.01f, 1.0f)
+    val sys = runCatching {
+        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+    }.getOrDefault(128)
+    return (sys / 255f).coerceIn(0.05f, 1.0f)
+}
+
+private fun applyWindowBrightness(activity: Activity?, fraction: Float) {
+    val window = activity?.window ?: return
+    val params = window.attributes
+    params.screenBrightness = fraction.coerceIn(0.01f, 1.0f)
+    window.attributes = params
+}
+
+private fun resetWindowBrightness(activity: Activity?) {
+    val window = activity?.window ?: return
+    val params = window.attributes
+    params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    window.attributes = params
 }
 
 @OptIn(UnstableApi::class)
@@ -139,10 +201,13 @@ fun PlayerScreen(
     onSeekStart: () -> Unit,
     onSeekPreview: (Long) -> Unit,
     onSeekFinish: () -> Unit,
+    onSeekBySeconds: (Long) -> Unit,
     onToggleLock: () -> Unit,
     onCycleBrightness: () -> Unit,
+    onBrightnessPercentChanged: (Int) -> Unit,
     onToggleSubtitles: () -> Unit,
     onCycleSpeed: () -> Unit,
+    onLongPressSpeedBoost: (Boolean) -> Unit,
     onCaptureFrame: () -> Unit,
     onToggleHeadphoneMode: () -> Unit,
     onToggleAudioOnlyMode: () -> Unit,
@@ -150,6 +215,8 @@ fun PlayerScreen(
     onToggleQuickRowExpanded: () -> Unit,
     onCycleAspectMode: () -> Unit,
     onVolumeChange: (Int) -> Unit,
+    onReadSystemVolumeFraction: () -> Float,
+    onSetSystemVolumeFraction: (Float) -> Unit,
     onToggleFavorite: () -> Unit,
     onRetryStream: () -> Unit,
     onShowToast: (String) -> Unit
@@ -157,8 +224,12 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val configuration = LocalConfiguration.current
+    val viewConfiguration = LocalViewConfiguration.current
+    val coroutineScope = rememberCoroutineScope()
 
     val handleBack = {
+        resetWindowBrightness(activity)
+        onLongPressSpeedBoost(false)
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         onBack()
     }
@@ -167,20 +238,36 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            resetWindowBrightness(activity)
+            onLongPressSpeedBoost(false)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        onPauseForBackground()
+        onLongPressSpeedBoost(false)
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
+        if (!inPip) {
+            onPauseForBackground()
+        }
     }
 
-    val isPortraitVideo = when (uiState.aspectMode) {
-        AspectMode.PORTRAIT_9_16 -> true
-        AspectMode.LANDSCAPE_16_9 -> false
-        AspectMode.FILL -> false
-        AspectMode.AUTO -> uiState.detectedPortrait ?: uiState.currentVideo.aspectHintPortrait
+    val stageAspectRatio: Float? = when (uiState.aspectMode) {
+        AspectMode.PORTRAIT_9_16 -> 9f / 16f
+        AspectMode.LANDSCAPE_16_9 -> 16f / 9f
+        AspectMode.FILL -> null
+        AspectMode.AUTO -> {
+            val detected = uiState.detectedAspectRatio
+            when {
+                detected != null && detected < 0.75f -> 9f / 16f
+                detected != null && detected >= 1.35f -> 16f / 9f
+                detected != null -> detected
+                uiState.detectedPortrait ?: uiState.currentVideo.aspectHintPortrait -> 9f / 16f
+                else -> 16f / 9f
+            }
+        }
     }
+    val isPortraitVideo = stageAspectRatio != null && stageAspectRatio < 1f
 
     val animatedRotation by animateFloatAsState(
         targetValue = uiState.rotationDegrees.toFloat(),
@@ -194,7 +281,36 @@ fun PlayerScreen(
         label = "videoScale"
     )
 
-    val brightnessDimAlpha = ((100 - uiState.brightnessPercent) / 100f) * 0.75f
+    var videoZoom by remember(uiState.currentVideo.id) { mutableFloatStateOf(1f) }
+    var videoPan by remember(uiState.currentVideo.id) { mutableStateOf(Offset.Zero) }
+    var activeGestureHud by remember { mutableStateOf<GestureHudState?>(null) }
+    var hudHideTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(hudHideTrigger) {
+        if (hudHideTrigger > 0) {
+            delay(900L)
+            activeGestureHud = null
+        }
+    }
+
+    val currentControlsLocked by rememberUpdatedState(uiState.controlsLocked)
+    val currentOnToggleControls by rememberUpdatedState(onToggleControlsVisibility)
+    val currentOnSeekBySeconds by rememberUpdatedState(onSeekBySeconds)
+    val currentOnLongPressSpeedBoost by rememberUpdatedState(onLongPressSpeedBoost)
+    val currentOnReadVolumeFraction by rememberUpdatedState(onReadSystemVolumeFraction)
+    val currentOnSetVolumeFraction by rememberUpdatedState(onSetSystemVolumeFraction)
+    val currentOnBrightnessPercentChanged by rememberUpdatedState(onBrightnessPercentChanged)
+
+    val handleCycleBrightness: () -> Unit = {
+        val opts = uiState.brightnessOptions
+        val idx = opts.indexOf(uiState.brightnessPercent)
+        val next = opts[(idx + 1) % opts.size]
+        applyWindowBrightness(activity, (next / 100f).coerceIn(0.01f, 1.0f))
+        onCycleBrightness()
+        activeGestureHud = GestureHudState.Brightness(next)
+        hudHideTrigger++
+    }
+
     val isFavorite = uiState.preferences.favoriteIds.contains(uiState.currentVideo.id)
 
     Box(
@@ -202,47 +318,189 @@ fun PlayerScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Full-bleed video stage (zero washed-out overlay)
+        // Full-bleed video stage with MX-style vertical swipe (brightness/volume), pinch-to-zoom, double-tap +/-10s, and 2X long-press
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(uiState.controlsLocked) {
-                    detectTapGestures(
-                        onTap = { onToggleControlsVisibility() },
-                        onDoubleTap = {
-                            if (!uiState.controlsLocked) {
-                                onTogglePlayPause()
+                .clipToBounds()
+                .pointerInput(uiState.currentVideo.id) {
+                    var lastTapTimeMs = 0L
+                    var lastTapX = 0f
+                    var singleTapJob: Job? = null
+
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val heightPx = size.height.toFloat().coerceAtLeast(1f)
+                        val touchSlop = viewConfiguration.touchSlop
+                        val downPos = firstDown.position
+                        val isRightHalf = downPos.x >= widthPx / 2f
+
+                        var mode = TouchGestureMode.UNDECIDED
+                        var totalDrag = Offset.Zero
+                        var currentBrightness = 0f
+                        var currentVolume = 0f
+                        var longPressActivated = false
+
+                        val longPressJob = if (!currentControlsLocked) {
+                            coroutineScope.launch {
+                                delay(viewConfiguration.longPressTimeoutMillis)
+                                if (mode == TouchGestureMode.UNDECIDED) {
+                                    mode = TouchGestureMode.LONG_PRESS_SPEED
+                                    longPressActivated = true
+                                    currentOnLongPressSpeedBoost(true)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount == 0) break
+
+                                if (pressedCount >= 2 && !currentControlsLocked) {
+                                    if (mode != TouchGestureMode.PINCH_ZOOM) {
+                                        longPressJob?.cancel()
+                                        if (longPressActivated) {
+                                            longPressActivated = false
+                                            currentOnLongPressSpeedBoost(false)
+                                        }
+                                        mode = TouchGestureMode.PINCH_ZOOM
+                                    }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    if (zoomChange != 1f || panChange != Offset.Zero) {
+                                        val newZoom = (videoZoom * zoomChange).coerceIn(0.4f, 5.0f)
+                                        videoZoom = newZoom
+                                        if (newZoom > 1.02f) {
+                                            val maxPanX = (widthPx * (newZoom - 1f)) / 2f
+                                            val maxPanY = (heightPx * (newZoom - 1f)) / 2f
+                                            videoPan = Offset(
+                                                x = (videoPan.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                                y = (videoPan.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                            )
+                                        } else {
+                                            videoPan = Offset.Zero
+                                        }
+                                        activeGestureHud = GestureHudState.Zoom((newZoom * 100f).roundToInt())
+                                    }
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    continue
+                                }
+
+                                if (mode == TouchGestureMode.PINCH_ZOOM) {
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    continue
+                                }
+
+                                val change = event.changes.firstOrNull { it.id == firstDown.id }
+                                    ?: event.changes.first()
+                                val delta = change.positionChange()
+                                totalDrag += delta
+
+                                if (mode == TouchGestureMode.UNDECIDED && !currentControlsLocked) {
+                                    if (totalDrag.getDistance() > touchSlop) {
+                                        longPressJob?.cancel()
+                                        if (abs(totalDrag.y) >= abs(totalDrag.x)) {
+                                            if (isRightHalf) {
+                                                mode = TouchGestureMode.VOLUME
+                                                currentVolume = currentOnReadVolumeFraction()
+                                            } else {
+                                                mode = TouchGestureMode.BRIGHTNESS
+                                                currentBrightness = readCurrentWindowBrightness(activity, context)
+                                            }
+                                        } else {
+                                            mode = TouchGestureMode.IGNORED_DRAG
+                                        }
+                                    }
+                                }
+
+                                when (mode) {
+                                    TouchGestureMode.BRIGHTNESS -> {
+                                        val fractionDelta = -delta.y / (heightPx * 0.65f)
+                                        currentBrightness = (currentBrightness + fractionDelta).coerceIn(0.01f, 1.0f)
+                                        applyWindowBrightness(activity, currentBrightness)
+                                        val pct = if (currentBrightness <= 0.015f) {
+                                            0
+                                        } else {
+                                            (currentBrightness * 100f).roundToInt().coerceIn(0, 100)
+                                        }
+                                        currentOnBrightnessPercentChanged(pct)
+                                        activeGestureHud = GestureHudState.Brightness(pct)
+                                        if (change.positionChanged()) change.consume()
+                                    }
+                                    TouchGestureMode.VOLUME -> {
+                                        val fractionDelta = -delta.y / (heightPx * 0.65f)
+                                        currentVolume = (currentVolume + fractionDelta).coerceIn(0f, 1f)
+                                        currentOnSetVolumeFraction(currentVolume)
+                                        val pct = (currentVolume * 100f).roundToInt().coerceIn(0, 100)
+                                        activeGestureHud = GestureHudState.Volume(pct)
+                                        if (change.positionChanged()) change.consume()
+                                    }
+                                    TouchGestureMode.LONG_PRESS_SPEED -> {
+                                        if (change.positionChanged()) change.consume()
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                        } finally {
+                            longPressJob?.cancel()
+                            if (longPressActivated) {
+                                longPressActivated = false
+                                currentOnLongPressSpeedBoost(false)
+                            }
+                            if (mode == TouchGestureMode.BRIGHTNESS ||
+                                mode == TouchGestureMode.VOLUME ||
+                                mode == TouchGestureMode.PINCH_ZOOM
+                            ) {
+                                hudHideTrigger++
                             }
                         }
-                    )
+
+                        if (mode == TouchGestureMode.UNDECIDED && totalDrag.getDistance() <= touchSlop) {
+                            if (currentControlsLocked) {
+                                currentOnToggleControls()
+                            } else {
+                                val now = SystemClock.uptimeMillis()
+                                val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
+                                val sameSide = isRightHalf == (lastTapX >= widthPx / 2f)
+                                if (now - lastTapTimeMs <= doubleTapTimeout && sameSide) {
+                                    singleTapJob?.cancel()
+                                    lastTapTimeMs = 0L
+                                    val skipSec = if (isRightHalf) 10L else -10L
+                                    currentOnSeekBySeconds(skipSec)
+                                    activeGestureHud = GestureHudState.SeekSkip(skipSec, isRightHalf)
+                                    hudHideTrigger++
+                                } else {
+                                    lastTapTimeMs = now
+                                    lastTapX = downPos.x
+                                    singleTapJob?.cancel()
+                                    singleTapJob = coroutineScope.launch {
+                                        delay(doubleTapTimeout)
+                                        currentOnToggleControls()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
             contentAlignment = Alignment.Center
         ) {
-            val stageModifier = when {
-                uiState.aspectMode == AspectMode.FILL -> Modifier.fillMaxSize()
-                isPortraitVideo -> {
-                    val targetW = maxHeight * (9f / 16f)
-                    if (targetW <= maxWidth) {
-                        Modifier
-                            .fillMaxHeight()
-                            .aspectRatio(9f / 16f)
-                    } else {
-                        Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(9f / 16f)
-                    }
-                }
-                else -> {
-                    val targetH = maxWidth * (9f / 16f)
-                    if (targetH <= maxHeight) {
-                        Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
-                    } else {
-                        Modifier
-                            .fillMaxHeight()
-                            .aspectRatio(16f / 9f)
-                    }
+            val stageModifier = if (stageAspectRatio == null) {
+                Modifier.fillMaxSize()
+            } else {
+                val targetW = maxHeight * stageAspectRatio
+                if (targetW <= maxWidth) {
+                    Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(stageAspectRatio)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(stageAspectRatio)
                 }
             }
 
@@ -250,8 +508,10 @@ fun PlayerScreen(
                 modifier = stageModifier
                     .graphicsLayer {
                         rotationZ = animatedRotation
-                        scaleX = animatedScale
-                        scaleY = animatedScale
+                        scaleX = animatedScale * videoZoom
+                        scaleY = animatedScale * videoZoom
+                        translationX = videoPan.x
+                        translationY = videoPan.y
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -276,14 +536,6 @@ fun PlayerScreen(
                 }
             }
 
-            if (brightnessDimAlpha > 0.01f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = brightnessDimAlpha))
-                )
-            }
-
             if (uiState.isBuffering) {
                 CircularProgressIndicator(
                     color = SkyBlueThumb,
@@ -291,6 +543,13 @@ fun PlayerScreen(
                 )
             }
         }
+
+        // MX-style Gesture Indicators (Brightness, Volume, Pinch Zoom, +/-10s Double-Tap, and 2X Long-Press)
+        GestureHudOverlay(
+            hudState = activeGestureHud,
+            isSpeedBoostActive = uiState.isSpeedBoostActive,
+            modifier = Modifier.fillMaxSize()
+        )
 
         // Subtle offline retry pill only when stream failed
         if (uiState.isPreviewFallbackMode && uiState.showPlayerControls && !uiState.controlsLocked) {
@@ -383,7 +642,7 @@ fun PlayerScreen(
                     },
                     onToggleFavorite = onToggleFavorite,
                     onCycleAspect = onCycleAspectMode,
-                    onCycleBrightness = onCycleBrightness
+                    onCycleBrightness = handleCycleBrightness
                 )
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -414,7 +673,7 @@ fun PlayerScreen(
                     },
                     onCycleRepeat = onCycleRepeatMode,
                     onToggleExpand = onToggleQuickRowExpanded,
-                    onCycleBrightness = onCycleBrightness,
+                    onCycleBrightness = handleCycleBrightness,
                     onCycleVolume = {
                         val nextVol = when {
                             uiState.volumePercent >= 100 -> 50
@@ -886,11 +1145,13 @@ private fun ReferenceBottomControls(
                 )
             )
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
     ) {
         // Timeline Row: Current Time | Progress Scrubber | Total Duration
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -932,92 +1193,280 @@ private fun ReferenceBottomControls(
 
         Spacer(modifier = Modifier.height(2.dp))
 
-        // Action Row: Lock (left) | Prev, Play/Pause, Next (center) | Aspect & PiP (right)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            IconButton(
-                onClick = onToggleLock,
-                modifier = Modifier.testTag("player_lock_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Lock,
-                    contentDescription = stringResource(R.string.cd_lock),
-                    tint = TextWhite,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
+        // Action Row: Lock (left) | Prev, Play/Pause, Next (exact horizontal center, larger) | Aspect & PiP (right)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isCompactWidth = maxWidth < 380.dp
+            val centerSpacing = if (isCompactWidth) 0.dp else 18.dp
+            val stepBtnSize = if (isCompactWidth) 48.dp else 54.dp
+            val stepIconSize = if (isCompactWidth) 33.dp else 36.dp
+            val playBtnSize = if (isCompactWidth) 52.dp else 60.dp
+            val playIconSize = if (isCompactWidth) 40.dp else 44.dp
 
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(26.dp)
-            ) {
-                IconButton(
-                    onClick = { onStepVideo(-1) },
-                    modifier = Modifier.testTag("player_prev_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipPrevious,
-                        contentDescription = stringResource(R.string.cd_previous),
-                        tint = TextWhite,
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier.testTag("player_bottom_play_button")
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(R.string.cd_play_pause),
-                        tint = TextWhite,
-                        modifier = Modifier.size(36.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = { onStepVideo(1) },
-                    modifier = Modifier.testTag("player_next_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipNext,
-                        contentDescription = stringResource(R.string.cd_next),
-                        tint = TextWhite,
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-            }
-
-            Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = onCycleAspectMode,
-                    modifier = Modifier.testTag("player_aspect_button")
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.AspectRatio,
-                        contentDescription = stringResource(R.string.cd_aspect),
-                        tint = TextWhite,
-                        modifier = Modifier.size(21.dp)
-                    )
+                    IconButton(
+                        onClick = onToggleLock,
+                        modifier = Modifier.testTag("player_lock_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Lock,
+                            contentDescription = stringResource(R.string.cd_lock),
+                            tint = TextWhite,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
-                IconButton(
-                    onClick = onEnterPip,
-                    modifier = Modifier.testTag("player_pip_button")
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(centerSpacing)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.PictureInPictureAlt,
-                        contentDescription = "Picture-in-Picture",
-                        tint = TextWhite,
-                        modifier = Modifier.size(21.dp)
-                    )
+                    IconButton(
+                        onClick = { onStepVideo(-1) },
+                        modifier = Modifier
+                            .size(stepBtnSize)
+                            .testTag("player_prev_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipPrevious,
+                            contentDescription = stringResource(R.string.cd_previous),
+                            tint = TextWhite,
+                            modifier = Modifier.size(stepIconSize)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onTogglePlayPause,
+                        modifier = Modifier
+                            .size(playBtnSize)
+                            .testTag("player_bottom_play_button")
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_play_pause),
+                            tint = TextWhite,
+                            modifier = Modifier.size(playIconSize)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { onStepVideo(1) },
+                        modifier = Modifier
+                            .size(stepBtnSize)
+                            .testTag("player_next_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = stringResource(R.string.cd_next),
+                            tint = TextWhite,
+                            modifier = Modifier.size(stepIconSize)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onCycleAspectMode,
+                            modifier = Modifier.testTag("player_aspect_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AspectRatio,
+                                contentDescription = stringResource(R.string.cd_aspect),
+                                tint = TextWhite,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onEnterPip,
+                            modifier = Modifier.testTag("player_pip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PictureInPictureAlt,
+                                contentDescription = "Picture-in-Picture",
+                                tint = TextWhite,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GestureHudOverlay(
+    hudState: GestureHudState?,
+    isSpeedBoostActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier) {
+        // 2X Long-Press Speed Indicator at top center while finger is held
+        AnimatedVisibility(
+            visible = isSpeedBoostActive,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xCC0D1021))
+                    .border(1.dp, SkyBlueThumb.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.FastForward,
+                    contentDescription = null,
+                    tint = SkyBlueThumb,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "2X Speed",
+                    color = TextWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Brightness / Volume / Zoom vertical or center capsule
+        when (hudState) {
+            is GestureHudState.Brightness -> {
+                VerticalLevelMeterPill(
+                    icon = Icons.Filled.WbSunny,
+                    percent = hudState.percent,
+                    accent = GoldHdLight,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            is GestureHudState.Volume -> {
+                VerticalLevelMeterPill(
+                    icon = if (hudState.percent == 0) {
+                        Icons.AutoMirrored.Filled.VolumeOff
+                    } else {
+                        Icons.AutoMirrored.Filled.VolumeUp
+                    },
+                    percent = hudState.percent,
+                    accent = SkyBlueThumb,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            is GestureHudState.Zoom -> {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xC80A0D1C))
+                        .border(1.dp, Color(0x4DFFFFFF), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ZoomIn,
+                        contentDescription = null,
+                        tint = SkyBlueThumb,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "${hudState.percent}%",
+                        color = TextWhite,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            is GestureHudState.SeekSkip -> {
+                Row(
+                    modifier = Modifier
+                        .align(if (hudState.isRightSide) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 32.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xBA0A0D1C))
+                        .border(1.dp, SkyBlueThumb.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (hudState.isRightSide) Icons.Filled.FastForward else Icons.Filled.FastRewind,
+                        contentDescription = null,
+                        tint = SkyBlueThumb,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = if (hudState.deltaSec > 0) "+${hudState.deltaSec}s" else "${hudState.deltaSec}s",
+                        color = TextWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            null -> Unit
+        }
+    }
+}
+
+@Composable
+private fun VerticalLevelMeterPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    percent: Int,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xCC0A0D1C))
+            .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(20.dp)
+        )
+        Box(
+            modifier = Modifier
+                .width(6.dp)
+                .height(92.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x40FFFFFF)),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight((percent / 100f).coerceIn(0f, 1f))
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(accent)
+            )
+        }
+        Text(
+            text = "$percent%",
+            color = TextWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
