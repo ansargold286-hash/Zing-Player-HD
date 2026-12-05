@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AspectMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.zingDataStore: DataStore<Preferences> by preferencesDataStore(name = "zing_player_prefs")
 
@@ -24,7 +25,9 @@ data class UserPreferences(
     val subtitlesDefaultOn: Boolean = false,
     val githubRepoSlug: String = GitHubUpdateChecker.DEFAULT_REPO_SLUG,
     val autoCheckUpdates: Boolean = true,
-    val hasPromptedMediaPermission: Boolean = false
+    val hasPromptedMediaPermission: Boolean = false,
+    val savedPositionsSec: Map<String, Long> = emptyMap(),
+    val shortsAutoScroll: Boolean = true
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -39,6 +42,8 @@ class UserPreferencesRepository(private val context: Context) {
         val GITHUB_REPO_SLUG = stringPreferencesKey("github_repo_slug")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val HAS_PROMPTED_MEDIA_PERMISSION = booleanPreferencesKey("has_prompted_media_permission")
+        val SAVED_POSITIONS_JSON = stringPreferencesKey("saved_positions_json")
+        val SHORTS_AUTO_SCROLL = booleanPreferencesKey("shorts_auto_scroll")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -54,6 +59,8 @@ class UserPreferencesRepository(private val context: Context) {
             ?: GitHubUpdateChecker.DEFAULT_REPO_SLUG
         val autoUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true
         val hasPromptedPerm = prefs[Keys.HAS_PROMPTED_MEDIA_PERMISSION] ?: false
+        val savedPositions = parseSavedPositions(prefs[Keys.SAVED_POSITIONS_JSON])
+        val shortsAutoScroll = prefs[Keys.SHORTS_AUTO_SCROLL] ?: true
 
         UserPreferences(
             favoriteIds = favorites,
@@ -64,8 +71,37 @@ class UserPreferencesRepository(private val context: Context) {
             subtitlesDefaultOn = ccDefault,
             githubRepoSlug = repoSlug,
             autoCheckUpdates = autoUpdates,
-            hasPromptedMediaPermission = hasPromptedPerm
+            hasPromptedMediaPermission = hasPromptedPerm,
+            savedPositionsSec = savedPositions,
+            shortsAutoScroll = shortsAutoScroll
         )
+    }
+
+    suspend fun saveVideoPosition(videoId: String, positionSec: Long) {
+        if (videoId.isBlank()) return
+        context.zingDataStore.edit { prefs ->
+            val map = parseSavedPositions(prefs[Keys.SAVED_POSITIONS_JSON]).toMutableMap()
+            if (positionSec <= 0L) {
+                map.remove(videoId)
+            } else {
+                map[videoId] = positionSec
+                if (map.size > 200) {
+                    val oldestKey = map.keys.firstOrNull()
+                    if (oldestKey != null) map.remove(oldestKey)
+                }
+            }
+            val json = JSONObject()
+            for ((k, v) in map) {
+                json.put(k, v)
+            }
+            prefs[Keys.SAVED_POSITIONS_JSON] = json.toString()
+        }
+    }
+
+    suspend fun setShortsAutoScroll(enabled: Boolean) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.SHORTS_AUTO_SCROLL] = enabled
+        }
     }
 
     suspend fun markMediaPermissionPrompted() {
@@ -124,5 +160,22 @@ class UserPreferencesRepository(private val context: Context) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.SUBTITLES_DEFAULT] = enabled
         }
+    }
+
+    private fun parseSavedPositions(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = LinkedHashMap<String, Long>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val sec = obj.optLong(key, 0L)
+                if (sec > 0L) {
+                    result[key] = sec
+                }
+            }
+            result
+        }.getOrElse { emptyMap() }
     }
 }

@@ -17,10 +17,12 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
+import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.theme.ZingPlayerTheme
 
 const val ROUTE_HOME = "home"
 const val ROUTE_PLAYER = "player"
+const val ROUTE_SHORTS = "shorts"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,14 +87,41 @@ class MainActivity : ComponentActivity() {
                             onToggleSearch = viewModel::toggleSearch,
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectBottomTab = viewModel::selectBottomTab,
+                            onOpenShorts = {
+                                viewModel.openShortsPlayer()
+                                navController.navigate(ROUTE_SHORTS) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onOpenHomeCategory = viewModel::openHomeCategory,
+                            onCloseHomeCategory = viewModel::closeHomeCategory,
                             onOpenFolder = viewModel::openFolder,
                             onCloseFolder = viewModel::closeFolder,
                             onOpenSettings = viewModel::openSettingsDialog,
                             onCloseSettings = viewModel::closeSettingsDialog,
+                            onOpenDownloader = viewModel::openDownloaderDialog,
+                            onCloseDownloader = viewModel::closeDownloaderDialog,
+                            onStartVideoDownload = viewModel::startVideoDownload,
+                            onConfirmResumePlayback = {
+                                if (viewModel.confirmResumePlayback() != null) {
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onCancelResumePlayback = {
+                                if (viewModel.cancelResumePlayback() != null) {
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onDismissResumePrompt = viewModel::dismissResumePrompt,
                             onOpenVideo = { video ->
-                                viewModel.openVideo(video)
-                                navController.navigate(ROUTE_PLAYER) {
-                                    launchSingleTop = true
+                                if (viewModel.requestOpenVideo(video)) {
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
                                 }
                             },
                             onToggleFavorite = viewModel::toggleFavorite,
@@ -106,6 +135,30 @@ class MainActivity : ComponentActivity() {
                             onCheckForUpdates = { slug -> viewModel.checkForGitHubUpdate(slug, silent = false) },
                             onStartUpdateDownload = viewModel::startUpdateDownload,
                             onDismissUpdatePopup = viewModel::dismissUpdatePopup,
+                            onShowToast = viewModel::showToast
+                        )
+                    }
+
+                    composable(ROUTE_SHORTS) {
+                        ShortsPlayerScreen(
+                            player = viewModel.exoPlayer,
+                            uiState = uiState,
+                            playbackProgressFlow = viewModel.playbackProgress,
+                            onBack = {
+                                viewModel.closeShortsPlayer()
+                                navController.popBackStack()
+                            },
+                            onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                            onAppForegrounded = viewModel::onPlayerForegrounded,
+                            onSelectShortPage = viewModel::selectShortPage,
+                            onTogglePlayPause = viewModel::togglePlayPause,
+                            onSeekStart = viewModel::onSeekStarted,
+                            onSeekPreview = viewModel::onSeekPreview,
+                            onSeekFinish = viewModel::onSeekFinished,
+                            onToggleAutoScroll = viewModel::toggleShortsAutoScroll,
+                            onToggleAudio = viewModel::toggleShortsAudio,
+                            onToggleHdMode = viewModel::toggleShortsHdMode,
+                            onCycleSpeed = viewModel::cycleSpeed,
                             onShowToast = viewModel::showToast
                         )
                     }

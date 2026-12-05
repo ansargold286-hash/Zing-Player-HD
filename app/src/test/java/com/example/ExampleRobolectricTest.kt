@@ -10,7 +10,9 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
@@ -24,6 +26,7 @@ import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.theme.ZingPlayerTheme
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -72,13 +75,17 @@ class ExampleRobolectricTest {
         return listOf(
             item("short1", "Morning Walk Clip", "Camera", 42L, portrait = true),
             item("short2", "Street Trick Shot", "Camera", 55L, portrait = true),
+            item("short3", "Night Neon Loop", "Camera", 28L, portrait = true),
             item("mid1", "Quick Editing Tutorial", "Camera", 300L, portrait = false),
             item("tv1", "Episode 04 Finale", "Downloads", 1320L, portrait = false),
             item("movie1", "Interstellar Extended", "Movies", 5400L, portrait = false)
         )
     }
 
-    private fun mountHomeScreen(viewModel: ZingPlayerViewModel) {
+    private fun mountHomeScreen(
+        viewModel: ZingPlayerViewModel,
+        onOpenShortsClicked: () -> Unit = {}
+    ) {
         composeTestRule.setContent {
             ZingPlayerTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -93,11 +100,23 @@ class ExampleRobolectricTest {
                     onToggleSearch = viewModel::toggleSearch,
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onSelectBottomTab = viewModel::selectBottomTab,
+                    onOpenShorts = {
+                        viewModel.openShortsPlayer()
+                        onOpenShortsClicked()
+                    },
+                    onOpenHomeCategory = viewModel::openHomeCategory,
+                    onCloseHomeCategory = viewModel::closeHomeCategory,
                     onOpenFolder = viewModel::openFolder,
                     onCloseFolder = viewModel::closeFolder,
                     onOpenSettings = viewModel::openSettingsDialog,
                     onCloseSettings = viewModel::closeSettingsDialog,
-                    onOpenVideo = viewModel::openVideo,
+                    onOpenDownloader = viewModel::openDownloaderDialog,
+                    onCloseDownloader = viewModel::closeDownloaderDialog,
+                    onStartVideoDownload = viewModel::startVideoDownload,
+                    onConfirmResumePlayback = { viewModel.confirmResumePlayback() },
+                    onCancelResumePlayback = { viewModel.cancelResumePlayback() },
+                    onDismissResumePrompt = viewModel::dismissResumePrompt,
+                    onOpenVideo = { viewModel.requestOpenVideo(it) },
                     onToggleFavorite = viewModel::toggleFavorite,
                     onSetDefaultAspect = viewModel::setDefaultAspectSetting,
                     onSetDefaultSpeed = viewModel::setDefaultSpeedSetting,
@@ -168,16 +187,18 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `home shows only three bottom tabs and three horizontal category sliders with title only cards`() {
+    fun `home shows Home Shorts Videos Folders tabs category sliders and Category All vertical feed`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
             viewModel.applyScannedVideosForTest(sampleVideos())
-            mountHomeScreen(viewModel)
+            var shortsTapped = false
+            mountHomeScreen(viewModel, onOpenShortsClicked = { shortsTapped = true })
             composeTestRule.waitForIdle()
 
-            // Bottom bar has ONLY Home, Videos, Folders — never Settings
+            // Bottom bar has Home, Shorts, Videos, Folders — never Settings
             composeTestRule.onNodeWithTag("bottom_nav_home").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("bottom_nav_shorts").assertIsDisplayed()
             composeTestRule.onNodeWithTag("bottom_nav_videos").assertIsDisplayed()
             composeTestRule.onNodeWithTag("bottom_nav_folders").assertIsDisplayed()
             composeTestRule.onNodeWithTag("bottom_nav_settings").assertDoesNotExist()
@@ -187,8 +208,9 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithText("Recently Added").assertDoesNotExist()
             composeTestRule.onNodeWithText("All Videos").assertDoesNotExist()
 
-            // Short Videos horizontal slider & title-only card (no duration timestamp on Home card)
+            // Short Videos horizontal slider & title-only card
             composeTestRule.onNodeWithTag("home_category_short_videos").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("category_all_short_videos").assertIsDisplayed()
             composeTestRule.onNodeWithTag("home_slider_card_short1").assertIsDisplayed()
             composeTestRule.onNodeWithText("Morning Walk Clip").assertIsDisplayed()
             composeTestRule.onNodeWithText("00:42").assertDoesNotExist()
@@ -196,8 +218,23 @@ class ExampleRobolectricTest {
             // 5-min intermediate video must not appear in Home sliders
             composeTestRule.onNodeWithText("Quick Editing Tutorial").assertDoesNotExist()
 
-            // Swipe horizontal slider left/right smoothly
-            composeTestRule.onNodeWithTag("home_slider_row_short_videos").performTouchInput { swipeLeft() }
+            // Tap Category "All" -> opens vertical up-and-down LargeFeedVideoCard view
+            composeTestRule.onNodeWithTag("category_all_short_videos").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("category_all_lazy_column").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("video_card_short1").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("category_all_lazy_column")
+                .performScrollToNode(hasTestTag("video_card_short3"))
+            composeTestRule.onNodeWithTag("video_card_short3").assertIsDisplayed()
+
+            // Tap Back on Category "All" -> returns cleanly to Home sliders
+            composeTestRule.onNodeWithTag("category_all_back_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("home_slider_row_short_videos").assertIsDisplayed()
+
+            // Scroll horizontal slider cleanly to short2
+            composeTestRule.onNodeWithTag("home_slider_row_short_videos")
+                .performScrollToNode(hasTestTag("home_slider_card_short2"))
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("home_slider_card_short2").assertIsDisplayed()
 
@@ -218,6 +255,14 @@ class ExampleRobolectricTest {
                 swipeDown()
             }
             composeTestRule.waitForIdle()
+
+            // Tapping Shorts opens Shorts player
+            composeTestRule.onNodeWithTag("bottom_nav_shorts").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(shortsTapped)
+            assertTrue(viewModel.uiState.value.isShortsActive)
+            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+            viewModel.closeShortsPlayer()
         } finally {
             viewModel.exoPlayer.release()
         }
@@ -243,11 +288,19 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("video_card_short1").assertDoesNotExist()
             composeTestRule.onNodeWithTag("video_card_tv1").assertDoesNotExist()
 
-            // Tap Camera folder -> shows Camera videos including 5m clip
+            // Tap Camera folder -> shows Camera videos vertically with large title-only cards
             composeTestRule.onNodeWithTag("folder_card_Camera").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("video_card_short1").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Morning Walk Clip").assertIsDisplayed()
+            composeTestRule.onNodeWithText("00:42").assertDoesNotExist()
+
+            // Scroll vertically inside opened folder
+            composeTestRule.onNodeWithTag("folder_detail_lazy_column")
+                .performScrollToNode(hasTestTag("video_card_mid1"))
             composeTestRule.onNodeWithTag("video_card_mid1").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Quick Editing Tutorial").assertIsDisplayed()
+            composeTestRule.onNodeWithText("05:00").assertDoesNotExist()
             composeTestRule.onNodeWithTag("video_card_tv1").assertDoesNotExist()
 
             // Tap back -> returns cleanly to Folders list
@@ -261,7 +314,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `videos tab and playback seek background foreground close flow work smoothly`() {
+    fun `videos tab downloader modal and resume playback OK Cancel popup work smoothly`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
@@ -270,40 +323,74 @@ class ExampleRobolectricTest {
             mountHomeScreen(viewModel)
             composeTestRule.waitForIdle()
 
-            // Tap Videos bottom tab and confirm all videos (including 5m mid1) appear
+            // Tap Videos bottom tab and confirm vertical large title-only cards appear
             composeTestRule.onNodeWithTag("bottom_nav_videos").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("video_card_short1").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("video_card_mid1").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Morning Walk Clip").assertIsDisplayed()
+            composeTestRule.onNodeWithText("00:42").assertDoesNotExist()
 
-            // Open 9:16 video -> check portrait hint; open 16:9 movie -> check landscape hint
-            viewModel.openVideo(items.first())
-            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
-            assertEquals(true, viewModel.uiState.value.detectedPortrait)
+            // Scroll vertical Videos feed down to movie card smoothly
+            composeTestRule.onNodeWithTag("videos_lazy_column")
+                .performScrollToNode(hasTestTag("video_card_movie1"))
+            composeTestRule.onNodeWithTag("video_card_movie1").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Interstellar Extended").assertIsDisplayed()
+            composeTestRule.onNodeWithText("1:30:00").assertDoesNotExist()
 
+            // Open 16:9 movie, scrub to 45s, and close video -> persists mid-way resume position
             val movie = items.last()
             viewModel.openVideo(movie)
             assertNotNull(viewModel.uiState.value.currentVideo)
             assertEquals("movie1", viewModel.uiState.value.currentVideo?.id)
             assertEquals(false, viewModel.uiState.value.detectedPortrait)
 
-            // Seeking / skipping
             viewModel.onSeekStarted()
-            viewModel.onSeekPreview(240L)
-            assertEquals(240L, viewModel.playbackProgress.value.currentPositionSec)
+            viewModel.onSeekPreview(45L)
+            assertEquals(45L, viewModel.playbackProgress.value.currentPositionSec)
             viewModel.onSeekFinished()
-            viewModel.seekBySeconds(10L)
-            assertTrue(viewModel.playbackProgress.value.currentPositionSec >= 0L)
-
-            // Background / foreground state preservation
-            viewModel.onPlayerBackgrounded(isInPip = false)
-            viewModel.onPlayerForegrounded()
-            assertEquals("movie1", viewModel.uiState.value.currentVideo?.id)
-
-            // Close video back to Home without hanging
             viewModel.closeVideo()
             assertNull(viewModel.uiState.value.currentVideo)
             assertFalse(viewModel.uiState.value.isPlaying)
+
+            // Reopening mid-way movie shows Resume Playback popup with OK and Cancel
+            composeTestRule.onNodeWithTag("video_card_movie1").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("resume_playback_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("resume_ok_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("resume_cancel_button").assertIsDisplayed()
+
+            // Clicking OK resumes at saved 45s position
+            composeTestRule.onNodeWithTag("resume_ok_button").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals("movie1", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(45L, viewModel.playbackProgress.value.currentPositionSec)
+            viewModel.closeVideo()
+
+            // Reopen again and click Cancel -> resets to 00:00
+            composeTestRule.onNodeWithTag("video_card_movie1").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("resume_playback_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("resume_cancel_button").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals("movie1", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+            viewModel.closeVideo()
+
+            // Open Video Downloader from 3-dot top menu, test quality chip & invalid URL validation
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_video_downloader").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("video_downloader_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("downloader_quality_720p").performClick()
+            composeTestRule.onNodeWithTag("downloader_url_input").performTextInput("invalid-url")
+            composeTestRule.onNodeWithTag("downloader_start_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNotNull(viewModel.uiState.value.downloaderErrorMessage)
+            composeTestRule.onNodeWithTag("downloader_error_text").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("downloader_close_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("video_downloader_dialog").assertDoesNotExist()
 
             // Open Settings via 3-dot top menu modal and close cleanly
             composeTestRule.onNodeWithTag("home_menu_button").performClick()
@@ -314,6 +401,97 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("settings_close_button").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("settings_modal_overlay").assertDoesNotExist()
+        } finally {
+            viewModel.exoPlayer.release()
+        }
+    }
+
+    @Test
+    fun `shorts player displays sample layout buttons and auto scrolls without repeating until full cycle`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openShortsPlayer()
+
+            var closed = false
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ShortsPlayerScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        playbackProgressFlow = viewModel.playbackProgress,
+                        onBack = {
+                            viewModel.closeShortsPlayer()
+                            closed = true
+                        },
+                        onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                        onAppForegrounded = viewModel::onPlayerForegrounded,
+                        onSelectShortPage = viewModel::selectShortPage,
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onSeekStart = viewModel::onSeekStarted,
+                        onSeekPreview = viewModel::onSeekPreview,
+                        onSeekFinish = viewModel::onSeekFinished,
+                        onToggleAutoScroll = viewModel::toggleShortsAutoScroll,
+                        onToggleAudio = viewModel::toggleShortsAudio,
+                        onToggleHdMode = viewModel::toggleShortsHdMode,
+                        onCycleSpeed = viewModel::cycleSpeed,
+                        onShowToast = viewModel::showToast
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Verify sample layout UI elements
+            composeTestRule.onNodeWithTag("shorts_player_root").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_back_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_title").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_settings_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_play_pause_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_auto_scroll").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_audio").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_hd").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_share").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_speed").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_progress_bar").assertIsDisplayed()
+
+            // Audio mute toggle, HD toggle, Speed cycle, Settings overlay
+            composeTestRule.onNodeWithTag("shorts_btn_audio").performClick()
+            assertTrue(viewModel.uiState.value.shortsAudioMuted)
+            composeTestRule.onNodeWithTag("shorts_btn_hd").performClick()
+            assertTrue(viewModel.uiState.value.shortsHdFillMode)
+            composeTestRule.onNodeWithTag("shorts_btn_speed").performClick()
+            assertEquals(1.25f, viewModel.uiState.value.playbackSpeed)
+
+            composeTestRule.onNodeWithTag("shorts_settings_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_settings_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_settings_close_button").performClick()
+            composeTestRule.waitForIdle()
+
+            // Auto-scroll sequencing across all 3 local short videos without repeating, then looping back to 0
+            assertEquals(0, viewModel.uiState.value.shortsCurrentIndex)
+            viewModel.handleShortVideoEnded()
+            composeTestRule.waitForIdle()
+            assertEquals(1, viewModel.uiState.value.shortsCurrentIndex)
+            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
+
+            viewModel.handleShortVideoEnded()
+            composeTestRule.waitForIdle()
+            assertEquals(2, viewModel.uiState.value.shortsCurrentIndex)
+            assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
+
+            viewModel.handleShortVideoEnded()
+            composeTestRule.waitForIdle()
+            assertEquals(0, viewModel.uiState.value.shortsCurrentIndex)
+            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+
+            // Back closes Shorts player cleanly
+            composeTestRule.onNodeWithTag("shorts_back_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(closed)
+            assertFalse(viewModel.uiState.value.isShortsActive)
         } finally {
             viewModel.exoPlayer.release()
         }

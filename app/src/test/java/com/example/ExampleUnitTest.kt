@@ -1,11 +1,16 @@
 package com.example
 
 import com.example.data.GitHubUpdateChecker
+import com.example.data.VideoDownloadManager
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
+import com.example.model.ProceduralScene
+import com.example.model.ThumbnailSource
+import com.example.model.VideoItem
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
+import com.example.model.nextNonRepeatingShortIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -30,9 +35,9 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun bottomNavigationTabsContainOnlyHomeVideosFolders() {
+    fun bottomNavigationTabsContainHomeShortsVideosFoldersOnly() {
         val labels = BottomNavTab.entries.map { it.label }
-        assertEquals(listOf("Home", "Videos", "Folders"), labels)
+        assertEquals(listOf("Home", "Shorts", "Videos", "Folders"), labels)
         assertFalse(labels.contains("Settings"))
     }
 
@@ -58,6 +63,76 @@ class ExampleUnitTest {
 
         assertEquals(HomeVideoCategory.MOVIES, classifyHomeVideoCategory(3600L))
         assertEquals(HomeVideoCategory.MOVIES, classifyHomeVideoCategory(5400L))
+    }
+
+    @Test
+    fun nextNonRepeatingShortIndexPlaysEveryVideoOnceBeforeRestarting() {
+        fun short(id: String) = VideoItem(
+            id = id,
+            title = id,
+            folderName = "Shorts",
+            isRecent = true,
+            durationSec = 25L,
+            durationText = "00:25",
+            aspectHintPortrait = true,
+            mediaUrl = "content://media/$id",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = id,
+            isDeviceVideo = true,
+            hasKnownDuration = true
+        )
+
+        val shorts = listOf(short("s1"), short("s2"), short("s3"))
+
+        val step1 = nextNonRepeatingShortIndex(shorts, currentIndex = 0, playedInCycleIds = emptySet())!!
+        assertEquals(1, step1.nextIndex)
+        assertFalse(step1.restartedCycle)
+        assertEquals(setOf("s1"), step1.updatedPlayedIds)
+
+        val step2 = nextNonRepeatingShortIndex(shorts, currentIndex = 1, playedInCycleIds = step1.updatedPlayedIds)!!
+        assertEquals(2, step2.nextIndex)
+        assertFalse(step2.restartedCycle)
+        assertEquals(setOf("s1", "s2"), step2.updatedPlayedIds)
+
+        val step3 = nextNonRepeatingShortIndex(shorts, currentIndex = 2, playedInCycleIds = step2.updatedPlayedIds)!!
+        assertEquals(0, step3.nextIndex)
+        assertTrue(step3.restartedCycle)
+        assertEquals(emptySet<String>(), step3.updatedPlayedIds)
+
+        // Starting from last item plays 0 then 1 before restarting back to 0
+        val midStep1 = nextNonRepeatingShortIndex(shorts, currentIndex = 2, playedInCycleIds = setOf("s3"))!!
+        assertEquals(0, midStep1.nextIndex)
+        assertFalse(midStep1.restartedCycle)
+
+        // Single-item short list stays on index 0 cleanly
+        val singleStep = nextNonRepeatingShortIndex(listOf(short("only")), currentIndex = 0, playedInCycleIds = setOf("only"))!!
+        assertEquals(0, singleStep.nextIndex)
+        assertTrue(singleStep.restartedCycle)
+    }
+
+    @Test
+    fun videoDownloaderUrlValidationAndHtmlExtractorWork() {
+        assertTrue(VideoDownloadManager.isValidHttpUrl("https://example.com/video.mp4"))
+        assertTrue(VideoDownloadManager.isValidHttpUrl("http://cdn.example.org/watch?v=1"))
+        assertFalse(VideoDownloadManager.isValidHttpUrl(""))
+        assertFalse(VideoDownloadManager.isValidHttpUrl("ftp://example.com/a.mp4"))
+        assertFalse(VideoDownloadManager.isValidHttpUrl("not a url"))
+
+        val htmlWithOgVideo = """
+            <html><head>
+            <meta property="og:video:secure_url" content="https://cdn.example.com/clip.mp4?hd=1"/>
+            </head></html>
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.com/clip.mp4?hd=1",
+            VideoDownloadManager.extractVideoUrlFromHtml(htmlWithOgVideo)
+        )
+
+        val htmlWithJsonPlayAddr = """{"playAddr":"https:\/\/media.example.net\/stream\/short.mp4"}"""
+        assertEquals(
+            "https://media.example.net/stream/short.mp4",
+            VideoDownloadManager.extractVideoUrlFromHtml(htmlWithJsonPlayAddr)
+        )
     }
 
     @Test

@@ -8,8 +8,10 @@
     <string name="section_tv_shows">TV Shows</string>
     <string name="section_movies">Movies</string>
     <string name="nav_home">Home</string>
+    <string name="nav_shorts">Shorts</string>
     <string name="nav_videos">Videos</string>
     <string name="nav_folders">Folders</string>
+    <string name="title_short_video">Short Video</string>
     <string name="cd_back">Back to Home</string>
     <string name="cd_search">Search videos</string>
     <string name="cd_menu">More options</string>

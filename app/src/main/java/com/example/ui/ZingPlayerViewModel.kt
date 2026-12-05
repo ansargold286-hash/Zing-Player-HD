@@ -36,12 +36,15 @@ import com.example.data.UpdateCheckResult
 import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
+import com.example.data.VideoDownloadManager
+import com.example.data.VideoDownloadOutcome
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
 import com.example.model.MediaAccessState
 import com.example.model.VideoItem
 import com.example.model.classifyHomeVideoCategory
+import com.example.model.nextNonRepeatingShortIndex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -84,7 +87,14 @@ data class ZingUiState(
     val folderGroups: List<FolderGroup> = emptyList(),
     val activeBottomTab: BottomNavTab = BottomNavTab.HOME,
     val selectedFolderName: String? = null,
+    val selectedHomeCategory: HomeVideoCategory? = null,
     val showSettingsDialog: Boolean = false,
+    val showDownloaderDialog: Boolean = false,
+    val downloaderProgress: Int? = null,
+    val downloaderStatusMessage: String? = null,
+    val downloaderErrorMessage: String? = null,
+    val resumePromptVideo: VideoItem? = null,
+    val resumePromptPositionSec: Long = 0L,
     val mediaAccessState: MediaAccessState = MediaAccessState.NOT_GRANTED,
     val isScanningDeviceMedia: Boolean = false,
     val cacheInitialized: Boolean = false,
@@ -93,6 +103,14 @@ data class ZingUiState(
     val searchQuery: String = "",
     val preferences: UserPreferences = UserPreferences(),
     val currentVideo: VideoItem? = null,
+    val isShortsActive: Boolean = false,
+    val shortsCurrentIndex: Int = 0,
+    val shortsTargetPage: Int = 0,
+    val shortsScrollTrigger: Int = 0,
+    val shortsPlayedInCycleIds: Set<String> = emptySet(),
+    val shortsAutoScroll: Boolean = true,
+    val shortsAudioMuted: Boolean = false,
+    val shortsHdFillMode: Boolean = false,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val speedOptions: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f),
@@ -147,6 +165,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var scanJob: Job? = null
     private var filterJob: Job? = null
     private var seekDebounceJob: Job? = null
+    private var downloadJob: Job? = null
 
     private var isScrubbing: Boolean = false
     private var pendingSeekTargetMs: Long? = null
@@ -154,6 +173,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var hasInitializedLibrary = false
     private var lastUpdateCheckElapsedMs = 0L
     private var lastMediaSyncElapsedMs = 0L
+    private var lastSavedPosElapsedMs = 0L
     private var speedBeforeBoost: Float? = null
     private var shouldResumeOnForeground: Boolean = false
     private var skipDeviceSyncForTest: Boolean = false
@@ -177,7 +197,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 _playbackProgress.update { it.copy(durationSec = realDurationSec) }
             }
             if (playbackState == Player.STATE_ENDED && !_uiState.value.isPreviewFallbackMode) {
-                if (_uiState.value.repeatMode == Player.REPEAT_MODE_OFF) {
+                if (_uiState.value.isShortsActive) {
+                    handleShortVideoEnded()
+                } else if (_uiState.value.repeatMode == Player.REPEAT_MODE_OFF) {
+                    _uiState.value.currentVideo?.let { finished ->
+                        persistVideoPosition(finished.id, 0L)
+                    }
                     if (_uiState.value.preferences.autoPlayNext) {
                         stepVideo(1)
                     } else {
@@ -249,7 +274,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             prefsLoaded = true,
                             aspectMode = prefs.defaultAspectMode,
                             playbackSpeed = prefs.defaultPlaybackSpeed,
-                            subtitlesEnabled = prefs.subtitlesDefaultOn
+                            subtitlesEnabled = prefs.subtitlesDefaultOn,
+                            shortsAutoScroll = prefs.shortsAutoScroll
                         )
                     } else {
                         state.copy(preferences = prefs, prefsLoaded = true)
@@ -753,6 +779,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             durationSec = durSec
                         )
                     }
+                    val now = SystemClock.elapsedRealtime()
+                    if (!state.isShortsActive && exoPlayer.isPlaying && (now - lastSavedPosElapsedMs) >= 3000L) {
+                        lastSavedPosElapsedMs = now
+                        persistVideoPosition(state.currentVideo.id, clampedPos)
+                    }
                 }
             }
         }
@@ -788,8 +819,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectBottomTab(tab: BottomNavTab) {
+        if (tab == BottomNavTab.SHORTS) return
         _uiState.update { state ->
             when {
+                tab == BottomNavTab.HOME &&
+                    state.activeBottomTab == BottomNavTab.HOME &&
+                    state.selectedHomeCategory != null -> {
+                    state.copy(selectedHomeCategory = null)
+                }
                 tab == BottomNavTab.FOLDERS &&
                     state.activeBottomTab == BottomNavTab.FOLDERS &&
                     state.selectedFolderName != null -> {
@@ -799,6 +836,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 else -> state
             }
         }
+    }
+
+    fun openHomeCategory(category: HomeVideoCategory) {
+        _uiState.update { it.copy(selectedHomeCategory = category) }
+    }
+
+    fun closeHomeCategory() {
+        _uiState.update { it.copy(selectedHomeCategory = null) }
     }
 
     fun openFolder(folderName: String) {
@@ -817,19 +862,164 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(showSettingsDialog = false) }
     }
 
-    fun openVideo(video: VideoItem, startFromBeginning: Boolean = true) {
+    fun openDownloaderDialog() {
+        _uiState.update {
+            it.copy(
+                showDownloaderDialog = true,
+                downloaderErrorMessage = null
+            )
+        }
+    }
+
+    fun closeDownloaderDialog() {
+        _uiState.update {
+            it.copy(
+                showDownloaderDialog = false,
+                downloaderErrorMessage = null
+            )
+        }
+    }
+
+    fun startVideoDownload(url: String, qualityLabel: String) {
+        if (downloadJob?.isActive == true) return
+        val trimmed = url.trim()
+        if (!VideoDownloadManager.isValidHttpUrl(trimmed)) {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = null,
+                    downloaderStatusMessage = null,
+                    downloaderErrorMessage = "Please enter a valid video URL starting with https:// or http://"
+                )
+            }
+            return
+        }
+        downloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = 0,
+                    downloaderErrorMessage = null,
+                    downloaderStatusMessage = "Connecting..."
+                )
+            }
+            when (val outcome = VideoDownloadManager.downloadVideo(
+                context = appContext,
+                rawUrl = trimmed,
+                qualityLabel = qualityLabel,
+                onProgress = { pct ->
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = pct,
+                            downloaderStatusMessage = "Downloading ($qualityLabel)... $pct%"
+                        )
+                    }
+                }
+            )) {
+                is VideoDownloadOutcome.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = null,
+                            downloaderErrorMessage = null,
+                            downloaderStatusMessage = "Saved: ${outcome.savedDisplayName}"
+                        )
+                    }
+                    showToast("Downloaded ${outcome.savedDisplayName}")
+                    if (hasMediaPermission()) {
+                        refreshDeviceVideosInBackground(
+                            showSpinner = false,
+                            showFeedbackToast = false,
+                            forceScan = true
+                        )
+                    }
+                }
+                is VideoDownloadOutcome.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = null,
+                            downloaderStatusMessage = null,
+                            downloaderErrorMessage = outcome.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistVideoPosition(videoId: String, positionSec: Long) {
+        val safeSec = positionSec.coerceAtLeast(0L)
+        _uiState.update { state ->
+            val updatedMap = state.preferences.savedPositionsSec.toMutableMap()
+            if (safeSec <= 0L) {
+                updatedMap.remove(videoId)
+            } else {
+                updatedMap[videoId] = safeSec
+            }
+            state.copy(preferences = state.preferences.copy(savedPositionsSec = updatedMap))
+        }
+        viewModelScope.launch {
+            prefsRepo.saveVideoPosition(videoId, safeSec)
+        }
+    }
+
+    /**
+     * Checks if [video] has a saved mid-way playback position. If yes, triggers the Resume Playback
+     * popup ("OK" / "Cancel") and returns false; otherwise opens playback immediately and returns true.
+     */
+    fun requestOpenVideo(video: VideoItem): Boolean {
+        val savedSec = _uiState.value.preferences.savedPositionsSec[video.id] ?: 0L
+        val maxThreshold = if (video.durationSec > 6L) video.durationSec - 3L else Long.MAX_VALUE
+        return if (savedSec >= 5L && savedSec < maxThreshold) {
+            _uiState.update {
+                it.copy(
+                    resumePromptVideo = video,
+                    resumePromptPositionSec = savedSec
+                )
+            }
+            false
+        } else {
+            openVideo(video, startFromBeginning = true, startPositionSec = 0L)
+            true
+        }
+    }
+
+    fun confirmResumePlayback(): VideoItem? {
+        val video = _uiState.value.resumePromptVideo ?: return null
+        val savedSec = _uiState.value.resumePromptPositionSec
+        _uiState.update { it.copy(resumePromptVideo = null, resumePromptPositionSec = 0L) }
+        openVideo(video, startFromBeginning = false, startPositionSec = savedSec)
+        return video
+    }
+
+    fun cancelResumePlayback(): VideoItem? {
+        val video = _uiState.value.resumePromptVideo ?: return null
+        _uiState.update { it.copy(resumePromptVideo = null, resumePromptPositionSec = 0L) }
+        persistVideoPosition(video.id, 0L)
+        openVideo(video, startFromBeginning = true, startPositionSec = 0L)
+        return video
+    }
+
+    fun dismissResumePrompt() {
+        _uiState.update { it.copy(resumePromptVideo = null, resumePromptPositionSec = 0L) }
+    }
+
+    fun openVideo(
+        video: VideoItem,
+        startFromBeginning: Boolean = true,
+        startPositionSec: Long = 0L
+    ) {
         seekDebounceJob?.cancel()
         pendingSeekTargetMs = null
         speedBeforeBoost = null
         shouldResumeOnForeground = false
         isScrubbing = false
 
+        val clampedStartSec = if (startFromBeginning) 0L else startPositionSec.coerceAtLeast(0L)
         _playbackProgress.value = PlaybackProgress(
-            currentPositionSec = 0L,
+            currentPositionSec = clampedStartSec,
             durationSec = video.durationSec.coerceAtLeast(1L)
         )
         _uiState.update {
             it.copy(
+                isShortsActive = false,
                 currentVideo = video,
                 detectedPortrait = video.aspectHintPortrait,
                 detectedAspectRatio = if (video.aspectHintPortrait) 9f / 16f else 16f / 9f,
@@ -843,7 +1033,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 isAudioOnlyMode = false
             )
         }
-        loadMediaInPlayer(video.mediaUrl, startFromBeginning)
+        loadMediaInPlayer(video.mediaUrl, startFromBeginning = clampedStartSec == 0L, startPositionMs = clampedStartSec * 1000L)
     }
 
     fun closeVideo() {
@@ -853,6 +1043,18 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         shouldResumeOnForeground = false
         isScrubbing = false
 
+        val activeVideo = _uiState.value.currentVideo
+        if (activeVideo != null && !_uiState.value.isShortsActive) {
+            val posSec = if (!_uiState.value.isPreviewFallbackMode && exoPlayer.currentPosition > 0L) {
+                (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
+            } else {
+                _playbackProgress.value.currentPositionSec
+            }
+            val durSec = _playbackProgress.value.durationSec
+            val finalPosToSave = if (posSec >= 5L && (durSec <= 6L || posSec < durSec - 3L)) posSec else 0L
+            persistVideoPosition(activeVideo.id, finalPosToSave)
+        }
+
         exoPlayer.playWhenReady = false
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -860,6 +1062,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 currentVideo = null,
+                isShortsActive = false,
                 isPlaying = false,
                 isBuffering = false,
                 isSpeedBoostActive = false,
@@ -869,11 +1072,186 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _playbackProgress.value = PlaybackProgress()
     }
 
+    fun openShortsPlayer() {
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
+        speedBeforeBoost = null
+        shouldResumeOnForeground = false
+        isScrubbing = false
+
+        val shorts = _uiState.value.shortVideos
+        val firstShort = shorts.firstOrNull()
+        _uiState.update {
+            it.copy(
+                isShortsActive = true,
+                shortsCurrentIndex = 0,
+                shortsTargetPage = 0,
+                shortsScrollTrigger = 0,
+                shortsPlayedInCycleIds = if (firstShort != null) setOf(firstShort.id) else emptySet(),
+                currentVideo = firstShort,
+                isPreviewFallbackMode = false,
+                playbackErrorMessage = null,
+                isBuffering = firstShort != null,
+                isSpeedBoostActive = false
+            )
+        }
+        if (firstShort != null) {
+            loadShortInPlayer(firstShort)
+        } else {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            _playbackProgress.value = PlaybackProgress()
+        }
+    }
+
+    fun selectShortPage(pageIndex: Int) {
+        val state = _uiState.value
+        if (!state.isShortsActive) return
+        val shorts = state.shortVideos
+        if (pageIndex !in shorts.indices) return
+        val target = shorts[pageIndex]
+        if (state.shortsCurrentIndex == pageIndex && state.currentVideo?.id == target.id) return
+
+        val allIds = shorts.map { it.id }.toSet()
+        val updatedPlayed = if (state.shortsPlayedInCycleIds.containsAll(allIds)) {
+            setOf(target.id)
+        } else {
+            state.shortsPlayedInCycleIds + target.id
+        }
+
+        _uiState.update {
+            it.copy(
+                shortsCurrentIndex = pageIndex,
+                shortsTargetPage = pageIndex,
+                currentVideo = target,
+                shortsPlayedInCycleIds = updatedPlayed,
+                isPreviewFallbackMode = false,
+                playbackErrorMessage = null,
+                isBuffering = true
+            )
+        }
+        loadShortInPlayer(target)
+    }
+
+    fun handleShortVideoEnded() {
+        val state = _uiState.value
+        if (!state.isShortsActive) return
+        val shorts = state.shortVideos
+        if (shorts.isEmpty()) return
+
+        val step = nextNonRepeatingShortIndex(
+            videos = shorts,
+            currentIndex = state.shortsCurrentIndex,
+            playedInCycleIds = state.shortsPlayedInCycleIds
+        ) ?: return
+
+        if (state.shortsAutoScroll) {
+            if (shorts.size > 1 && step.nextIndex != state.shortsCurrentIndex) {
+                val nextPlayed = if (step.restartedCycle) {
+                    emptySet()
+                } else {
+                    step.updatedPlayedIds
+                }
+                _uiState.update {
+                    it.copy(
+                        shortsPlayedInCycleIds = nextPlayed,
+                        shortsTargetPage = step.nextIndex,
+                        shortsScrollTrigger = it.shortsScrollTrigger + 1
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(shortsPlayedInCycleIds = step.updatedPlayedIds) }
+                exoPlayer.seekTo(0L)
+                exoPlayer.play()
+            }
+        } else {
+            _uiState.update { it.copy(isPlaying = false, shortsPlayedInCycleIds = step.updatedPlayedIds) }
+            exoPlayer.seekTo(0L)
+            exoPlayer.pause()
+        }
+    }
+
+    fun toggleShortsAutoScroll() {
+        val next = !_uiState.value.shortsAutoScroll
+        _uiState.update { it.copy(shortsAutoScroll = next) }
+        viewModelScope.launch { prefsRepo.setShortsAutoScroll(next) }
+        showToast(if (next) "Auto Scroll On" else "Auto Scroll Off")
+    }
+
+    fun toggleShortsAudio() {
+        val nextMuted = !_uiState.value.shortsAudioMuted
+        exoPlayer.volume = if (nextMuted) 0f else 1f
+        _uiState.update { it.copy(shortsAudioMuted = nextMuted) }
+        showToast(if (nextMuted) "Audio Muted" else "Audio On")
+    }
+
+    fun toggleShortsHdMode() {
+        val nextFill = !_uiState.value.shortsHdFillMode
+        _uiState.update { it.copy(shortsHdFillMode = nextFill) }
+        showToast(if (nextFill) "HD 1080p Fullscreen" else "HD 1080p Original")
+    }
+
+    fun closeShortsPlayer() {
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
+        speedBeforeBoost = null
+        shouldResumeOnForeground = false
+        isScrubbing = false
+
+        exoPlayer.playWhenReady = false
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        exoPlayer.repeatMode = _uiState.value.repeatMode
+        val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
+        exoPlayer.volume = if (liveVol == 0) 0f else 1.0f
+
+        _uiState.update {
+            it.copy(
+                isShortsActive = false,
+                currentVideo = null,
+                isPlaying = false,
+                isBuffering = false,
+                shortsAudioMuted = false,
+                liveCueText = null
+            )
+        }
+        _playbackProgress.value = PlaybackProgress()
+    }
+
+    private fun loadShortInPlayer(video: VideoItem) {
+        _playbackProgress.value = PlaybackProgress(
+            currentPositionSec = 0L,
+            durationSec = video.durationSec.coerceAtLeast(1L)
+        )
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(video.mediaUrl)))
+        exoPlayer.prepare()
+        exoPlayer.seekTo(0L)
+        exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
+        exoPlayer.volume = if (_uiState.value.shortsAudioMuted) 0f else 1.0f
+        exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+        exoPlayer.playWhenReady = true
+    }
+
     fun onPlayerBackgrounded(isInPip: Boolean) {
         setTemporarySpeedBoost(false)
         if (!isInPip && !_uiState.value.isAudioOnlyMode) {
             shouldResumeOnForeground = exoPlayer.isPlaying || exoPlayer.playWhenReady
             exoPlayer.pause()
+        }
+        val activeVideo = _uiState.value.currentVideo
+        if (activeVideo != null && !_uiState.value.isShortsActive) {
+            val posSec = if (!_uiState.value.isPreviewFallbackMode && exoPlayer.currentPosition > 0L) {
+                (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
+            } else {
+                _playbackProgress.value.currentPositionSec
+            }
+            val durSec = _playbackProgress.value.durationSec
+            if (posSec >= 5L && (durSec <= 6L || posSec < durSec - 3L)) {
+                persistVideoPosition(activeVideo.id, posSec)
+            }
         }
     }
 
@@ -894,7 +1272,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         openVideo(video, startFromBeginning = false)
     }
 
-    private fun loadMediaInPlayer(url: String, startFromBeginning: Boolean) {
+    private fun loadMediaInPlayer(
+        url: String,
+        startFromBeginning: Boolean,
+        startPositionMs: Long = 0L
+    ) {
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         val mediaItem = MediaItem.fromUri(Uri.parse(url))
@@ -902,6 +1284,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.prepare()
         if (startFromBeginning) {
             exoPlayer.seekTo(0L)
+        } else if (startPositionMs > 0L) {
+            exoPlayer.seekTo(startPositionMs)
         }
         exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
         val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
@@ -1244,6 +1628,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         scanJob?.cancel()
         filterJob?.cancel()
         seekDebounceJob?.cancel()
+        downloadJob?.cancel()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

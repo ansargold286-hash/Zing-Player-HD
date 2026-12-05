@@ -31,10 +31,12 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -231,23 +233,22 @@ fun VideoThumbnailView(
 }
 
 /**
- * Large YouTube-style Home slider card (~92%-96% screen width, ~200dp-220dp height, subtle rounded corners).
- * Displays ONLY the thumbnail and clean video title (max 2 lines) with zero badges, counts, timestamps, or menus.
+ * Large YouTube-style video card with wide ~16:9 rounded thumbnail and clean 2-line title only
+ * (zero duration badges, favorite stars, menus, or metadata clutter).
  */
 @Composable
-fun HomeSliderVideoCard(
+fun LargeFeedVideoCard(
     video: VideoItem,
-    cardWidth: Dp,
     thumbHeight: Dp,
     onPlay: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cardTestTag: String = "video_card_${video.id}"
 ) {
     Column(
         modifier = modifier
-            .width(cardWidth)
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onPlay)
-            .testTag("home_slider_card_${video.id}")
+            .testTag(cardTestTag)
     ) {
         Box(
             modifier = Modifier
@@ -279,6 +280,27 @@ fun HomeSliderVideoCard(
                 .padding(horizontal = 2.dp)
         )
     }
+}
+
+/**
+ * Large YouTube-style Home slider card (~92%-96% screen width, ~200dp-220dp height, subtle rounded corners).
+ * Displays ONLY the thumbnail and clean video title (max 2 lines) with zero badges, counts, timestamps, or menus.
+ */
+@Composable
+fun HomeSliderVideoCard(
+    video: VideoItem,
+    cardWidth: Dp,
+    thumbHeight: Dp,
+    onPlay: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LargeFeedVideoCard(
+        video = video,
+        thumbHeight = thumbHeight,
+        onPlay = onPlay,
+        modifier = modifier.width(cardWidth),
+        cardTestTag = "home_slider_card_${video.id}"
+    )
 }
 
 @Composable
@@ -433,6 +455,7 @@ fun ZingBottomNavBar(
             val selected = tab == activeTab
             val icon = when (tab) {
                 BottomNavTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
+                BottomNavTab.SHORTS -> if (selected) Icons.Filled.PlayCircle else Icons.Outlined.PlayCircle
                 BottomNavTab.VIDEOS -> if (selected) Icons.Filled.Movie else Icons.Outlined.Movie
                 BottomNavTab.FOLDERS -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
             }

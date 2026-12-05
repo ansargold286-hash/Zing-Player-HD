@@ -16,6 +16,7 @@ enum class AspectMode(val label: String) {
 
 enum class BottomNavTab(val label: String) {
     HOME("Home"),
+    SHORTS("Shorts"),
     VIDEOS("Videos"),
     FOLDERS("Folders")
 }
@@ -73,6 +74,52 @@ fun classifyHomeVideoCategory(
         durationSec >= 3600L -> HomeVideoCategory.MOVIES
         else -> null
     }
+}
+
+data class ShortLoopStep(
+    val nextIndex: Int,
+    val updatedPlayedIds: Set<String>,
+    val restartedCycle: Boolean
+)
+
+/**
+ * Selects the next short video index without repeating any video already played in the current
+ * cycle until every video in [videos] has been played, then clears the cycle and restarts at index 0.
+ */
+fun nextNonRepeatingShortIndex(
+    videos: List<VideoItem>,
+    currentIndex: Int,
+    playedInCycleIds: Set<String>
+): ShortLoopStep? {
+    if (videos.isEmpty()) return null
+    val safeIndex = currentIndex.coerceIn(0, videos.lastIndex)
+    val playedSoFar = playedInCycleIds + videos[safeIndex].id
+
+    if (videos.size == 1) {
+        return ShortLoopStep(
+            nextIndex = 0,
+            updatedPlayedIds = emptySet(),
+            restartedCycle = true
+        )
+    }
+
+    for (offset in 1 until videos.size) {
+        val candidateIndex = (safeIndex + offset) % videos.size
+        if (videos[candidateIndex].id !in playedSoFar) {
+            return ShortLoopStep(
+                nextIndex = candidateIndex,
+                updatedPlayedIds = playedSoFar,
+                restartedCycle = false
+            )
+        }
+    }
+
+    // All videos in this cycle have played once -> restart loop cleanly from index 0
+    return ShortLoopStep(
+        nextIndex = 0,
+        updatedPlayedIds = emptySet(),
+        restartedCycle = true
+    )
 }
 
 fun formatDurationClock(totalSeconds: Long): String {
