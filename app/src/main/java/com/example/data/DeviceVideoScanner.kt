@@ -7,15 +7,19 @@ import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 object DeviceVideoScanner {
 
     suspend fun queryAllDeviceVideos(
         context: Context,
-        maxVideos: Int = 1000
+        maxVideos: Int = 1500,
+        initialBatchSize: Int = 18,
+        onInitialBatch: (suspend (List<VideoItem>) -> Unit)? = null
     ): List<VideoItem> = withContext(Dispatchers.IO) {
-        val list = mutableListOf<VideoItem>()
+        val list = ArrayList<VideoItem>(128)
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
@@ -24,6 +28,7 @@ object DeviceVideoScanner {
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT
         )
+        var initialEmitted = false
         runCatching {
             context.contentResolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -41,6 +46,7 @@ object DeviceVideoScanner {
 
                 var index = 0
                 while (cursor.moveToNext() && list.size < maxVideos) {
+                    coroutineContext.ensureActive()
                     if (idIdx < 0) continue
                     val id = cursor.getLong(idIdx)
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
@@ -67,6 +73,11 @@ object DeviceVideoScanner {
                         )
                     )
                     index++
+
+                    if (!initialEmitted && onInitialBatch != null && list.size >= initialBatchSize) {
+                        initialEmitted = true
+                        onInitialBatch(list.toList())
+                    }
                 }
             }
         }

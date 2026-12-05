@@ -14,6 +14,7 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.annotation.OptIn
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -25,6 +26,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import com.example.BuildConfig
 import com.example.data.DeviceVideoScanner
 import com.example.data.GitHubReleaseInfo
@@ -32,6 +34,7 @@ import com.example.data.GitHubUpdateChecker
 import com.example.data.UpdateCheckResult
 import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
+import com.example.data.VideoCacheRepository
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.MediaAccessState
@@ -56,11 +59,29 @@ sealed interface UpdateDownloadState {
     data class ReadyToInstall(val apkFilePath: String?) : UpdateDownloadState
 }
 
+@Immutable
+data class FolderGroup(
+    val name: String,
+    val videos: List<VideoItem>
+)
+
+@Immutable
+data class PlaybackProgress(
+    val currentPositionSec: Long = 0L,
+    val durationSec: Long = 1L
+)
+
+@Immutable
 data class ZingUiState(
     val videos: List<VideoItem> = emptyList(),
+    val filteredVideos: List<VideoItem> = emptyList(),
+    val recentVideos: List<VideoItem> = emptyList(),
+    val remainingHomeVideos: List<VideoItem> = emptyList(),
+    val folderGroups: List<FolderGroup> = emptyList(),
     val activeBottomTab: BottomNavTab = BottomNavTab.HOME,
     val mediaAccessState: MediaAccessState = MediaAccessState.NOT_GRANTED,
     val isScanningDeviceMedia: Boolean = false,
+    val cacheInitialized: Boolean = false,
     val prefsLoaded: Boolean = false,
     val isSearchOpen: Boolean = false,
     val searchQuery: String = "",
@@ -68,8 +89,6 @@ data class ZingUiState(
     val currentVideo: VideoItem? = null,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
-    val currentPositionSec: Long = 0L,
-    val durationSec: Long = 1L,
     val speedOptions: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f),
     val playbackSpeed: Float = 1.0f,
     val brightnessOptions: List<Int> = listOf(100, 80, 60, 40),
@@ -86,14 +105,12 @@ data class ZingUiState(
     val isPreviewFallbackMode: Boolean = false,
     val playbackErrorMessage: String? = null,
     val toastMessage: String? = null,
-    // Quick-Action & Player Overlay states
     val repeatMode: Int = Player.REPEAT_MODE_ONE,
     val isHeadphoneMode: Boolean = false,
     val isAudioOnlyMode: Boolean = false,
     val isQuickRowExpanded: Boolean = false,
     val showPlayerControls: Boolean = true,
     val isSpeedBoostActive: Boolean = false,
-    // GitHub Update states
     val availableUpdate: GitHubReleaseInfo? = null,
     val updatePopupVisible: Boolean = false,
     val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
@@ -101,24 +118,40 @@ data class ZingUiState(
     val updateCheckStatus: String? = null
 )
 
+@OptIn(UnstableApi::class)
 class ZingPlayerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val prefsRepo = UserPreferencesRepository(appContext)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
+        // Fast keyframe seeking prevents decoder stalls when scrubbing or skipping +/-10s.
+        setSeekParameters(SeekParameters.CLOSEST_SYNC)
+    }
 
     private val _uiState = MutableStateFlow(ZingUiState())
     val uiState: StateFlow<ZingUiState> = _uiState.asStateFlow()
 
+    // Separate progress flow so 250ms timeline updates never trigger Home/Player root recompositions.
+    private val _playbackProgress = MutableStateFlow(PlaybackProgress())
+    val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
     private var tickerJob: Job? = null
     private var periodicUpdateJob: Job? = null
     private var toastJob: Job? = null
+    private var scanJob: Job? = null
+    private var filterJob: Job? = null
+    private var seekDebounceJob: Job? = null
+
     private var isScrubbing: Boolean = false
+    private var pendingSeekTargetMs: Long? = null
     private var appliedInitialPrefs = false
+    private var hasInitializedLibrary = false
     private var lastUpdateCheckElapsedMs = 0L
+    private var lastMediaSyncElapsedMs = 0L
     private var speedBeforeBoost: Float? = null
+    private var shouldResumeOnForeground: Boolean = false
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -132,13 +165,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val realDurationSec = if (exoPlayer.duration != C.TIME_UNSET && exoPlayer.duration > 0L) {
                 (exoPlayer.duration / 1000L).coerceAtLeast(1L)
             } else {
-                _uiState.value.durationSec
+                _playbackProgress.value.durationSec
             }
-            _uiState.update {
-                it.copy(
-                    isBuffering = buffering,
-                    durationSec = realDurationSec
-                )
+            _uiState.update { it.copy(isBuffering = buffering) }
+            if (realDurationSec != _playbackProgress.value.durationSec) {
+                _playbackProgress.update { it.copy(durationSec = realDurationSec) }
             }
             if (playbackState == Player.STATE_ENDED && !_uiState.value.isPreviewFallbackMode) {
                 if (_uiState.value.repeatMode == Player.REPEAT_MODE_OFF) {
@@ -147,7 +178,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     } else {
                         exoPlayer.seekTo(0L)
                         exoPlayer.pause()
-                        _uiState.update { it.copy(isPlaying = false, currentPositionSec = 0L) }
+                        _uiState.update { it.copy(isPlaying = false) }
+                        _playbackProgress.update { it.copy(currentPositionSec = 0L) }
                     }
                 }
             }
@@ -170,7 +202,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val text = cueGroup.cues.mapNotNull { it.text?.toString() }
                 .joinToString("\n")
                 .takeIf { it.isNotBlank() }
-            _uiState.update { it.copy(liveCueText = text) }
+            if (text != _uiState.value.liveCueText) {
+                _uiState.update { it.copy(liveCueText = text) }
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -217,7 +251,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
                 if (firstLoad) {
-                    syncDeviceVideosIfPermitted()
+                    initializeVideoLibraryFromCacheThenSync()
                     if (prefs.autoCheckUpdates) {
                         checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
                     }
@@ -244,18 +278,82 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun syncDeviceVideosIfPermitted() {
-        if (hasMediaPermission()) {
-            _uiState.update { it.copy(mediaAccessState = MediaAccessState.GRANTED) }
-            scanAllDeviceVideos()
-        } else if (_uiState.value.preferences.hasPromptedMediaPermission) {
+    private fun initializeVideoLibraryFromCacheThenSync() {
+        if (hasInitializedLibrary) return
+        hasInitializedLibrary = true
+
+        if (!hasMediaPermission()) {
+            val stateIfPrompted = if (_uiState.value.preferences.hasPromptedMediaPermission) {
+                MediaAccessState.DENIED
+            } else {
+                MediaAccessState.NOT_GRANTED
+            }
             _uiState.update {
                 it.copy(
-                    mediaAccessState = MediaAccessState.DENIED,
-                    videos = emptyList(),
+                    mediaAccessState = stateIfPrompted,
+                    cacheInitialized = true,
                     isScanningDeviceMedia = false
                 )
             }
+            return
+        }
+
+        viewModelScope.launch {
+            val cached = VideoCacheRepository.loadCachedVideos(appContext)
+            if (cached.isNotEmpty()) {
+                applyVideoListOffMainThread(
+                    newVideos = cached,
+                    accessState = MediaAccessState.GRANTED,
+                    isScanning = false,
+                    cacheReady = true
+                )
+                // Silent background sync with zero loading indicator
+                refreshDeviceVideosInBackground(showSpinner = false, showFeedbackToast = false)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        mediaAccessState = MediaAccessState.GRANTED,
+                        cacheInitialized = true
+                    )
+                }
+                refreshDeviceVideosInBackground(showSpinner = true, showFeedbackToast = false)
+            }
+        }
+    }
+
+    fun syncDeviceVideosIfPermitted() {
+        if (!hasMediaPermission()) {
+            val state = _uiState.value
+            if (state.videos.isNotEmpty() || state.mediaAccessState == MediaAccessState.GRANTED) {
+                viewModelScope.launch { VideoCacheRepository.clearCache(appContext) }
+            }
+            if (state.preferences.hasPromptedMediaPermission) {
+                _uiState.update {
+                    it.copy(
+                        mediaAccessState = MediaAccessState.DENIED,
+                        videos = emptyList(),
+                        filteredVideos = emptyList(),
+                        recentVideos = emptyList(),
+                        remainingHomeVideos = emptyList(),
+                        folderGroups = emptyList(),
+                        isScanningDeviceMedia = false
+                    )
+                }
+            }
+            return
+        }
+
+        val currentState = _uiState.value
+        val now = SystemClock.elapsedRealtime()
+        if (currentState.videos.isEmpty() && !currentState.isScanningDeviceMedia) {
+            if (!currentState.cacheInitialized) {
+                initializeVideoLibraryFromCacheThenSync()
+            } else {
+                refreshDeviceVideosInBackground(showSpinner = true, showFeedbackToast = false)
+            }
+        } else if (now - lastMediaSyncElapsedMs >= 60_000L) {
+            // Silently check for newly added/deleted videos at most once per minute without spinner
+            refreshDeviceVideosInBackground(showSpinner = false, showFeedbackToast = false)
         }
     }
 
@@ -271,12 +369,19 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
         if (granted || hasMediaPermission()) {
             _uiState.update { it.copy(mediaAccessState = MediaAccessState.GRANTED) }
-            scanAllDeviceVideos()
+            refreshDeviceVideosInBackground(
+                showSpinner = _uiState.value.videos.isEmpty(),
+                showFeedbackToast = false
+            )
         } else {
             _uiState.update {
                 it.copy(
                     mediaAccessState = MediaAccessState.DENIED,
                     videos = emptyList(),
+                    filteredVideos = emptyList(),
+                    recentVideos = emptyList(),
+                    remainingHomeVideos = emptyList(),
+                    folderGroups = emptyList(),
                     isScanningDeviceMedia = false
                 )
             }
@@ -288,32 +393,166 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update {
                 it.copy(
                     isScanningDeviceMedia = false,
-                    videos = emptyList()
+                    videos = emptyList(),
+                    filteredVideos = emptyList(),
+                    recentVideos = emptyList(),
+                    remainingHomeVideos = emptyList(),
+                    folderGroups = emptyList()
                 )
             }
             return
         }
-        if (_uiState.value.isScanningDeviceMedia) return
+        refreshDeviceVideosInBackground(
+            showSpinner = _uiState.value.videos.isEmpty(),
+            showFeedbackToast = showFeedbackToast,
+            forceScan = true
+        )
+    }
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanningDeviceMedia = true, mediaAccessState = MediaAccessState.GRANTED) }
-            val scanned = DeviceVideoScanner.queryAllDeviceVideos(appContext)
-            _uiState.update { state ->
-                val updatedCurrent = state.currentVideo?.let { cur ->
-                    scanned.firstOrNull { it.id == cur.id } ?: cur
+    private fun refreshDeviceVideosInBackground(
+        showSpinner: Boolean,
+        showFeedbackToast: Boolean,
+        forceScan: Boolean = false
+    ) {
+        if (!hasMediaPermission()) return
+        if (!forceScan && scanJob?.isActive == true) return
+        scanJob?.cancel()
+        lastMediaSyncElapsedMs = SystemClock.elapsedRealtime()
+
+        scanJob = viewModelScope.launch {
+            if (showSpinner && _uiState.value.videos.isEmpty()) {
+                _uiState.update {
+                    it.copy(isScanningDeviceMedia = true, mediaAccessState = MediaAccessState.GRANTED)
                 }
-                state.copy(
-                    videos = scanned,
-                    currentVideo = updatedCurrent,
-                    isScanningDeviceMedia = false,
-                    mediaAccessState = MediaAccessState.GRANTED
-                )
             }
+
+            val progressiveCallback: (suspend (List<VideoItem>) -> Unit)? =
+                if (_uiState.value.videos.isEmpty()) {
+                    { initialBatch ->
+                        applyVideoListOffMainThread(
+                            newVideos = initialBatch,
+                            accessState = MediaAccessState.GRANTED,
+                            isScanning = false,
+                            cacheReady = true
+                        )
+                    }
+                } else {
+                    null
+                }
+
+            val scanned = DeviceVideoScanner.queryAllDeviceVideos(
+                context = appContext,
+                onInitialBatch = progressiveCallback
+            )
+            lastMediaSyncElapsedMs = SystemClock.elapsedRealtime()
+
+            val currentVideos = _uiState.value.videos
+            if (scanned != currentVideos || _uiState.value.isScanningDeviceMedia) {
+                applyVideoListOffMainThread(
+                    newVideos = scanned,
+                    accessState = MediaAccessState.GRANTED,
+                    isScanning = false,
+                    cacheReady = true
+                )
+                VideoCacheRepository.saveCachedVideos(appContext, scanned)
+            }
+
             if (showFeedbackToast) {
                 showToast(
                     if (scanned.isEmpty()) "No Videos found on device"
                     else "Loaded ${scanned.size} video(s)"
                 )
+            }
+        }
+    }
+
+    private suspend fun applyVideoListOffMainThread(
+        newVideos: List<VideoItem>,
+        accessState: MediaAccessState,
+        isScanning: Boolean,
+        cacheReady: Boolean
+    ) {
+        val query = _uiState.value.searchQuery
+        val computed = computeProjections(newVideos, query)
+        _uiState.update { state ->
+            val updatedCurrent = state.currentVideo?.let { cur ->
+                newVideos.firstOrNull { it.id == cur.id } ?: cur
+            }
+            // Re-filter only if search query stayed identical; otherwise keep current query projection
+            if (state.searchQuery == query) {
+                state.copy(
+                    videos = newVideos,
+                    filteredVideos = computed.filtered,
+                    recentVideos = computed.recent,
+                    remainingHomeVideos = computed.remaining,
+                    folderGroups = computed.folders,
+                    currentVideo = updatedCurrent,
+                    mediaAccessState = accessState,
+                    isScanningDeviceMedia = isScanning,
+                    cacheInitialized = cacheReady
+                )
+            } else {
+                state.copy(
+                    videos = newVideos,
+                    currentVideo = updatedCurrent,
+                    mediaAccessState = accessState,
+                    isScanningDeviceMedia = isScanning,
+                    cacheInitialized = cacheReady
+                )
+            }
+        }
+        if (_uiState.value.searchQuery != query) {
+            scheduleProjectionUpdate(newVideos, _uiState.value.searchQuery)
+        }
+    }
+
+    private data class VideoProjections(
+        val filtered: List<VideoItem>,
+        val recent: List<VideoItem>,
+        val remaining: List<VideoItem>,
+        val folders: List<FolderGroup>
+    )
+
+    private suspend fun computeProjections(
+        source: List<VideoItem>,
+        rawQuery: String
+    ): VideoProjections = withContext(Dispatchers.Default) {
+        val q = rawQuery.trim().lowercase()
+        val filtered = if (q.isEmpty()) {
+            source
+        } else {
+            source.filter {
+                it.title.lowercase().contains(q) || it.folderName.lowercase().contains(q)
+            }
+        }
+        val recent = filtered.take(6)
+        val remaining = if (filtered.size > 6) filtered.drop(6) else emptyList()
+        val folders = filtered.groupBy { it.folderName }
+            .entries
+            .map { (name, list) -> FolderGroup(name = name, videos = list) }
+        VideoProjections(
+            filtered = filtered,
+            recent = recent,
+            remaining = remaining,
+            folders = folders
+        )
+    }
+
+    private fun scheduleProjectionUpdate(source: List<VideoItem>, query: String) {
+        filterJob?.cancel()
+        filterJob = viewModelScope.launch {
+            val computed = computeProjections(source, query)
+            _uiState.update { state ->
+                if (state.searchQuery == query && state.videos == source) {
+                    state.copy(
+                        filteredVideos = computed.filtered,
+                        recentVideos = computed.recent,
+                        remainingHomeVideos = computed.remaining,
+                        folderGroups = computed.folders
+                    )
+                } else {
+                    state
+                }
             }
         }
     }
@@ -442,22 +681,22 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             while (isActive) {
                 delay(250L)
                 val state = _uiState.value
-                if (isScrubbing || state.currentVideo == null) continue
+                if (isScrubbing || pendingSeekTargetMs != null || state.currentVideo == null) continue
 
-                if (!state.isPreviewFallbackMode) {
+                if (!state.isPreviewFallbackMode && exoPlayer.playbackState != Player.STATE_IDLE) {
                     val posSec = (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
+                    val curProg = _playbackProgress.value
                     val durSec = if (exoPlayer.duration != C.TIME_UNSET && exoPlayer.duration > 0L) {
                         (exoPlayer.duration / 1000L).coerceAtLeast(1L)
                     } else {
-                        state.durationSec
+                        curProg.durationSec
                     }
-                    if (posSec != state.currentPositionSec || durSec != state.durationSec) {
-                        _uiState.update {
-                            it.copy(
-                                currentPositionSec = posSec.coerceAtMost(durSec.coerceAtLeast(1L)),
-                                durationSec = durSec
-                            )
-                        }
+                    val clampedPos = posSec.coerceAtMost(durSec.coerceAtLeast(1L))
+                    if (clampedPos != curProg.currentPositionSec || durSec != curProg.durationSec) {
+                        _playbackProgress.value = PlaybackProgress(
+                            currentPositionSec = clampedPos,
+                            durationSec = durSec
+                        )
                     }
                 }
             }
@@ -474,30 +713,45 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun toggleSearch() {
-        _uiState.update { state ->
-            val opening = !state.isSearchOpen
-            state.copy(
+        val current = _uiState.value
+        val opening = !current.isSearchOpen
+        val nextQuery = if (!opening) "" else current.searchQuery
+        _uiState.update {
+            it.copy(
                 isSearchOpen = opening,
-                searchQuery = if (!opening) "" else state.searchQuery
+                searchQuery = nextQuery
             )
+        }
+        if (!opening && current.searchQuery.isNotEmpty()) {
+            scheduleProjectionUpdate(current.videos, "")
         }
     }
 
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+        scheduleProjectionUpdate(_uiState.value.videos, query)
     }
 
     fun selectBottomTab(tab: BottomNavTab) {
-        _uiState.update { it.copy(activeBottomTab = tab) }
+        if (_uiState.value.activeBottomTab != tab) {
+            _uiState.update { it.copy(activeBottomTab = tab) }
+        }
     }
 
     fun openVideo(video: VideoItem, startFromBeginning: Boolean = true) {
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
         speedBeforeBoost = null
+        shouldResumeOnForeground = false
+        isScrubbing = false
+
+        _playbackProgress.value = PlaybackProgress(
+            currentPositionSec = 0L,
+            durationSec = video.durationSec.coerceAtLeast(1L)
+        )
         _uiState.update {
             it.copy(
                 currentVideo = video,
-                currentPositionSec = 0L,
-                durationSec = video.durationSec.coerceAtLeast(1L),
                 detectedPortrait = video.aspectHintPortrait,
                 detectedAspectRatio = if (video.aspectHintPortrait) 9f / 16f else 16f / 9f,
                 liveCueText = null,
@@ -506,10 +760,54 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 isBuffering = true,
                 rotationDegrees = 0,
                 showPlayerControls = true,
-                isSpeedBoostActive = false
+                isSpeedBoostActive = false,
+                isAudioOnlyMode = false
             )
         }
         loadMediaInPlayer(video.mediaUrl, startFromBeginning)
+    }
+
+    fun closeVideo() {
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
+        speedBeforeBoost = null
+        shouldResumeOnForeground = false
+        isScrubbing = false
+
+        exoPlayer.playWhenReady = false
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+
+        _uiState.update {
+            it.copy(
+                currentVideo = null,
+                isPlaying = false,
+                isBuffering = false,
+                isSpeedBoostActive = false,
+                liveCueText = null
+            )
+        }
+        _playbackProgress.value = PlaybackProgress()
+    }
+
+    fun onPlayerBackgrounded(isInPip: Boolean) {
+        setTemporarySpeedBoost(false)
+        if (!isInPip && !_uiState.value.isAudioOnlyMode) {
+            shouldResumeOnForeground = exoPlayer.isPlaying || exoPlayer.playWhenReady
+            exoPlayer.pause()
+        }
+    }
+
+    fun onPlayerForegrounded() {
+        if (_uiState.value.currentVideo != null && shouldResumeOnForeground && !_uiState.value.controlsLocked) {
+            shouldResumeOnForeground = false
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                exoPlayer.prepare()
+            }
+            exoPlayer.play()
+        } else {
+            shouldResumeOnForeground = false
+        }
     }
 
     fun retryStream() {
@@ -555,6 +853,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(isPlaying = !it.isPlaying) }
         } else {
             if (exoPlayer.isPlaying) {
+                shouldResumeOnForeground = false
                 exoPlayer.pause()
             } else {
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
@@ -578,32 +877,60 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun onSeekStarted() {
         isScrubbing = true
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
     }
 
     fun onSeekPreview(targetSec: Long) {
         if (_uiState.value.controlsLocked) return
-        _uiState.update {
-            it.copy(currentPositionSec = targetSec.coerceIn(0L, it.durationSec.coerceAtLeast(1L)))
+        val cur = _playbackProgress.value
+        val clamped = targetSec.coerceIn(0L, cur.durationSec.coerceAtLeast(1L))
+        if (clamped != cur.currentPositionSec) {
+            _playbackProgress.value = cur.copy(currentPositionSec = clamped)
         }
     }
 
     fun onSeekFinished() {
         val state = _uiState.value
+        val targetMs = _playbackProgress.value.currentPositionSec * 1000L
         isScrubbing = false
         if (!state.controlsLocked && !state.isPreviewFallbackMode) {
-            exoPlayer.seekTo(state.currentPositionSec * 1000L)
+            exoPlayer.seekTo(targetMs)
         }
     }
 
     fun seekBySeconds(deltaSec: Long) {
         val state = _uiState.value
         if (state.controlsLocked) return
-        val durSec = state.durationSec.coerceAtLeast(1L)
-        val targetSec = (state.currentPositionSec + deltaSec).coerceIn(0L, durSec)
-        if (!state.isPreviewFallbackMode) {
-            exoPlayer.seekTo(targetSec * 1000L)
+        val curProg = _playbackProgress.value
+        val durSec = curProg.durationSec.coerceAtLeast(1L)
+        val durMs = if (exoPlayer.duration != C.TIME_UNSET && exoPlayer.duration > 0L) {
+            exoPlayer.duration
+        } else {
+            durSec * 1000L
         }
-        _uiState.update { it.copy(currentPositionSec = targetSec) }
+        val baseMs = pendingSeekTargetMs ?: if (!state.isPreviewFallbackMode) {
+            exoPlayer.currentPosition.coerceAtLeast(0L)
+        } else {
+            curProg.currentPositionSec * 1000L
+        }
+        val targetMs = (baseMs + deltaSec * 1000L).coerceIn(0L, durMs.coerceAtLeast(1000L))
+        pendingSeekTargetMs = targetMs
+        _playbackProgress.value = curProg.copy(
+            currentPositionSec = (targetMs / 1000L).coerceIn(0L, durSec)
+        )
+
+        if (!state.isPreviewFallbackMode) {
+            seekDebounceJob?.cancel()
+            seekDebounceJob = viewModelScope.launch {
+                delay(120L)
+                val finalMs = pendingSeekTargetMs ?: targetMs
+                pendingSeekTargetMs = null
+                exoPlayer.seekTo(finalMs)
+            }
+        } else {
+            pendingSeekTargetMs = null
+        }
     }
 
     fun setTemporarySpeedBoost(active: Boolean) {
@@ -634,7 +961,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setBrightnessPercent(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
-        _uiState.update { it.copy(brightnessPercent = clamped) }
+        if (_uiState.value.brightnessPercent != clamped) {
+            _uiState.update { it.copy(brightnessPercent = clamped) }
+        }
     }
 
     fun cycleBrightness() {
@@ -710,7 +1039,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val state = _uiState.value
         if (state.controlsLocked) return
         val video = state.currentVideo ?: return
-        val posUs = state.currentPositionSec * 1_000_000L
+        val posUs = _playbackProgress.value.currentPositionSec * 1_000_000L
 
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) {
@@ -789,11 +1118,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
         val percent = (clamped * 100f).roundToInt().coerceIn(0, 100)
         exoPlayer.volume = if (percent == 0) 0f else 1.0f
-        _uiState.update {
-            it.copy(
-                volumePercent = percent,
-                previousVolumeBeforeMute = if (percent > 0) percent else it.previousVolumeBeforeMute
-            )
+        if (_uiState.value.volumePercent != percent) {
+            _uiState.update {
+                it.copy(
+                    volumePercent = percent,
+                    previousVolumeBeforeMute = if (percent > 0) percent else it.previousVolumeBeforeMute
+                )
+            }
         }
     }
 
@@ -835,11 +1166,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { prefsRepo.setSubtitlesDefault(enabled) }
     }
 
-    @OptIn(UnstableApi::class)
     override fun onCleared() {
         tickerJob?.cancel()
         periodicUpdateJob?.cancel()
         toastJob?.cancel()
+        scanJob?.cancel()
+        filterJob?.cancel()
+        seekDebounceJob?.cancel()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

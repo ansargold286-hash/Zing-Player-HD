@@ -119,6 +119,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.compose.ContentFrame
@@ -126,6 +127,7 @@ import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.example.R
 import com.example.model.AspectMode
 import com.example.model.formatDurationClock
+import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
 import com.example.ui.components.ToastPill
 import com.example.ui.theme.CardElevated
@@ -135,6 +137,7 @@ import com.example.ui.theme.TextSlate
 import com.example.ui.theme.TextWhite
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -193,8 +196,10 @@ private fun resetWindowBrightness(activity: Activity?) {
 fun PlayerScreen(
     player: Player,
     uiState: ZingUiState,
+    playbackProgressFlow: StateFlow<PlaybackProgress>,
     onBack: () -> Unit,
-    onPauseForBackground: () -> Unit,
+    onAppBackgrounded: (Boolean) -> Unit,
+    onAppForegrounded: () -> Unit,
     onToggleControlsVisibility: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onStepVideo: (Int) -> Unit,
@@ -223,7 +228,7 @@ fun PlayerScreen(
 ) {
     val currentVideo = uiState.currentVideo
     if (currentVideo == null) {
-        LaunchedEffect(Unit) { onBack() }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black))
         return
     }
 
@@ -253,9 +258,11 @@ fun PlayerScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         onLongPressSpeedBoost(false)
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true
-        if (!inPip) {
-            onPauseForBackground()
-        }
+        onAppBackgrounded(inPip)
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        onAppForegrounded()
     }
 
     val stageAspectRatio: Float? = when (uiState.aspectMode) {
@@ -701,6 +708,7 @@ fun PlayerScreen(
         ) {
             ReferenceBottomControls(
                 uiState = uiState,
+                playbackProgressFlow = playbackProgressFlow,
                 onSeekStart = onSeekStart,
                 onSeekPreview = onSeekPreview,
                 onSeekFinish = onSeekFinish,
@@ -1129,6 +1137,7 @@ private fun CaptureCameraIcon(modifier: Modifier = Modifier) {
 @Composable
 private fun ReferenceBottomControls(
     uiState: ZingUiState,
+    playbackProgressFlow: StateFlow<PlaybackProgress>,
     onSeekStart: () -> Unit,
     onSeekPreview: (Long) -> Unit,
     onSeekFinish: () -> Unit,
@@ -1138,9 +1147,6 @@ private fun ReferenceBottomControls(
     onCycleAspectMode: () -> Unit,
     onEnterPip: () -> Unit
 ) {
-    val maxDur = uiState.durationSec.coerceAtLeast(1L).toFloat()
-    val curPos = uiState.currentPositionSec.coerceIn(0L, uiState.durationSec.coerceAtLeast(1L)).toFloat()
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1152,49 +1158,12 @@ private fun ReferenceBottomControls(
             .navigationBarsPadding()
             .padding(horizontal = 10.dp, vertical = 10.dp)
     ) {
-        // Timeline Row: Current Time | Progress Scrubber | Total Duration
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = formatDurationClock(uiState.currentPositionSec),
-                color = TextWhite,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.width(44.dp)
-            )
-
-            Slider(
-                value = curPos,
-                onValueChange = { newVal ->
-                    onSeekStart()
-                    onSeekPreview(newVal.toLong())
-                },
-                onValueChangeFinished = onSeekFinish,
-                valueRange = 0f..maxDur,
-                colors = SliderDefaults.colors(
-                    thumbColor = SkyBlueThumb,
-                    activeTrackColor = SkyBlueThumb,
-                    inactiveTrackColor = Color(0x6BFFFFFF)
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("player_seek_slider")
-            )
-
-            Text(
-                text = formatDurationClock(uiState.durationSec),
-                color = TextWhite,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.End,
-                modifier = Modifier.width(44.dp)
-            )
-        }
+        TimelineSeekRow(
+            playbackProgressFlow = playbackProgressFlow,
+            onSeekStart = onSeekStart,
+            onSeekPreview = onSeekPreview,
+            onSeekFinish = onSeekFinish
+        )
 
         Spacer(modifier = Modifier.height(2.dp))
 
@@ -1306,6 +1275,61 @@ private fun ReferenceBottomControls(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TimelineSeekRow(
+    playbackProgressFlow: StateFlow<PlaybackProgress>,
+    onSeekStart: () -> Unit,
+    onSeekPreview: (Long) -> Unit,
+    onSeekFinish: () -> Unit
+) {
+    val progress by playbackProgressFlow.collectAsStateWithLifecycle()
+    val maxDur = progress.durationSec.coerceAtLeast(1L).toFloat()
+    val curPos = progress.currentPositionSec.coerceIn(0L, progress.durationSec.coerceAtLeast(1L)).toFloat()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = formatDurationClock(progress.currentPositionSec),
+            color = TextWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.width(44.dp)
+        )
+
+        Slider(
+            value = curPos,
+            onValueChange = { newVal ->
+                onSeekStart()
+                onSeekPreview(newVal.toLong())
+            },
+            onValueChangeFinished = onSeekFinish,
+            valueRange = 0f..maxDur,
+            colors = SliderDefaults.colors(
+                thumbColor = SkyBlueThumb,
+                activeTrackColor = SkyBlueThumb,
+                inactiveTrackColor = Color(0x6BFFFFFF)
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("player_seek_slider")
+        )
+
+        Text(
+            text = formatDurationClock(progress.durationSec),
+            color = TextWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(44.dp)
+        )
     }
 }
 

@@ -190,14 +190,22 @@ fun VideoThumbnailView(
             )
         }
         is ThumbnailSource.LocalVideoUri -> {
-            var bitmap by remember(thumbnail.uri) { mutableStateOf<Bitmap?>(null) }
-            LaunchedEffect(thumbnail.uri) {
-                bitmap = ThumbnailExtractor.extractFrame(context, thumbnail.uri)
+            var bitmap by remember(thumbnail.uri) {
+                mutableStateOf<Bitmap?>(ThumbnailExtractor.getCachedFrame(thumbnail.uri))
+            }
+            if (bitmap == null) {
+                LaunchedEffect(thumbnail.uri) {
+                    val extracted = ThumbnailExtractor.extractFrame(context, thumbnail.uri)
+                    if (extracted != null) {
+                        bitmap = extracted
+                    }
+                }
             }
             val loaded = bitmap
             if (loaded != null) {
+                val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
                 Image(
-                    bitmap = loaded.asImageBitmap(),
+                    bitmap = imageBitmap,
                     contentDescription = contentDescription,
                     contentScale = ContentScale.Crop,
                     modifier = modifier
@@ -302,40 +310,42 @@ fun VideoGridCard(
                     )
                 }
 
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = CardElevated
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Play Now", color = TextWhite) },
-                        leadingIcon = {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = CyanAccent)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onPlay()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                if (isFavorite) "Remove Favorite" else "Add to Favorites",
-                                color = TextWhite
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                                contentDescription = null,
-                                tint = GoldHdLight
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onToggleFavorite()
-                        }
-                    )
+                if (menuExpanded) {
+                    DropdownMenu(
+                        expanded = true,
+                        onDismissRequest = { menuExpanded = false },
+                        containerColor = CardElevated
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Play Now", color = TextWhite) },
+                            leadingIcon = {
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = CyanAccent)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onPlay()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (isFavorite) "Remove Favorite" else "Add to Favorites",
+                                    color = TextWhite
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                    contentDescription = null,
+                                    tint = GoldHdLight
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleFavorite()
+                            }
+                        )
+                    }
                 }
             }
         }

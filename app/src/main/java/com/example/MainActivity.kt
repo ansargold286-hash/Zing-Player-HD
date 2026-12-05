@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -24,6 +25,16 @@ const val ROUTE_PLAYER = "player"
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Prevent creating a fresh root instance over an active backgrounded task when returning via launcher icon.
+        if (!isTaskRoot &&
+            intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true &&
+            intent?.action == Intent.ACTION_MAIN
+        ) {
+            finish()
+            return
+        }
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -40,25 +51,25 @@ class MainActivity : ComponentActivity() {
                     enterTransition = {
                         slideIntoContainer(
                             towards = AnimatedContentTransitionScope.SlideDirection.Left,
-                            animationSpec = tween(240)
+                            animationSpec = tween(220)
                         )
                     },
                     exitTransition = {
                         slideOutOfContainer(
                             towards = AnimatedContentTransitionScope.SlideDirection.Left,
-                            animationSpec = tween(240)
+                            animationSpec = tween(220)
                         )
                     },
                     popEnterTransition = {
                         slideIntoContainer(
                             towards = AnimatedContentTransitionScope.SlideDirection.Right,
-                            animationSpec = tween(240)
+                            animationSpec = tween(220)
                         )
                     },
                     popExitTransition = {
                         slideOutOfContainer(
                             towards = AnimatedContentTransitionScope.SlideDirection.Right,
-                            animationSpec = tween(240)
+                            animationSpec = tween(220)
                         )
                     }
                 ) {
@@ -99,11 +110,13 @@ class MainActivity : ComponentActivity() {
                         PlayerScreen(
                             player = viewModel.exoPlayer,
                             uiState = uiState,
+                            playbackProgressFlow = viewModel.playbackProgress,
                             onBack = {
-                                viewModel.pausePlayback()
+                                viewModel.closeVideo()
                                 navController.popBackStack()
                             },
-                            onPauseForBackground = viewModel::pausePlayback,
+                            onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                            onAppForegrounded = viewModel::onPlayerForegrounded,
                             onToggleControlsVisibility = viewModel::toggleControlsVisibility,
                             onTogglePlayPause = viewModel::togglePlayPause,
                             onStepVideo = viewModel::stepVideo,

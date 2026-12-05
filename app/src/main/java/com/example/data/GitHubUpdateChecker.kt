@@ -29,7 +29,7 @@ sealed interface UpdateCheckResult {
 object GitHubUpdateChecker {
 
     const val DEFAULT_REPO_SLUG = "zing-player/zing-player-hd"
-    private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) ZingPlayerHD/1.1"
+    private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) ZingPlayerHD/1.2"
 
     private var cachedEtag: String? = null
     private var cachedSlug: String? = null

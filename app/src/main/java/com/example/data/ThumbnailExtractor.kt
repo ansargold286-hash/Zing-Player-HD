@@ -5,122 +5,116 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import android.provider.OpenableColumns
+import android.os.CancellationSignal
 import android.util.LruCache
 import android.util.Size
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-
-data class LocalVideoMetadata(
-    val displayName: String,
-    val durationSec: Long,
-    val isPortrait: Boolean
-)
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 object ThumbnailExtractor {
 
-    private val frameCache = object : LruCache<String, Bitmap>(64) {}
+    // 16 MB memory-bounded cache holds ~120 scaled 320x200 thumbnails without causing GC/OOM pressure.
+    private const val CACHE_BYTES = 16 * 1024 * 1024
+    private const val THUMB_W = 320
+    private const val THUMB_H = 200
+
+    private val frameCache = object : LruCache<String, Bitmap>(CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return value.allocationByteCount.coerceAtLeast(1024)
+        }
+    }
+
+    private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val decodeSemaphore = Semaphore(permits = 3)
+
+    fun getCachedFrame(uri: Uri): Bitmap? = frameCache.get(uri.toString())
 
     suspend fun extractFrame(context: Context, uri: Uri): Bitmap? {
         val key = uri.toString()
         frameCache.get(key)?.let { return it }
+        if (failedKeys.contains(key)) return null
 
-        return withContext(Dispatchers.IO) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val systemThumb = runCatching {
-                    context.contentResolver.loadThumbnail(uri, Size(360, 240), null)
-                }.getOrNull()
-                if (systemThumb != null) {
-                    frameCache.put(key, systemThumb)
-                    return@withContext systemThumb
-                }
-            }
+        return try {
+            decodeSemaphore.withPermit {
+                frameCache.get(key)?.let { return@withPermit it }
+                if (failedKeys.contains(key)) return@withPermit null
 
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(context, uri)
-                val raw = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.frameAtTime
-                val scaled = raw?.let { bmp ->
-                    val maxDim = 360
-                    val ratio = maxOf(bmp.width, bmp.height).toFloat() / maxDim
-                    if (ratio > 1.1f) {
-                        Bitmap.createScaledBitmap(
-                            bmp,
-                            (bmp.width / ratio).toInt().coerceAtLeast(1),
-                            (bmp.height / ratio).toInt().coerceAtLeast(1),
-                            true
-                        )
-                    } else {
-                        bmp
-                    }
-                }
-                if (scaled != null) {
-                    frameCache.put(key, scaled)
-                }
-                scaled
-            } catch (_: Throwable) {
-                null
-            } finally {
-                runCatching { retriever.release() }
-            }
-        }
-    }
-
-    suspend fun extractMetadata(
-        context: Context,
-        uri: Uri,
-        fallbackName: String? = null
-    ): LocalVideoMetadata = withContext(Dispatchers.IO) {
-        var displayName = fallbackName?.takeIf { it.isNotBlank() } ?: "Video.mp4"
-        if (fallbackName.isNullOrBlank()) {
-            runCatching {
-                context.contentResolver.query(
-                    uri,
-                    arrayOf(OpenableColumns.DISPLAY_NAME),
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) {
-                            cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let {
-                                displayName = it
+                withContext(Dispatchers.IO) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val signal = CancellationSignal()
+                        val systemThumb = suspendCancellableCoroutine<Bitmap?> { cont ->
+                            cont.invokeOnCancellation { signal.cancel() }
+                            val result = runCatching {
+                                context.contentResolver.loadThumbnail(uri, Size(THUMB_W, THUMB_H), signal)
+                            }.getOrNull()
+                            if (cont.isActive) {
+                                cont.resume(result)
                             }
+                        }
+                        if (systemThumb != null) {
+                            frameCache.put(key, systemThumb)
+                            return@withContext systemThumb
+                        }
+                    }
+
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, uri)
+                        val scaled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(
+                                0L,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                THUMB_W,
+                                THUMB_H
+                            )
+                        } else {
+                            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: retriever.frameAtTime
+                            raw?.let { bmp ->
+                                val ratio = maxOf(bmp.width, bmp.height).toFloat() / THUMB_W.toFloat()
+                                if (ratio > 1.15f) {
+                                    val resized = Bitmap.createScaledBitmap(
+                                        bmp,
+                                        (bmp.width / ratio).toInt().coerceAtLeast(1),
+                                        (bmp.height / ratio).toInt().coerceAtLeast(1),
+                                        true
+                                    )
+                                    if (resized !== bmp) bmp.recycle()
+                                    resized
+                                } else {
+                                    bmp
+                                }
+                            }
+                        }
+                        if (scaled != null) {
+                            frameCache.put(key, scaled)
+                        } else {
+                            failedKeys.add(key)
+                        }
+                        scaled
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        failedKeys.add(key)
+                        null
+                    } finally {
+                        withContext(NonCancellable) {
+                            runCatching { retriever.release() }
                         }
                     }
                 }
             }
-        }
-
-        val retriever = MediaMetadataRetriever()
-        var durationSec = 0L
-        var isPortrait = false
-        try {
-            retriever.setDataSource(context, uri)
-            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            durationSec = (durMs / 1000L).coerceAtLeast(0L)
-            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                ?.toIntOrNull() ?: 0
-            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                ?.toIntOrNull() ?: 0
-            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                ?.toIntOrNull() ?: 0
-            val effectiveWidth = if (rotation == 90 || rotation == 270) height else width
-            val effectiveHeight = if (rotation == 90 || rotation == 270) width else height
-            isPortrait = effectiveHeight > effectiveWidth && effectiveWidth > 0
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
-            // Keep safe defaults
-        } finally {
-            runCatching { retriever.release() }
+            null
         }
-
-        LocalVideoMetadata(
-            displayName = displayName,
-            durationSec = durationSec,
-            isPortrait = isPortrait
-        )
     }
 }
