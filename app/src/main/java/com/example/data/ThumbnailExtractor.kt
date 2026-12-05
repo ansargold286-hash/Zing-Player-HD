@@ -20,10 +20,10 @@ import kotlin.coroutines.resume
 
 object ThumbnailExtractor {
 
-    // 16 MB memory-bounded cache holds ~120 scaled 320x200 thumbnails without causing GC/OOM pressure.
-    private const val CACHE_BYTES = 16 * 1024 * 1024
-    private const val THUMB_W = 320
-    private const val THUMB_H = 200
+    // 20 MB memory-bounded cache for crisp 16:9 thumbnails without OOM or GC stalls.
+    private const val CACHE_BYTES = 20 * 1024 * 1024
+    private const val THUMB_W = 480
+    private const val THUMB_H = 270
 
     private val frameCache = object : LruCache<String, Bitmap>(CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int {

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
@@ -30,12 +31,10 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Movie
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -46,17 +45,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -94,6 +93,18 @@ import com.example.ui.theme.TextSlate
 import com.example.ui.theme.TextWhite
 import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletStroke
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+
+/**
+ * Provides whether any outer scroll/slider gesture is active so offscreen/flying items
+ * defer heavy thumbnail decoding until scrolling settles.
+ */
+val LocalIsScrollBusy = compositionLocalOf<() -> Boolean> { { false } }
+
+private val PlaceholderGradient = Brush.linearGradient(
+    colors = listOf(Color(0xFF0F172A), Color(0xFF28246E), Color(0xFF3F1678))
+)
 
 @Composable
 fun ZingLogoMark(
@@ -152,26 +163,19 @@ fun HdBadge(modifier: Modifier = Modifier) {
 
 @Composable
 fun ProceduralThumbnailCanvas(
-    scene: ProceduralScene,
+    @Suppress("UNUSED_PARAMETER") scene: ProceduralScene,
     modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        when (scene) {
-            ProceduralScene.GENERIC_VIDEO -> {
-                drawRect(
-                    brush = Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF312E81), Color(0xFF4C1D95))),
-                    size = size
-                )
-                drawRoundRect(
-                    color = Color(0x3338BDF8),
-                    topLeft = Offset(w * 0.14f, h * 0.22f),
-                    size = Size(w * 0.72f, h * 0.56f),
-                    cornerRadius = CornerRadius(14f, 14f)
-                )
-            }
-        }
+    Box(
+        modifier = modifier.background(PlaceholderGradient),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Filled.PlayArrow,
+            contentDescription = null,
+            tint = Color(0x4DFFFFFF),
+            modifier = Modifier.size(32.dp)
+        )
     }
 }
 
@@ -182,6 +186,8 @@ fun VideoThumbnailView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val isScrollBusy = LocalIsScrollBusy.current
+
     when (thumbnail) {
         is ThumbnailSource.CanvasArt -> {
             ProceduralThumbnailCanvas(
@@ -195,6 +201,10 @@ fun VideoThumbnailView(
             }
             if (bitmap == null) {
                 LaunchedEffect(thumbnail.uri) {
+                    if (isScrollBusy()) {
+                        snapshotFlow { isScrollBusy() }.first { !it }
+                        delay(40L)
+                    }
                     val extracted = ThumbnailExtractor.extractFrame(context, thumbnail.uri)
                     if (extracted != null) {
                         bitmap = extracted
@@ -217,6 +227,57 @@ fun VideoThumbnailView(
                 )
             }
         }
+    }
+}
+
+/**
+ * Large YouTube-style Home slider card (~92%-96% screen width, ~200dp-220dp height, subtle rounded corners).
+ * Displays ONLY the thumbnail and clean video title (max 2 lines) with zero badges, counts, timestamps, or menus.
+ */
+@Composable
+fun HomeSliderVideoCard(
+    video: VideoItem,
+    cardWidth: Dp,
+    thumbHeight: Dp,
+    onPlay: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .width(cardWidth)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onPlay)
+            .testTag("home_slider_card_${video.id}")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(thumbHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(CardSlate)
+                .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+        ) {
+            VideoThumbnailView(
+                thumbnail = video.thumbnail,
+                contentDescription = video.title,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = video.title,
+            color = TextWhite,
+            fontSize = 15.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
+        )
     }
 }
 
@@ -374,7 +435,6 @@ fun ZingBottomNavBar(
                 BottomNavTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
                 BottomNavTab.VIDEOS -> if (selected) Icons.Filled.Movie else Icons.Outlined.Movie
                 BottomNavTab.FOLDERS -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
-                BottomNavTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
             }
             val tint = if (selected) VioletBright else TextSlate
 

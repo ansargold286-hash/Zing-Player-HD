@@ -14,6 +14,7 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.annotation.OptIn
+import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -37,8 +38,10 @@ import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
+import com.example.model.HomeVideoCategory
 import com.example.model.MediaAccessState
 import com.example.model.VideoItem
+import com.example.model.classifyHomeVideoCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -75,10 +78,13 @@ data class PlaybackProgress(
 data class ZingUiState(
     val videos: List<VideoItem> = emptyList(),
     val filteredVideos: List<VideoItem> = emptyList(),
-    val recentVideos: List<VideoItem> = emptyList(),
-    val remainingHomeVideos: List<VideoItem> = emptyList(),
+    val shortVideos: List<VideoItem> = emptyList(),
+    val tvShowVideos: List<VideoItem> = emptyList(),
+    val movieVideos: List<VideoItem> = emptyList(),
     val folderGroups: List<FolderGroup> = emptyList(),
     val activeBottomTab: BottomNavTab = BottomNavTab.HOME,
+    val selectedFolderName: String? = null,
+    val showSettingsDialog: Boolean = false,
     val mediaAccessState: MediaAccessState = MediaAccessState.NOT_GRANTED,
     val isScanningDeviceMedia: Boolean = false,
     val cacheInitialized: Boolean = false,
@@ -126,14 +132,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
-        // Fast keyframe seeking prevents decoder stalls when scrubbing or skipping +/-10s.
         setSeekParameters(SeekParameters.CLOSEST_SYNC)
     }
 
     private val _uiState = MutableStateFlow(ZingUiState())
     val uiState: StateFlow<ZingUiState> = _uiState.asStateFlow()
 
-    // Separate progress flow so 250ms timeline updates never trigger Home/Player root recompositions.
     private val _playbackProgress = MutableStateFlow(PlaybackProgress())
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
 
@@ -152,6 +156,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var lastMediaSyncElapsedMs = 0L
     private var speedBeforeBoost: Float? = null
     private var shouldResumeOnForeground: Boolean = false
+    private var skipDeviceSyncForTest: Boolean = false
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -279,6 +284,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun initializeVideoLibraryFromCacheThenSync() {
+        if (skipDeviceSyncForTest) return
         if (hasInitializedLibrary) return
         hasInitializedLibrary = true
 
@@ -307,7 +313,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     isScanning = false,
                     cacheReady = true
                 )
-                // Silent background sync with zero loading indicator
                 refreshDeviceVideosInBackground(showSpinner = false, showFeedbackToast = false)
             } else {
                 _uiState.update {
@@ -322,6 +327,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun syncDeviceVideosIfPermitted() {
+        if (skipDeviceSyncForTest) return
         if (!hasMediaPermission()) {
             val state = _uiState.value
             if (state.videos.isNotEmpty() || state.mediaAccessState == MediaAccessState.GRANTED) {
@@ -333,9 +339,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         mediaAccessState = MediaAccessState.DENIED,
                         videos = emptyList(),
                         filteredVideos = emptyList(),
-                        recentVideos = emptyList(),
-                        remainingHomeVideos = emptyList(),
+                        shortVideos = emptyList(),
+                        tvShowVideos = emptyList(),
+                        movieVideos = emptyList(),
                         folderGroups = emptyList(),
+                        selectedFolderName = null,
                         isScanningDeviceMedia = false
                     )
                 }
@@ -352,7 +360,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 refreshDeviceVideosInBackground(showSpinner = true, showFeedbackToast = false)
             }
         } else if (now - lastMediaSyncElapsedMs >= 60_000L) {
-            // Silently check for newly added/deleted videos at most once per minute without spinner
             refreshDeviceVideosInBackground(showSpinner = false, showFeedbackToast = false)
         }
     }
@@ -379,9 +386,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     mediaAccessState = MediaAccessState.DENIED,
                     videos = emptyList(),
                     filteredVideos = emptyList(),
-                    recentVideos = emptyList(),
-                    remainingHomeVideos = emptyList(),
+                    shortVideos = emptyList(),
+                    tvShowVideos = emptyList(),
+                    movieVideos = emptyList(),
                     folderGroups = emptyList(),
+                    selectedFolderName = null,
                     isScanningDeviceMedia = false
                 )
             }
@@ -395,9 +404,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     isScanningDeviceMedia = false,
                     videos = emptyList(),
                     filteredVideos = emptyList(),
-                    recentVideos = emptyList(),
-                    remainingHomeVideos = emptyList(),
-                    folderGroups = emptyList()
+                    shortVideos = emptyList(),
+                    tvShowVideos = emptyList(),
+                    movieVideos = emptyList(),
+                    folderGroups = emptyList(),
+                    selectedFolderName = null
                 )
             }
             return
@@ -407,6 +418,25 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             showFeedbackToast = showFeedbackToast,
             forceScan = true
         )
+    }
+
+    @VisibleForTesting
+    fun applyScannedVideosForTest(items: List<VideoItem>) {
+        skipDeviceSyncForTest = true
+        val computed = computeProjectionsSync(items, _uiState.value.searchQuery)
+        _uiState.update {
+            it.copy(
+                videos = items,
+                filteredVideos = computed.filtered,
+                shortVideos = computed.shorts,
+                tvShowVideos = computed.tvShows,
+                movieVideos = computed.movies,
+                folderGroups = computed.folders,
+                mediaAccessState = MediaAccessState.GRANTED,
+                isScanningDeviceMedia = false,
+                cacheInitialized = true
+            )
+        }
     }
 
     private fun refreshDeviceVideosInBackground(
@@ -478,14 +508,18 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val updatedCurrent = state.currentVideo?.let { cur ->
                 newVideos.firstOrNull { it.id == cur.id } ?: cur
             }
-            // Re-filter only if search query stayed identical; otherwise keep current query projection
+            val validSelectedFolder = state.selectedFolderName?.takeIf { sel ->
+                computed.folders.any { it.name == sel }
+            }
             if (state.searchQuery == query) {
                 state.copy(
                     videos = newVideos,
                     filteredVideos = computed.filtered,
-                    recentVideos = computed.recent,
-                    remainingHomeVideos = computed.remaining,
+                    shortVideos = computed.shorts,
+                    tvShowVideos = computed.tvShows,
+                    movieVideos = computed.movies,
                     folderGroups = computed.folders,
+                    selectedFolderName = validSelectedFolder,
                     currentVideo = updatedCurrent,
                     mediaAccessState = accessState,
                     isScanningDeviceMedia = isScanning,
@@ -508,15 +542,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     private data class VideoProjections(
         val filtered: List<VideoItem>,
-        val recent: List<VideoItem>,
-        val remaining: List<VideoItem>,
+        val shorts: List<VideoItem>,
+        val tvShows: List<VideoItem>,
+        val movies: List<VideoItem>,
         val folders: List<FolderGroup>
     )
 
-    private suspend fun computeProjections(
-        source: List<VideoItem>,
-        rawQuery: String
-    ): VideoProjections = withContext(Dispatchers.Default) {
+    private fun computeProjectionsSync(source: List<VideoItem>, rawQuery: String): VideoProjections {
         val q = rawQuery.trim().lowercase()
         val filtered = if (q.isEmpty()) {
             source
@@ -525,17 +557,39 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 it.title.lowercase().contains(q) || it.folderName.lowercase().contains(q)
             }
         }
-        val recent = filtered.take(6)
-        val remaining = if (filtered.size > 6) filtered.drop(6) else emptyList()
-        val folders = filtered.groupBy { it.folderName }
-            .entries
-            .map { (name, list) -> FolderGroup(name = name, videos = list) }
-        VideoProjections(
+        val shorts = ArrayList<VideoItem>()
+        val tvShows = ArrayList<VideoItem>()
+        val movies = ArrayList<VideoItem>()
+        val folderMap = LinkedHashMap<String, MutableList<VideoItem>>()
+
+        for (item in filtered) {
+            when (classifyHomeVideoCategory(item.durationSec, item.hasKnownDuration)) {
+                HomeVideoCategory.SHORT_VIDEOS -> shorts.add(item)
+                HomeVideoCategory.TV_SHOWS -> tvShows.add(item)
+                HomeVideoCategory.MOVIES -> movies.add(item)
+                null -> Unit
+            }
+            folderMap.getOrPut(item.folderName) { ArrayList() }.add(item)
+        }
+
+        val folders = folderMap.entries.map { (name, list) ->
+            FolderGroup(name = name, videos = list)
+        }
+
+        return VideoProjections(
             filtered = filtered,
-            recent = recent,
-            remaining = remaining,
+            shorts = shorts,
+            tvShows = tvShows,
+            movies = movies,
             folders = folders
         )
+    }
+
+    private suspend fun computeProjections(
+        source: List<VideoItem>,
+        rawQuery: String
+    ): VideoProjections = withContext(Dispatchers.Default) {
+        computeProjectionsSync(source, rawQuery)
     }
 
     private fun scheduleProjectionUpdate(source: List<VideoItem>, query: String) {
@@ -546,8 +600,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 if (state.searchQuery == query && state.videos == source) {
                     state.copy(
                         filteredVideos = computed.filtered,
-                        recentVideos = computed.recent,
-                        remainingHomeVideos = computed.remaining,
+                        shortVideos = computed.shorts,
+                        tvShowVideos = computed.tvShows,
+                        movieVideos = computed.movies,
                         folderGroups = computed.folders
                     )
                 } else {
@@ -733,9 +788,33 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectBottomTab(tab: BottomNavTab) {
-        if (_uiState.value.activeBottomTab != tab) {
-            _uiState.update { it.copy(activeBottomTab = tab) }
+        _uiState.update { state ->
+            when {
+                tab == BottomNavTab.FOLDERS &&
+                    state.activeBottomTab == BottomNavTab.FOLDERS &&
+                    state.selectedFolderName != null -> {
+                    state.copy(selectedFolderName = null)
+                }
+                state.activeBottomTab != tab -> state.copy(activeBottomTab = tab)
+                else -> state
+            }
         }
+    }
+
+    fun openFolder(folderName: String) {
+        _uiState.update { it.copy(selectedFolderName = folderName) }
+    }
+
+    fun closeFolder() {
+        _uiState.update { it.copy(selectedFolderName = null) }
+    }
+
+    fun openSettingsDialog() {
+        _uiState.update { it.copy(showSettingsDialog = true) }
+    }
+
+    fun closeSettingsDialog() {
+        _uiState.update { it.copy(showSettingsDialog = false) }
     }
 
     fun openVideo(video: VideoItem, startFromBeginning: Boolean = true) {
@@ -829,14 +908,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.volume = if (liveVol == 0) 0f else 1.0f
         exoPlayer.repeatMode = _uiState.value.repeatMode
         exoPlayer.playWhenReady = true
-    }
-
-    fun pausePlayback() {
-        if (_uiState.value.isPreviewFallbackMode) {
-            _uiState.update { it.copy(isPlaying = false) }
-        } else {
-            exoPlayer.pause()
-        }
     }
 
     fun toggleControlsVisibility() {

@@ -17,8 +17,13 @@ enum class AspectMode(val label: String) {
 enum class BottomNavTab(val label: String) {
     HOME("Home"),
     VIDEOS("Videos"),
-    FOLDERS("Folders"),
-    SETTINGS("Settings")
+    FOLDERS("Folders")
+}
+
+enum class HomeVideoCategory(val label: String) {
+    SHORT_VIDEOS("Short Videos"),
+    TV_SHOWS("TV Shows"),
+    MOVIES("Movies")
 }
 
 enum class MediaAccessState {
@@ -47,8 +52,28 @@ data class VideoItem(
     val mediaUrl: String,
     val thumbnail: ThumbnailSource,
     val fallbackCaption: String,
-    val isDeviceVideo: Boolean = true
+    val isDeviceVideo: Boolean = true,
+    val hasKnownDuration: Boolean = durationSec > 0L
 )
+
+/**
+ * Automatic duration sensor classifying videos into the three Home categories:
+ * - Short Videos: strictly under 1 minute (1..59 seconds)
+ * - TV Shows: 15 minutes up to 30 minutes (900..1800 seconds)
+ * - Movies: 1 hour or longer (3600+ seconds)
+ */
+fun classifyHomeVideoCategory(
+    durationSec: Long,
+    hasKnownDuration: Boolean = true
+): HomeVideoCategory? {
+    if (!hasKnownDuration || durationSec <= 0L) return null
+    return when {
+        durationSec < 60L -> HomeVideoCategory.SHORT_VIDEOS
+        durationSec in 900L..1800L -> HomeVideoCategory.TV_SHOWS
+        durationSec >= 3600L -> HomeVideoCategory.MOVIES
+        else -> null
+    }
+}
 
 fun formatDurationClock(totalSeconds: Long): String {
     val safe = totalSeconds.coerceAtLeast(0L)

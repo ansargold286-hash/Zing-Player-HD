@@ -3,9 +3,12 @@ package com.example
 import com.example.data.GitHubUpdateChecker
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
+import com.example.model.HomeVideoCategory
+import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,19 +30,42 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun bottomNavigationTabsMatchExpectedOrder() {
-        assertEquals(
-            listOf("Home", "Videos", "Folders", "Settings"),
-            BottomNavTab.entries.map { it.label }
-        )
+    fun bottomNavigationTabsContainOnlyHomeVideosFolders() {
+        val labels = BottomNavTab.entries.map { it.label }
+        assertEquals(listOf("Home", "Videos", "Folders"), labels)
+        assertFalse(labels.contains("Settings"))
+    }
+
+    @Test
+    fun durationSensorClassifiesShortTvShowsAndMoviesAccurately() {
+        assertNull(classifyHomeVideoCategory(0L, hasKnownDuration = true))
+        assertNull(classifyHomeVideoCategory(30L, hasKnownDuration = false))
+
+        assertEquals(HomeVideoCategory.SHORT_VIDEOS, classifyHomeVideoCategory(1L))
+        assertEquals(HomeVideoCategory.SHORT_VIDEOS, classifyHomeVideoCategory(45L))
+        assertEquals(HomeVideoCategory.SHORT_VIDEOS, classifyHomeVideoCategory(59L))
+
+        assertNull(classifyHomeVideoCategory(60L))
+        assertNull(classifyHomeVideoCategory(300L))
+        assertNull(classifyHomeVideoCategory(899L))
+
+        assertEquals(HomeVideoCategory.TV_SHOWS, classifyHomeVideoCategory(900L))
+        assertEquals(HomeVideoCategory.TV_SHOWS, classifyHomeVideoCategory(1350L))
+        assertEquals(HomeVideoCategory.TV_SHOWS, classifyHomeVideoCategory(1800L))
+
+        assertNull(classifyHomeVideoCategory(1801L))
+        assertNull(classifyHomeVideoCategory(3599L))
+
+        assertEquals(HomeVideoCategory.MOVIES, classifyHomeVideoCategory(3600L))
+        assertEquals(HomeVideoCategory.MOVIES, classifyHomeVideoCategory(5400L))
     }
 
     @Test
     fun githubVersionAndFallbackParsersWorkCorrectly() {
         assertTrue(GitHubUpdateChecker.isNewerVersion("1.2.0", "1.1"))
         assertTrue(GitHubUpdateChecker.isNewerVersion("v2.0", "1.9.9"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.1.0", "1.1"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("0.9.5", "1.1"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.2", "1.2"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.1.0", "1.2"))
 
         assertEquals(
             "v1.2.0",

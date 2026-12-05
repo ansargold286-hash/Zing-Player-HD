@@ -30,19 +30,25 @@ object VideoCacheRepository {
                 val mediaUrl = obj.optString("mediaUrl")
                 if (id.isBlank() || mediaUrl.isBlank()) continue
                 val parsedUri = Uri.parse(mediaUrl)
+                val durSec = obj.optLong("durationSec", 0L).coerceAtLeast(0L)
+                val hasKnown = obj.optBoolean(
+                    "hasKnownDuration",
+                    obj.optString("durationText").let { it.isNotBlank() && it != "HD" }
+                )
                 result.add(
                     VideoItem(
                         id = id,
                         title = title.ifBlank { "Video.mp4" },
                         folderName = obj.optString("folderName").ifBlank { "Device Videos" },
                         isRecent = obj.optBoolean("isRecent", i < 6),
-                        durationSec = obj.optLong("durationSec", 1L).coerceAtLeast(1L),
+                        durationSec = durSec,
                         durationText = obj.optString("durationText").ifBlank { "HD" },
                         aspectHintPortrait = obj.optBoolean("aspectHintPortrait", false),
                         mediaUrl = mediaUrl,
                         thumbnail = ThumbnailSource.LocalVideoUri(parsedUri),
                         fallbackCaption = obj.optString("fallbackCaption").ifBlank { title },
-                        isDeviceVideo = obj.optBoolean("isDeviceVideo", true)
+                        isDeviceVideo = obj.optBoolean("isDeviceVideo", true),
+                        hasKnownDuration = hasKnown
                     )
                 )
             }
@@ -67,6 +73,7 @@ object VideoCacheRepository {
                     put("mediaUrl", item.mediaUrl)
                     put("fallbackCaption", item.fallbackCaption)
                     put("isDeviceVideo", item.isDeviceVideo)
+                    put("hasKnownDuration", item.hasKnownDuration)
                 }
                 array.put(obj)
             }

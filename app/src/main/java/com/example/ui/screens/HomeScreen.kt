@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -36,12 +37,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
@@ -63,6 +67,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +88,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -94,11 +100,14 @@ import com.example.R
 import com.example.data.GitHubReleaseInfo
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
+import com.example.model.HomeVideoCategory
 import com.example.model.VideoItem
 import com.example.ui.FolderGroup
 import com.example.ui.UpdateDownloadState
 import com.example.ui.ZingUiState
 import com.example.ui.components.HdBadge
+import com.example.ui.components.HomeSliderVideoCard
+import com.example.ui.components.LocalIsScrollBusy
 import com.example.ui.components.ToastPill
 import com.example.ui.components.VideoGridCard
 import com.example.ui.components.ZingBottomNavBar
@@ -137,6 +146,10 @@ fun HomeScreen(
     onToggleSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectBottomTab: (BottomNavTab) -> Unit,
+    onOpenFolder: (String) -> Unit,
+    onCloseFolder: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCloseSettings: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
     onToggleFavorite: (String) -> Unit,
     onSetDefaultAspect: (AspectMode) -> Unit,
@@ -153,9 +166,16 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
 
-    BackHandler(enabled = uiState.activeBottomTab != BottomNavTab.HOME || uiState.isSearchOpen) {
+    BackHandler(
+        enabled = uiState.showSettingsDialog ||
+            uiState.isSearchOpen ||
+            (uiState.activeBottomTab == BottomNavTab.FOLDERS && uiState.selectedFolderName != null) ||
+            uiState.activeBottomTab != BottomNavTab.HOME
+    ) {
         when {
+            uiState.showSettingsDialog -> onCloseSettings()
             uiState.isSearchOpen -> onToggleSearch()
+            uiState.activeBottomTab == BottomNavTab.FOLDERS && uiState.selectedFolderName != null -> onCloseFolder()
             uiState.activeBottomTab != BottomNavTab.HOME -> onSelectBottomTab(BottomNavTab.HOME)
         }
     }
@@ -218,7 +238,7 @@ fun HomeScreen(
             HomeTopBar(
                 onToggleSearch = onToggleSearch,
                 onRefreshVideos = onRefreshVideos,
-                onOpenSettings = { onSelectBottomTab(BottomNavTab.SETTINGS) },
+                onOpenSettings = onOpenSettings,
                 onShowDecoderStatus = {
                     val status = if (uiState.preferences.hardwareDecoderEnabled) "HW+ Active" else "Software"
                     onShowToast("Zing Player HD • $status")
@@ -241,74 +261,77 @@ fun HomeScreen(
                 }
             }
 
-            BoxWithConstraints(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.TopCenter
+            CompositionLocalProvider(
+                LocalIsScrollBusy provides {
+                    homeListState.isScrollInProgress ||
+                        videosListState.isScrollInProgress ||
+                        foldersListState.isScrollInProgress
+                }
             ) {
-                val columns = if (maxWidth >= 600.dp) 4 else 3
-                val contentWidthMod = Modifier
-                    .widthIn(max = 900.dp)
-                    .fillMaxSize()
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    val containerWidth = maxWidth.coerceAtMost(900.dp)
+                    val columns = if (maxWidth >= 600.dp) 4 else 3
+                    val sliderCardWidth = if (maxWidth >= 600.dp) {
+                        (containerWidth * 0.56f).coerceIn(340.dp, 420.dp)
+                    } else {
+                        (containerWidth * 0.93f).coerceAtLeast(240.dp)
+                    }
+                    val sliderThumbHeight = (sliderCardWidth * 9f / 16f).coerceIn(200.dp, 220.dp)
 
-                when (uiState.activeBottomTab) {
-                    BottomNavTab.HOME -> {
-                        HomeTabContent(
-                            listState = homeListState,
-                            filteredVideos = uiState.filteredVideos,
-                            recentVideos = uiState.recentVideos,
-                            remainingVideos = uiState.remainingHomeVideos,
-                            isScanning = uiState.isScanningDeviceMedia,
-                            isSearching = isSearching,
-                            columns = columns,
-                            favoriteIds = uiState.preferences.favoriteIds,
-                            onOpenVideo = onOpenVideo,
-                            onToggleFavorite = onToggleFavorite,
-                            onSeeAllVideos = { onSelectBottomTab(BottomNavTab.VIDEOS) },
-                            modifier = contentWidthMod
-                        )
-                    }
-                    BottomNavTab.VIDEOS -> {
-                        VideosTabContent(
-                            listState = videosListState,
-                            videos = uiState.filteredVideos,
-                            isScanning = uiState.isScanningDeviceMedia,
-                            isSearching = isSearching,
-                            columns = columns,
-                            favoriteIds = uiState.preferences.favoriteIds,
-                            onOpenVideo = onOpenVideo,
-                            onToggleFavorite = onToggleFavorite,
-                            modifier = contentWidthMod
-                        )
-                    }
-                    BottomNavTab.FOLDERS -> {
-                        FoldersTabContent(
-                            listState = foldersListState,
-                            folderGroups = uiState.folderGroups,
-                            isScanning = uiState.isScanningDeviceMedia,
-                            isSearching = isSearching,
-                            columns = columns,
-                            favoriteIds = uiState.preferences.favoriteIds,
-                            onOpenVideo = onOpenVideo,
-                            onToggleFavorite = onToggleFavorite,
-                            modifier = contentWidthMod
-                        )
-                    }
-                    BottomNavTab.SETTINGS -> {
-                        SettingsContent(
-                            listState = settingsListState,
-                            uiState = uiState,
-                            onSetDefaultAspect = onSetDefaultAspect,
-                            onSetDefaultSpeed = onSetDefaultSpeed,
-                            onSetAutoPlayNext = onSetAutoPlayNext,
-                            onSetHwDecoder = onSetHwDecoder,
-                            onSetSubtitlesDefault = onSetSubtitlesDefault,
-                            onSetGithubRepoSlug = onSetGithubRepoSlug,
-                            onSetAutoCheckUpdates = onSetAutoCheckUpdates,
-                            onCheckForUpdates = onCheckForUpdates,
-                            modifier = contentWidthMod
-                        )
+                    val contentWidthMod = Modifier
+                        .widthIn(max = 900.dp)
+                        .fillMaxSize()
+
+                    when (uiState.activeBottomTab) {
+                        BottomNavTab.HOME -> {
+                            HomeTabContent(
+                                listState = homeListState,
+                                filteredVideos = uiState.filteredVideos,
+                                shortVideos = uiState.shortVideos,
+                                tvShowVideos = uiState.tvShowVideos,
+                                movieVideos = uiState.movieVideos,
+                                sliderCardWidth = sliderCardWidth,
+                                sliderThumbHeight = sliderThumbHeight,
+                                isScanning = uiState.isScanningDeviceMedia,
+                                isSearching = isSearching,
+                                onOpenVideo = onOpenVideo,
+                                modifier = contentWidthMod
+                            )
+                        }
+                        BottomNavTab.VIDEOS -> {
+                            VideosTabContent(
+                                listState = videosListState,
+                                videos = uiState.filteredVideos,
+                                isScanning = uiState.isScanningDeviceMedia,
+                                isSearching = isSearching,
+                                columns = columns,
+                                favoriteIds = uiState.preferences.favoriteIds,
+                                onOpenVideo = onOpenVideo,
+                                onToggleFavorite = onToggleFavorite,
+                                modifier = contentWidthMod
+                            )
+                        }
+                        BottomNavTab.FOLDERS -> {
+                            FoldersTabContent(
+                                listState = foldersListState,
+                                folderGroups = uiState.folderGroups,
+                                selectedFolderName = uiState.selectedFolderName,
+                                isScanning = uiState.isScanningDeviceMedia,
+                                isSearching = isSearching,
+                                columns = columns,
+                                favoriteIds = uiState.preferences.favoriteIds,
+                                onOpenFolder = onOpenFolder,
+                                onCloseFolder = onCloseFolder,
+                                onOpenVideo = onOpenVideo,
+                                onToggleFavorite = onToggleFavorite,
+                                modifier = contentWidthMod
+                            )
+                        }
                     }
                 }
             }
@@ -319,10 +342,32 @@ fun HomeScreen(
             )
         }
 
+        // Player Settings accessible cleanly via top 3-dot menu (removed from bottom bar)
+        AnimatedVisibility(
+            visible = uiState.showSettingsDialog,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            SettingsModalOverlay(
+                listState = settingsListState,
+                uiState = uiState,
+                onClose = onCloseSettings,
+                onSetDefaultAspect = onSetDefaultAspect,
+                onSetDefaultSpeed = onSetDefaultSpeed,
+                onSetAutoPlayNext = onSetAutoPlayNext,
+                onSetHwDecoder = onSetHwDecoder,
+                onSetSubtitlesDefault = onSetSubtitlesDefault,
+                onSetGithubRepoSlug = onSetGithubRepoSlug,
+                onSetAutoCheckUpdates = onSetAutoCheckUpdates,
+                onCheckForUpdates = onCheckForUpdates
+            )
+        }
+
         // Small "App Update" popup when a newer GitHub release is found
         val availableRelease = uiState.availableUpdate
         AnimatedVisibility(
-            visible = uiState.updatePopupVisible && availableRelease != null,
+            visible = uiState.updatePopupVisible && availableRelease != null && !uiState.showSettingsDialog,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -735,79 +780,160 @@ private fun LazyListScope.virtualizedVideoGridRows(
 private fun HomeTabContent(
     listState: LazyListState,
     filteredVideos: List<VideoItem>,
-    recentVideos: List<VideoItem>,
-    remainingVideos: List<VideoItem>,
+    shortVideos: List<VideoItem>,
+    tvShowVideos: List<VideoItem>,
+    movieVideos: List<VideoItem>,
+    sliderCardWidth: Dp,
+    sliderThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
-    columns: Int,
-    favoriteIds: Set<String>,
     onOpenVideo: (VideoItem) -> Unit,
-    onToggleFavorite: (String) -> Unit,
-    onSeeAllVideos: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
         state = listState,
-        modifier = modifier,
-        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = modifier.testTag("home_lazy_column"),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         if (!isSearching) {
             item(key = "home_hero_banner", contentType = "banner") {
-                HeroPromoBanner(
-                    onClick = {
-                        filteredVideos.firstOrNull()?.let(onOpenVideo)
-                    }
-                )
+                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    HeroPromoBanner(
+                        onClick = {
+                            (shortVideos.firstOrNull()
+                                ?: tvShowVideos.firstOrNull()
+                                ?: movieVideos.firstOrNull()
+                                ?: filteredVideos.firstOrNull())?.let(onOpenVideo)
+                        }
+                    )
+                }
             }
         }
 
         if (isScanning && filteredVideos.isEmpty()) {
             item(key = "home_scanning", contentType = "status") {
-                ScanningVideosCard()
+                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    ScanningVideosCard()
+                }
             }
         } else if (filteredVideos.isEmpty()) {
             item(key = "home_empty", contentType = "status") {
-                EmptyVideosCard(
-                    title = stringResource(R.string.empty_no_videos),
-                    subtitle = if (isSearching) stringResource(R.string.empty_search) else null
+                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    EmptyVideosCard(
+                        title = stringResource(R.string.empty_no_videos),
+                        subtitle = if (isSearching) stringResource(R.string.empty_search) else null
+                    )
+                }
+            }
+        } else {
+            item(key = "home_cat_short", contentType = "category_slider") {
+                HomeCategorySliderSection(
+                    category = HomeVideoCategory.SHORT_VIDEOS,
+                    title = stringResource(R.string.section_short_videos),
+                    videos = shortVideos,
+                    cardWidth = sliderCardWidth,
+                    thumbHeight = sliderThumbHeight,
+                    onOpenVideo = onOpenVideo
+                )
+            }
+
+            item(key = "home_cat_tv", contentType = "category_slider") {
+                HomeCategorySliderSection(
+                    category = HomeVideoCategory.TV_SHOWS,
+                    title = stringResource(R.string.section_tv_shows),
+                    videos = tvShowVideos,
+                    cardWidth = sliderCardWidth,
+                    thumbHeight = sliderThumbHeight,
+                    onOpenVideo = onOpenVideo
+                )
+            }
+
+            item(key = "home_cat_movies", contentType = "category_slider") {
+                HomeCategorySliderSection(
+                    category = HomeVideoCategory.MOVIES,
+                    title = stringResource(R.string.section_movies),
+                    videos = movieVideos,
+                    cardWidth = sliderCardWidth,
+                    thumbHeight = sliderThumbHeight,
+                    onOpenVideo = onOpenVideo
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeCategorySliderSection(
+    category: HomeVideoCategory,
+    title: String,
+    videos: List<VideoItem>,
+    cardWidth: Dp,
+    thumbHeight: Dp,
+    onOpenVideo: (VideoItem) -> Unit
+) {
+    val rowState = rememberLazyListState()
+    val parentBusy = LocalIsScrollBusy.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_category_${category.name.lowercase()}"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextWhite,
+            modifier = Modifier.padding(horizontal = 14.dp)
+        )
+
+        if (videos.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardSlate)
+                    .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 18.dp)
+                    .testTag("empty_category_${category.name.lowercase()}"),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = "No $title detected",
+                    color = TextDim,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
         } else {
-            item(key = "home_hdr_recent", contentType = "header") {
-                SectionHeader(
-                    title = if (isSearching) "Matching Videos (${filteredVideos.size})" else stringResource(R.string.section_recently_added),
-                    actionText = stringResource(R.string.action_see_all),
-                    onActionClick = onSeeAllVideos
-                )
-            }
-
-            virtualizedVideoGridRows(
-                keyPrefix = "home_recent",
-                videos = if (isSearching) filteredVideos else recentVideos,
-                columns = columns,
-                favoriteIds = favoriteIds,
-                onOpenVideo = onOpenVideo,
-                onToggleFavorite = onToggleFavorite
-            )
-
-            if (!isSearching && remainingVideos.isNotEmpty()) {
-                item(key = "home_hdr_all", contentType = "header") {
-                    SectionHeader(
-                        title = stringResource(R.string.section_all_videos),
-                        actionText = stringResource(R.string.action_see_all),
-                        onActionClick = onSeeAllVideos
-                    )
+            CompositionLocalProvider(
+                LocalIsScrollBusy provides { parentBusy() || rowState.isScrollInProgress }
+            ) {
+                LazyRow(
+                    state = rowState,
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_slider_row_${category.name.lowercase()}")
+                ) {
+                    items(
+                        items = videos,
+                        key = { "${category.name}_${it.id}" },
+                        contentType = { "home_slider_card" }
+                    ) { video ->
+                        HomeSliderVideoCard(
+                            video = video,
+                            cardWidth = cardWidth,
+                            thumbHeight = thumbHeight,
+                            onPlay = { onOpenVideo(video) }
+                        )
+                    }
                 }
-
-                virtualizedVideoGridRows(
-                    keyPrefix = "home_all",
-                    videos = remainingVideos,
-                    columns = columns,
-                    favoriteIds = favoriteIds,
-                    onOpenVideo = onOpenVideo,
-                    onToggleFavorite = onToggleFavorite
-                )
             }
         }
     }
@@ -827,7 +953,7 @@ private fun VideosTabContent(
 ) {
     LazyColumn(
         state = listState,
-        modifier = modifier,
+        modifier = modifier.testTag("videos_lazy_column"),
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -866,69 +992,167 @@ private fun VideosTabContent(
 private fun FoldersTabContent(
     listState: LazyListState,
     folderGroups: List<FolderGroup>,
+    selectedFolderName: String?,
     isScanning: Boolean,
     isSearching: Boolean,
     columns: Int,
     favoriteIds: Set<String>,
+    onOpenFolder: (String) -> Unit,
+    onCloseFolder: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
     onToggleFavorite: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    LazyColumn(
-        state = listState,
-        modifier = modifier,
-        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item(key = "folders_hdr", contentType = "header") {
-            Text(
-                text = "Folders (${folderGroups.size})",
-                style = MaterialTheme.typography.titleMedium,
-                color = TextWhite
-            )
-        }
-        if (isScanning && folderGroups.isEmpty()) {
-            item(key = "folders_scanning", contentType = "status") {
-                ScanningVideosCard()
-            }
-        } else if (folderGroups.isEmpty()) {
-            item(key = "folders_empty", contentType = "status") {
-                EmptyVideosCard(
-                    title = stringResource(R.string.empty_no_videos),
-                    subtitle = if (isSearching) stringResource(R.string.empty_search) else null
-                )
-            }
-        } else {
-            folderGroups.forEach { group ->
-                item(key = "folder_hdr_${group.name}", contentType = "folder_header") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 4.dp)
+    val activeFolder = remember(folderGroups, selectedFolderName) {
+        selectedFolderName?.let { name -> folderGroups.firstOrNull { it.name == name } }
+    }
+
+    if (activeFolder != null) {
+        val folderVideosState = rememberLazyListState()
+        LazyColumn(
+            state = folderVideosState,
+            modifier = modifier.testTag("folder_detail_lazy_column"),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item(key = "folder_detail_hdr", contentType = "header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(
+                        onClick = onCloseFolder,
+                        modifier = Modifier.testTag("folder_back_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Folder,
-                            contentDescription = null,
-                            tint = CyanAccent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "${group.name} (${group.videos.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = TextWhite
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to folders",
+                            tint = TextWhite
                         )
                     }
+                    Icon(
+                        imageVector = Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "${activeFolder.name} (${activeFolder.videos.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextWhite
+                    )
                 }
-                virtualizedVideoGridRows(
-                    keyPrefix = "folder_${group.name}",
-                    videos = group.videos,
-                    columns = columns,
-                    favoriteIds = favoriteIds,
-                    onOpenVideo = onOpenVideo,
-                    onToggleFavorite = onToggleFavorite
+            }
+            virtualizedVideoGridRows(
+                keyPrefix = "folder_detail_${activeFolder.name}",
+                videos = activeFolder.videos,
+                columns = columns,
+                favoriteIds = favoriteIds,
+                onOpenVideo = onOpenVideo,
+                onToggleFavorite = onToggleFavorite
+            )
+        }
+    } else {
+        LazyColumn(
+            state = listState,
+            modifier = modifier.testTag("folders_lazy_column"),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item(key = "folders_hdr", contentType = "header") {
+                Text(
+                    text = "Folders (${folderGroups.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextWhite,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
+            }
+            if (isScanning && folderGroups.isEmpty()) {
+                item(key = "folders_scanning", contentType = "status") {
+                    ScanningVideosCard()
+                }
+            } else if (folderGroups.isEmpty()) {
+                item(key = "folders_empty", contentType = "status") {
+                    EmptyVideosCard(
+                        title = stringResource(R.string.empty_no_videos),
+                        subtitle = if (isSearching) stringResource(R.string.empty_search) else null
+                    )
+                }
+            } else {
+                items(
+                    items = folderGroups,
+                    key = { "folder_item_${it.name}" },
+                    contentType = { "folder_card" }
+                ) { group ->
+                    FolderItemCard(
+                        group = group,
+                        onClick = { onOpenFolder(group.name) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderItemCard(
+    group: FolderGroup,
+    onClick: () -> Unit
+) {
+    val countLabel = if (group.videos.size == 1) "1 video" else "${group.videos.size} videos"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(14.dp))
+            .background(CardSlate)
+            .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .testTag("folder_card_${group.name}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(IndigoCore.copy(alpha = 0.22f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Folder,
+                    contentDescription = null,
+                    tint = CyanAccent,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Column {
+                Text(
+                    text = group.name,
+                    color = TextWhite,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+                Text(
+                    text = countLabel,
+                    color = TextSlate,
+                    fontSize = 12.sp
                 )
             }
         }
+
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = "Open folder",
+            tint = TextSlate
+        )
     }
 }
 
@@ -1001,36 +1225,6 @@ private fun HeroPromoBanner(onClick: () -> Unit) {
 }
 
 @Composable
-private fun SectionHeader(
-    title: String,
-    actionText: String,
-    onActionClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            fontSize = 15.sp,
-            color = TextWhite
-        )
-        Text(
-            text = actionText,
-            color = TextSlate,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(onClick = onActionClick)
-                .padding(horizontal = 6.dp, vertical = 4.dp)
-        )
-    }
-}
-
-@Composable
 private fun ScanningVideosCard() {
     Row(
         modifier = Modifier
@@ -1091,6 +1285,77 @@ private fun EmptyVideosCard(
 }
 
 @Composable
+private fun SettingsModalOverlay(
+    listState: LazyListState,
+    uiState: ZingUiState,
+    onClose: () -> Unit,
+    onSetDefaultAspect: (AspectMode) -> Unit,
+    onSetDefaultSpeed: (Float) -> Unit,
+    onSetAutoPlayNext: (Boolean) -> Unit,
+    onSetHwDecoder: (Boolean) -> Unit,
+    onSetSubtitlesDefault: (Boolean) -> Unit,
+    onSetGithubRepoSlug: (String) -> Unit,
+    onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdates: (String?) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBase.copy(alpha = 0.98f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("settings_modal_overlay"),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(max = 900.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("settings_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Close Settings",
+                        tint = TextWhite
+                    )
+                }
+                Text(
+                    text = "Player Settings",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextWhite
+                )
+            }
+        }
+
+        SettingsContent(
+            listState = listState,
+            uiState = uiState,
+            onSetDefaultAspect = onSetDefaultAspect,
+            onSetDefaultSpeed = onSetDefaultSpeed,
+            onSetAutoPlayNext = onSetAutoPlayNext,
+            onSetHwDecoder = onSetHwDecoder,
+            onSetSubtitlesDefault = onSetSubtitlesDefault,
+            onSetGithubRepoSlug = onSetGithubRepoSlug,
+            onSetAutoCheckUpdates = onSetAutoCheckUpdates,
+            onCheckForUpdates = onCheckForUpdates,
+            modifier = Modifier
+                .widthIn(max = 900.dp)
+                .fillMaxSize()
+        )
+    }
+}
+
+@Composable
 private fun SettingsContent(
     listState: LazyListState,
     uiState: ZingUiState,
@@ -1113,14 +1378,6 @@ private fun SettingsContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item(key = "settings_hdr") {
-            Text(
-                text = "Player Settings",
-                style = MaterialTheme.typography.titleMedium,
-                color = TextWhite
-            )
-        }
-
         item(key = "settings_aspect") {
             Column(
                 modifier = Modifier

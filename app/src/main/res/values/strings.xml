@@ -4,14 +4,12 @@
     <string name="badge_hd">HD</string>
     <string name="hero_subtitle">Play Your Videos in\nBest Quality</string>
     <string name="search_hint">Search videos...</string>
-    <string name="section_recently_added">Recently Added</string>
-    <string name="section_all_videos">All Videos</string>
-    <string name="section_device_videos">Device Videos</string>
-    <string name="action_see_all">See All &gt;</string>
+    <string name="section_short_videos">Short Videos</string>
+    <string name="section_tv_shows">TV Shows</string>
+    <string name="section_movies">Movies</string>
     <string name="nav_home">Home</string>
     <string name="nav_videos">Videos</string>
     <string name="nav_folders">Folders</string>
-    <string name="nav_settings">Settings</string>
     <string name="cd_back">Back to Home</string>
     <string name="cd_search">Search videos</string>
     <string name="cd_menu">More options</string>

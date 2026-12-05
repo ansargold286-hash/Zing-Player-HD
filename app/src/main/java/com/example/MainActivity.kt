@@ -85,6 +85,10 @@ class MainActivity : ComponentActivity() {
                             onToggleSearch = viewModel::toggleSearch,
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectBottomTab = viewModel::selectBottomTab,
+                            onOpenFolder = viewModel::openFolder,
+                            onCloseFolder = viewModel::closeFolder,
+                            onOpenSettings = viewModel::openSettingsDialog,
+                            onCloseSettings = viewModel::closeSettingsDialog,
                             onOpenVideo = { video ->
                                 viewModel.openVideo(video)
                                 navController.navigate(ROUTE_PLAYER) {
