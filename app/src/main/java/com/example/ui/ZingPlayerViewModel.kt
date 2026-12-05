@@ -1,9 +1,10 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
@@ -12,8 +13,8 @@ import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
-import kotlin.math.roundToInt
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
@@ -33,11 +34,7 @@ import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
-import com.example.model.DefaultVideoCatalog
-import com.example.model.HomeCategory
 import com.example.model.MediaAccessState
-import com.example.model.ProceduralScene
-import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,28 +48,28 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 sealed interface UpdateDownloadState {
     data object Idle : UpdateDownloadState
     data class Downloading(val progress: Int) : UpdateDownloadState
-    data object ReadyToInstall : UpdateDownloadState
+    data class ReadyToInstall(val apkFilePath: String?) : UpdateDownloadState
 }
 
 data class ZingUiState(
-    val videos: List<VideoItem> = DefaultVideoCatalog.videos,
-    val activeCategory: HomeCategory = HomeCategory.HOME,
+    val videos: List<VideoItem> = emptyList(),
     val activeBottomTab: BottomNavTab = BottomNavTab.HOME,
     val mediaAccessState: MediaAccessState = MediaAccessState.NOT_GRANTED,
     val isScanningDeviceMedia: Boolean = false,
+    val prefsLoaded: Boolean = false,
     val isSearchOpen: Boolean = false,
     val searchQuery: String = "",
-    val urlInput: String = DefaultVideoCatalog.DEFAULT_STREAM_URL,
     val preferences: UserPreferences = UserPreferences(),
-    val currentVideo: VideoItem = DefaultVideoCatalog.videos.first(),
+    val currentVideo: VideoItem? = null,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val currentPositionSec: Long = 0L,
-    val durationSec: Long = DefaultVideoCatalog.videos.first().durationSec,
+    val durationSec: Long = 1L,
     val speedOptions: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f),
     val playbackSpeed: Float = 1.0f,
     val brightnessOptions: List<Int> = listOf(100, 80, 60, 40),
@@ -89,7 +86,7 @@ data class ZingUiState(
     val isPreviewFallbackMode: Boolean = false,
     val playbackErrorMessage: String? = null,
     val toastMessage: String? = null,
-    // Screenshot / Quick-Action / Player Overlay states
+    // Quick-Action & Player Overlay states
     val repeatMode: Int = Player.REPEAT_MODE_ONE,
     val isHeadphoneMode: Boolean = false,
     val isAudioOnlyMode: Boolean = false,
@@ -116,12 +113,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     val uiState: StateFlow<ZingUiState> = _uiState.asStateFlow()
 
     private var tickerJob: Job? = null
+    private var periodicUpdateJob: Job? = null
     private var toastJob: Job? = null
     private var isScrubbing: Boolean = false
     private var appliedInitialPrefs = false
-    private var loadedPersistedMedia = false
-    private var checkedAutoUpdate = false
-    private var previewClockRemainderSec = 0f
+    private var lastUpdateCheckElapsedMs = 0L
     private var speedBeforeBoost: Float? = null
 
     private val playerListener = object : Player.Listener {
@@ -182,11 +178,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     isBuffering = false,
                     isPreviewFallbackMode = true,
-                    isPlaying = true,
-                    playbackErrorMessage = error.localizedMessage ?: "Stream unreachable"
+                    isPlaying = false,
+                    playbackErrorMessage = error.localizedMessage ?: "Unable to play video"
                 )
             }
-            showToast("Media stream unavailable — preview mode active")
+            showToast("Unable to decode video format")
         }
     }
 
@@ -204,29 +200,28 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
         viewModelScope.launch {
             prefsRepo.preferencesFlow.collect { prefs ->
+                val firstLoad = !appliedInitialPrefs
                 _uiState.update { state ->
-                    if (!appliedInitialPrefs) {
+                    if (firstLoad) {
                         appliedInitialPrefs = true
                         exoPlayer.setPlaybackSpeed(prefs.defaultPlaybackSpeed)
                         state.copy(
                             preferences = prefs,
+                            prefsLoaded = true,
                             aspectMode = prefs.defaultAspectMode,
                             playbackSpeed = prefs.defaultPlaybackSpeed,
                             subtitlesEnabled = prefs.subtitlesDefaultOn
                         )
                     } else {
-                        state.copy(preferences = prefs)
+                        state.copy(preferences = prefs, prefsLoaded = true)
                     }
                 }
-                if (!loadedPersistedMedia) {
-                    loadedPersistedMedia = true
-                    loadPersistedDeviceMedia(prefs)
-                }
-                if (!checkedAutoUpdate) {
-                    checkedAutoUpdate = true
+                if (firstLoad) {
+                    syncDeviceVideosIfPermitted()
                     if (prefs.autoCheckUpdates) {
                         checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
                     }
+                    startPeriodicUpdateSync()
                 }
             }
         }
@@ -234,11 +229,123 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         startPositionTicker()
     }
 
+    fun requiredVideoPermission(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    fun hasMediaPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            requiredVideoPermission()
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun syncDeviceVideosIfPermitted() {
+        if (hasMediaPermission()) {
+            _uiState.update { it.copy(mediaAccessState = MediaAccessState.GRANTED) }
+            scanAllDeviceVideos()
+        } else if (_uiState.value.preferences.hasPromptedMediaPermission) {
+            _uiState.update {
+                it.copy(
+                    mediaAccessState = MediaAccessState.DENIED,
+                    videos = emptyList(),
+                    isScanningDeviceMedia = false
+                )
+            }
+        }
+    }
+
+    fun onMediaPermissionPromptLaunched() {
+        viewModelScope.launch {
+            prefsRepo.markMediaPermissionPrompted()
+        }
+    }
+
+    fun onMediaPermissionResult(granted: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.markMediaPermissionPrompted()
+        }
+        if (granted || hasMediaPermission()) {
+            _uiState.update { it.copy(mediaAccessState = MediaAccessState.GRANTED) }
+            scanAllDeviceVideos()
+        } else {
+            _uiState.update {
+                it.copy(
+                    mediaAccessState = MediaAccessState.DENIED,
+                    videos = emptyList(),
+                    isScanningDeviceMedia = false
+                )
+            }
+        }
+    }
+
+    fun scanAllDeviceVideos(showFeedbackToast: Boolean = false) {
+        if (!hasMediaPermission()) {
+            _uiState.update {
+                it.copy(
+                    isScanningDeviceMedia = false,
+                    videos = emptyList()
+                )
+            }
+            return
+        }
+        if (_uiState.value.isScanningDeviceMedia) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isScanningDeviceMedia = true, mediaAccessState = MediaAccessState.GRANTED) }
+            val scanned = DeviceVideoScanner.queryAllDeviceVideos(appContext)
+            _uiState.update { state ->
+                val updatedCurrent = state.currentVideo?.let { cur ->
+                    scanned.firstOrNull { it.id == cur.id } ?: cur
+                }
+                state.copy(
+                    videos = scanned,
+                    currentVideo = updatedCurrent,
+                    isScanningDeviceMedia = false,
+                    mediaAccessState = MediaAccessState.GRANTED
+                )
+            }
+            if (showFeedbackToast) {
+                showToast(
+                    if (scanned.isEmpty()) "No Videos found on device"
+                    else "Loaded ${scanned.size} video(s)"
+                )
+            }
+        }
+    }
+
+    private fun startPeriodicUpdateSync() {
+        periodicUpdateJob?.cancel()
+        periodicUpdateJob = viewModelScope.launch {
+            while (isActive) {
+                delay(30L * 60L * 1000L)
+                val prefs = _uiState.value.preferences
+                if (prefs.autoCheckUpdates) {
+                    checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
+                }
+            }
+        }
+    }
+
+    fun checkUpdatesIfDue() {
+        val prefs = _uiState.value.preferences
+        if (!prefs.autoCheckUpdates || !_uiState.value.prefsLoaded) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastUpdateCheckElapsedMs == 0L || (now - lastUpdateCheckElapsedMs) >= 15L * 60L * 1000L) {
+            checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
+        }
+    }
+
     fun checkForGitHubUpdate(
         repoOverride: String? = null,
         silent: Boolean = false
     ) {
         val repoSlug = (repoOverride ?: _uiState.value.preferences.githubRepoSlug).trim()
+        lastUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingUpdates = true) }
             when (val result = GitHubUpdateChecker.checkLatestRelease(repoSlug, BuildConfig.VERSION_NAME)) {
@@ -263,14 +370,18 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         )
                     }
                     if (!silent) {
-                        showToast("You are on the latest version")
+                        showToast("You are on the latest version (v${BuildConfig.VERSION_NAME})")
                     }
                 }
                 is UpdateCheckResult.Error -> {
                     _uiState.update {
                         it.copy(
                             isCheckingUpdates = false,
-                            updateCheckStatus = result.message
+                            updateCheckStatus = if (silent) {
+                                "Auto-check will retry later"
+                            } else {
+                                result.message
+                            }
                         )
                     }
                     if (!silent) {
@@ -286,15 +397,24 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (_uiState.value.updateDownloadState is UpdateDownloadState.Downloading) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Downloading(5)) }
-            val ready = GitHubUpdateChecker.prepareUpdatePackageInfo(appContext, release) { pct ->
+            if (release.apkDownloadUrl.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(updateDownloadState = UpdateDownloadState.ReadyToInstall(apkFilePath = null))
+                }
+                return@launch
+            }
+
+            _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Downloading(4)) }
+            val apkFile = GitHubUpdateChecker.downloadApkUpdate(appContext, release) { pct ->
                 _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Downloading(pct)) }
             }
-            if (ready) {
-                _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.ReadyToInstall) }
+            if (apkFile != null && apkFile.exists()) {
+                _uiState.update {
+                    it.copy(updateDownloadState = UpdateDownloadState.ReadyToInstall(apkFilePath = apkFile.absolutePath))
+                }
             } else {
                 _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Idle) }
-                showToast("Could not prepare update")
+                showToast("APK download failed — tap to retry")
             }
         }
     }
@@ -316,187 +436,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun loadPersistedDeviceMedia(prefs: UserPreferences) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanningDeviceMedia = true) }
-            val discovered = mutableListOf<VideoItem>()
-
-            prefs.grantedFolderUris.forEach { uriStr ->
-                val treeUri = Uri.parse(uriStr)
-                discovered += DeviceVideoScanner.scanGrantedTreeFolder(appContext, treeUri)
-            }
-
-            prefs.savedGalleryUris.forEach { uriStr ->
-                val uri = Uri.parse(uriStr)
-                val item = DeviceVideoScanner.buildItemFromLocalUri(appContext, uri)
-                if (item != null) {
-                    discovered += item
-                } else {
-                    prefsRepo.removeSavedGalleryUri(uriStr)
-                }
-            }
-
-            discovered += DeviceVideoScanner.queryAccessibleMediaStoreVideos(appContext)
-
-            mergeDeviceVideos(discovered)
-            val hasFoldersOrMedia = prefs.grantedFolderUris.isNotEmpty() || discovered.isNotEmpty()
-            _uiState.update { state ->
-                state.copy(
-                    isScanningDeviceMedia = false,
-                    mediaAccessState = if (hasFoldersOrMedia) MediaAccessState.GRANTED else state.mediaAccessState
-                )
-            }
-        }
-    }
-
-    fun onFolderPermissionResult(treeUri: Uri?) {
-        if (treeUri == null) {
-            _uiState.update { state ->
-                val hasDevice = state.videos.any { it.isDeviceVideo }
-                state.copy(
-                    mediaAccessState = if (hasDevice) MediaAccessState.GRANTED else MediaAccessState.DENIED
-                )
-            }
-            showToast("Folder permission cancelled — tap Retry or use Gallery Picker")
-            return
-        }
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanningDeviceMedia = true) }
-            runCatching {
-                appContext.contentResolver.takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            prefsRepo.addGrantedFolderUri(treeUri.toString())
-            val scanned = DeviceVideoScanner.scanGrantedTreeFolder(appContext, treeUri)
-            mergeDeviceVideos(scanned)
-            _uiState.update {
-                it.copy(
-                    isScanningDeviceMedia = false,
-                    mediaAccessState = MediaAccessState.GRANTED
-                )
-            }
-            val count = scanned.size
-            showToast(
-                if (count > 0) "Folder granted • Loaded $count video(s)"
-                else "Folder granted • No video files found inside"
-            )
-        }
-    }
-
-    fun onGalleryVideosPicked(
-        uris: List<Uri>,
-        openFirstImmediately: Boolean = true,
-        onVideoReady: () -> Unit = {}
-    ) {
-        if (uris.isEmpty()) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanningDeviceMedia = true) }
-            val addedItems = mutableListOf<VideoItem>()
-            val persistableUris = mutableListOf<String>()
-
-            for (uri in uris) {
-                runCatching {
-                    appContext.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                    persistableUris.add(uri.toString())
-                }
-                val item = DeviceVideoScanner.buildItemFromLocalUri(appContext, uri, folderName = "Device Gallery")
-                if (item != null) {
-                    addedItems.add(item)
-                }
-            }
-
-            if (persistableUris.isNotEmpty()) {
-                prefsRepo.addSavedGalleryUris(persistableUris)
-            }
-
-            mergeDeviceVideos(addedItems)
-            _uiState.update {
-                it.copy(
-                    isScanningDeviceMedia = false,
-                    mediaAccessState = if (addedItems.isNotEmpty() || it.videos.any { v -> v.isDeviceVideo }) {
-                        MediaAccessState.GRANTED
-                    } else {
-                        it.mediaAccessState
-                    }
-                )
-            }
-
-            if (addedItems.isNotEmpty()) {
-                showToast("Added ${addedItems.size} gallery video(s)")
-                if (openFirstImmediately) {
-                    openVideo(addedItems.first(), startFromBeginning = true)
-                    onVideoReady()
-                }
-            } else {
-                showToast("Could not read selected video")
-            }
-        }
-    }
-
-    fun rescanDeviceFolders() {
-        val prefs = _uiState.value.preferences
-        loadPersistedDeviceMedia(prefs)
-        showToast("Scanning device videos...")
-    }
-
-    private fun mergeDeviceVideos(newDeviceVideos: List<VideoItem>) {
-        if (newDeviceVideos.isEmpty()) return
-        _uiState.update { state ->
-            val existingByUrl = state.videos.associateBy { it.mediaUrl }.toMutableMap()
-            val orderedNew = mutableListOf<VideoItem>()
-            for (item in newDeviceVideos) {
-                if (!existingByUrl.containsKey(item.mediaUrl)) {
-                    orderedNew.add(item)
-                    existingByUrl[item.mediaUrl] = item
-                }
-            }
-            val currentDevice = state.videos.filter { it.isDeviceVideo }
-            val nonDevice = state.videos.filterNot { it.isDeviceVideo }
-            state.copy(videos = orderedNew + currentDevice + nonDevice)
-        }
-    }
-
     private fun startPositionTicker() {
         tickerJob?.cancel()
         tickerJob = viewModelScope.launch {
-            var lastTickMs = SystemClock.elapsedRealtime()
             while (isActive) {
                 delay(250L)
-                val nowMs = SystemClock.elapsedRealtime()
-                val dtSec = ((nowMs - lastTickMs).coerceIn(0L, 1000L)) / 1000f
-                lastTickMs = nowMs
-
                 val state = _uiState.value
-                if (isScrubbing) continue
+                if (isScrubbing || state.currentVideo == null) continue
 
-                if (state.isPreviewFallbackMode) {
-                    if (state.isPlaying) {
-                        previewClockRemainderSec += dtSec * state.playbackSpeed
-                        val wholeSecs = previewClockRemainderSec.toLong()
-                        if (wholeSecs > 0L) {
-                            previewClockRemainderSec -= wholeSecs
-                            val dur = state.durationSec.coerceAtLeast(1L)
-                            val nextPos = state.currentPositionSec + wholeSecs
-                            if (nextPos >= dur) {
-                                if (state.repeatMode == Player.REPEAT_MODE_ONE) {
-                                    _uiState.update { it.copy(currentPositionSec = 0L) }
-                                } else if (state.preferences.autoPlayNext || state.repeatMode == Player.REPEAT_MODE_ALL) {
-                                    stepVideo(1)
-                                } else {
-                                    _uiState.update { it.copy(currentPositionSec = 0L, isPlaying = false) }
-                                }
-                            } else {
-                                _uiState.update { it.copy(currentPositionSec = nextPos) }
-                            }
-                        }
-                    }
-                } else {
+                if (!state.isPreviewFallbackMode) {
                     val posSec = (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
                     val durSec = if (exoPlayer.duration != C.TIME_UNSET && exoPlayer.duration > 0L) {
                         (exoPlayer.duration / 1000L).coerceAtLeast(1L)
@@ -539,28 +487,19 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(searchQuery = query) }
     }
 
-    fun updateUrlInput(url: String) {
-        _uiState.update { it.copy(urlInput = url) }
-    }
-
-    fun selectCategory(category: HomeCategory) {
-        _uiState.update { it.copy(activeCategory = category) }
-    }
-
     fun selectBottomTab(tab: BottomNavTab) {
         _uiState.update { it.copy(activeBottomTab = tab) }
     }
 
     fun openVideo(video: VideoItem, startFromBeginning: Boolean = true) {
-        previewClockRemainderSec = 0f
         speedBeforeBoost = null
         _uiState.update {
             it.copy(
                 currentVideo = video,
                 currentPositionSec = 0L,
                 durationSec = video.durationSec.coerceAtLeast(1L),
-                detectedPortrait = null,
-                detectedAspectRatio = null,
+                detectedPortrait = video.aspectHintPortrait,
+                detectedAspectRatio = if (video.aspectHintPortrait) 9f / 16f else 16f / 9f,
                 liveCueText = null,
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
@@ -573,36 +512,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         loadMediaInPlayer(video.mediaUrl, startFromBeginning)
     }
 
-    fun playFromUrlInput(): Boolean {
-        val raw = _uiState.value.urlInput.trim()
-        if (raw.isEmpty()) {
-            showToast("Enter a video URL first")
-            return false
-        }
-        val fileName = Uri.parse(raw).lastPathSegment?.takeIf { it.isNotBlank() } ?: "StreamVideo.mp4"
-        val customVideo = VideoItem(
-            id = "stream_${raw.hashCode()}",
-            title = fileName,
-            folderName = "Network Streams",
-            isRecent = true,
-            durationSec = 60L,
-            durationText = "LIVE",
-            aspectHintPortrait = false,
-            mediaUrl = raw,
-            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_STREAM),
-            fallbackCaption = "Streaming: $fileName",
-            isUserAdded = true
-        )
-        _uiState.update { state ->
-            val updated = listOf(customVideo) + state.videos.filterNot { it.id == customVideo.id }
-            state.copy(videos = updated)
-        }
-        openVideo(customVideo, startFromBeginning = true)
-        return true
-    }
-
     fun retryStream() {
-        val video = _uiState.value.currentVideo
+        val video = _uiState.value.currentVideo ?: return
         openVideo(video, startFromBeginning = false)
     }
 
@@ -659,7 +570,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (state.controlsLocked) return
         val list = state.videos
         if (list.isEmpty()) return
-        val currentIdx = list.indexOfFirst { it.id == state.currentVideo.id }.coerceAtLeast(0)
+        val currentId = state.currentVideo?.id
+        val currentIdx = list.indexOfFirst { it.id == currentId }.coerceAtLeast(0)
         val nextIdx = (currentIdx + delta + list.size) % list.size
         openVideo(list[nextIdx], startFromBeginning = true)
     }
@@ -797,7 +709,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     fun captureCurrentFrame() {
         val state = _uiState.value
         if (state.controlsLocked) return
-        val video = state.currentVideo
+        val video = state.currentVideo ?: return
         val posUs = state.currentPositionSec * 1_000_000L
 
         viewModelScope.launch {
@@ -805,11 +717,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 val retriever = MediaMetadataRetriever()
                 try {
                     val uri = Uri.parse(video.mediaUrl)
-                    if (uri.scheme == "content" || uri.scheme == "file") {
-                        retriever.setDataSource(appContext, uri)
-                    } else {
-                        retriever.setDataSource(video.mediaUrl, emptyMap())
-                    }
+                    retriever.setDataSource(appContext, uri)
                     val bmp = retriever.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         ?: retriever.frameAtTime
                     if (bmp != null) {
@@ -824,7 +732,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     runCatching { retriever.release() }
                 }
             }
-            showToast(if (saved) "Screenshot saved to Pictures" else "Frame captured")
+            showToast(if (saved) "Screenshot saved to Pictures" else "Unable to capture frame")
         }
     }
 
@@ -852,14 +760,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
             }
         }
-    }
-
-    fun cycleRotation() {
-        val state = _uiState.value
-        if (state.controlsLocked) return
-        val nextDeg = (state.rotationDegrees + 90) % 360
-        _uiState.update { it.copy(rotationDegrees = nextDeg) }
-        showToast("Rotation: $nextDeg°")
     }
 
     fun cycleAspectMode() {
@@ -901,32 +801,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         setSystemVolumeFraction(percent.coerceIn(0, 100) / 100f)
     }
 
-    fun toggleMute() {
-        val state = _uiState.value
-        if (state.volumePercent > 0) {
-            setVolume(0)
-            showToast("Muted")
-        } else {
-            val restore = state.previousVolumeBeforeMute.takeIf { it > 0 } ?: 75
-            setVolume(restore)
-            showToast("Volume: $restore%")
-        }
-    }
-
-    fun toggleFavorite(videoId: String) {
+    fun toggleFavorite(videoId: String?) {
+        if (videoId.isNullOrBlank()) return
         val wasFavorite = _uiState.value.preferences.favoriteIds.contains(videoId)
         viewModelScope.launch {
             prefsRepo.toggleFavorite(videoId)
         }
         showToast(if (wasFavorite) "Removed from Favorites" else "Added to Favorites")
-    }
-
-    fun togglePlaylist(videoId: String) {
-        val wasInPlaylist = _uiState.value.preferences.playlistIds.contains(videoId)
-        viewModelScope.launch {
-            prefsRepo.togglePlaylistItem(videoId)
-        }
-        showToast(if (wasInPlaylist) "Removed from Playlist" else "Added to Playlist")
     }
 
     fun setDefaultAspectSetting(mode: AspectMode) {
@@ -957,6 +838,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     @OptIn(UnstableApi::class)
     override fun onCleared() {
         tickerJob?.cancel()
+        periodicUpdateJob?.cancel()
         toastJob?.cancel()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()

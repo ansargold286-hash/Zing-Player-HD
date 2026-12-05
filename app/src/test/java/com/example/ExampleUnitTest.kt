@@ -2,7 +2,7 @@ package com.example
 
 import com.example.data.GitHubUpdateChecker
 import com.example.model.AspectMode
-import com.example.model.DefaultVideoCatalog
+import com.example.model.BottomNavTab
 import com.example.model.formatDurationClock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,17 +27,36 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun defaultCatalogContainsExpectedVideos() {
-        assertEquals(6, DefaultVideoCatalog.videos.size)
-        assertTrue(DefaultVideoCatalog.videos.any { it.aspectHintPortrait })
-        assertTrue(DefaultVideoCatalog.videos.any { !it.aspectHintPortrait })
+    fun bottomNavigationTabsMatchExpectedOrder() {
+        assertEquals(
+            listOf("Home", "Videos", "Folders", "Settings"),
+            BottomNavTab.entries.map { it.label }
+        )
     }
 
     @Test
-    fun githubVersionComparisonWorksCorrectly() {
-        assertTrue(GitHubUpdateChecker.isNewerVersion("1.2.0", "1.0"))
-        assertTrue(GitHubUpdateChecker.isNewerVersion("2.0", "1.9.9"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.0.0", "1.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("0.9.5", "1.0"))
+    fun githubVersionAndFallbackParsersWorkCorrectly() {
+        assertTrue(GitHubUpdateChecker.isNewerVersion("1.2.0", "1.1"))
+        assertTrue(GitHubUpdateChecker.isNewerVersion("v2.0", "1.9.9"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.1.0", "1.1"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("0.9.5", "1.1"))
+
+        assertEquals(
+            "v1.2.0",
+            GitHubUpdateChecker.parseTagFromRedirectUrl("https://github.com/owner/repo/releases/tag/v1.2.0")
+        )
+        assertEquals(
+            "https://github.com/owner/repo/releases/download/v1.2.0/zing-player-release.apk",
+            GitHubUpdateChecker.parseApkUrlFromExpandedAssets(
+                """<a href="/owner/repo/releases/download/v1.2.0/zing-player-release.apk">APK</a>""",
+                "owner/repo"
+            )
+        )
+        assertEquals(
+            "v1.3.0",
+            GitHubUpdateChecker.parseLatestTagFromAtom(
+                """<feed><entry><link href="https://github.com/owner/repo/releases/tag/v1.3.0"/></entry></feed>"""
+            )
+        )
     }
 }

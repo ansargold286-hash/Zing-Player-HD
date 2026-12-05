@@ -1,8 +1,6 @@
 package com.example.model
 
 import android.net.Uri
-import androidx.annotation.DrawableRes
-import com.example.R
 
 enum class AspectMode(val label: String) {
     AUTO("Auto"),
@@ -16,17 +14,10 @@ enum class AspectMode(val label: String) {
     }
 }
 
-enum class HomeCategory(val label: String) {
+enum class BottomNavTab(val label: String) {
     HOME("Home"),
     VIDEOS("Videos"),
     FOLDERS("Folders"),
-    MORE("More")
-}
-
-enum class BottomNavTab(val label: String) {
-    HOME("Home"),
-    PLAYLIST("Playlist"),
-    FAVORITES("Favorites"),
     SETTINGS("Settings")
 }
 
@@ -37,14 +28,10 @@ enum class MediaAccessState {
 }
 
 enum class ProceduralScene {
-    BEACH,
-    CAT,
-    TRAVEL,
-    GENERIC_STREAM
+    GENERIC_VIDEO
 }
 
 sealed interface ThumbnailSource {
-    data class Drawable(@DrawableRes val resId: Int) : ThumbnailSource
     data class CanvasArt(val scene: ProceduralScene) : ThumbnailSource
     data class LocalVideoUri(val uri: Uri) : ThumbnailSource
 }
@@ -60,89 +47,8 @@ data class VideoItem(
     val mediaUrl: String,
     val thumbnail: ThumbnailSource,
     val fallbackCaption: String,
-    val isUserAdded: Boolean = false,
-    val isDeviceVideo: Boolean = false
+    val isDeviceVideo: Boolean = true
 )
-
-object DefaultVideoCatalog {
-    const val DEFAULT_STREAM_URL =
-        "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
-
-    val videos: List<VideoItem> = listOf(
-        VideoItem(
-            id = "nature",
-            title = "Nature.mp4",
-            folderName = "4K Samples",
-            isRecent = true,
-            durationSec = 765L,
-            durationText = "12:45",
-            aspectHintPortrait = false,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
-            thumbnail = ThumbnailSource.Drawable(R.drawable.img_thumb_nature),
-            fallbackCaption = "Nature.mp4 — 16:9 HD Landscape Playback"
-        ),
-        VideoItem(
-            id = "dubai",
-            title = "Dubai.mp4",
-            folderName = "4K Samples",
-            isRecent = true,
-            durationSec = 1100L,
-            durationText = "18:20",
-            aspectHintPortrait = true,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4",
-            thumbnail = ThumbnailSource.Drawable(R.drawable.img_thumb_dubai),
-            fallbackCaption = "Dubai.mp4 — Auto Aspect Detection Active"
-        ),
-        VideoItem(
-            id = "car",
-            title = "Car.mp4",
-            folderName = "4K Samples",
-            isRecent = true,
-            durationSec = 930L,
-            durationText = "15:30",
-            aspectHintPortrait = false,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4",
-            thumbnail = ThumbnailSource.Drawable(R.drawable.img_thumb_car),
-            fallbackCaption = "Car.mp4 — Smooth Hardware Playback"
-        ),
-        VideoItem(
-            id = "beach",
-            title = "Beach.mp4",
-            folderName = "Travel Reels",
-            isRecent = false,
-            durationSec = 1215L,
-            durationText = "20:15",
-            aspectHintPortrait = false,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoy.mp4",
-            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.BEACH),
-            fallbackCaption = "Beach.mp4 — Tropical Shore HD"
-        ),
-        VideoItem(
-            id = "cat",
-            title = "Cat.mp4",
-            folderName = "Clips & Shorts",
-            isRecent = false,
-            durationSec = 625L,
-            durationText = "10:25",
-            aspectHintPortrait = true,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerMeltdowns.mp4",
-            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.CAT),
-            fallbackCaption = "Cat.mp4 — Portrait / Auto Fit Ready"
-        ),
-        VideoItem(
-            id = "travel",
-            title = "Travel.mp4",
-            folderName = "Travel Reels",
-            isRecent = false,
-            durationSec = 880L,
-            durationText = "14:40",
-            aspectHintPortrait = false,
-            mediaUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4",
-            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.TRAVEL),
-            fallbackCaption = "Travel.mp4 — Sunset Ridge HD"
-        )
-    )
-}
 
 fun formatDurationClock(totalSeconds: Long): String {
     val safe = totalSeconds.coerceAtLeast(0L)

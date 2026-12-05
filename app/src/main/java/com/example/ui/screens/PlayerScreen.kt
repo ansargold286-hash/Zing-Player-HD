@@ -221,6 +221,12 @@ fun PlayerScreen(
     onRetryStream: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
+    val currentVideo = uiState.currentVideo
+    if (currentVideo == null) {
+        LaunchedEffect(Unit) { onBack() }
+        return
+    }
+
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val configuration = LocalConfiguration.current
@@ -262,7 +268,7 @@ fun PlayerScreen(
                 detected != null && detected < 0.75f -> 9f / 16f
                 detected != null && detected >= 1.35f -> 16f / 9f
                 detected != null -> detected
-                uiState.detectedPortrait ?: uiState.currentVideo.aspectHintPortrait -> 9f / 16f
+                uiState.detectedPortrait ?: currentVideo.aspectHintPortrait -> 9f / 16f
                 else -> 16f / 9f
             }
         }
@@ -281,8 +287,8 @@ fun PlayerScreen(
         label = "videoScale"
     )
 
-    var videoZoom by remember(uiState.currentVideo.id) { mutableFloatStateOf(1f) }
-    var videoPan by remember(uiState.currentVideo.id) { mutableStateOf(Offset.Zero) }
+    var videoZoom by remember(currentVideo.id) { mutableFloatStateOf(1f) }
+    var videoPan by remember(currentVideo.id) { mutableStateOf(Offset.Zero) }
     var activeGestureHud by remember { mutableStateOf<GestureHudState?>(null) }
     var hudHideTrigger by remember { mutableIntStateOf(0) }
 
@@ -311,7 +317,7 @@ fun PlayerScreen(
         hudHideTrigger++
     }
 
-    val isFavorite = uiState.preferences.favoriteIds.contains(uiState.currentVideo.id)
+    val isFavorite = uiState.preferences.favoriteIds.contains(currentVideo.id)
 
     Box(
         modifier = Modifier
@@ -323,7 +329,7 @@ fun PlayerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .pointerInput(uiState.currentVideo.id) {
+                .pointerInput(currentVideo.id) {
                     var lastTapTimeMs = 0L
                     var lastTapX = 0f
                     var singleTapJob: Job? = null
@@ -519,7 +525,6 @@ fun PlayerScreen(
                     OfflinePreviewCanvas(
                         isPlaying = uiState.isPlaying,
                         speed = uiState.playbackSpeed,
-                        videoId = uiState.currentVideo.id,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -599,7 +604,7 @@ fun PlayerScreen(
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = uiState.liveCueText ?: uiState.currentVideo.fallbackCaption,
+                    text = uiState.liveCueText ?: currentVideo.fallbackCaption,
                     color = GoldHdLight,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -627,7 +632,7 @@ fun PlayerScreen(
                     .padding(bottom = 16.dp)
             ) {
                 ReferenceTopBar(
-                    title = uiState.currentVideo.title,
+                    title = currentVideo.title,
                     isAudioOnly = uiState.isAudioOnlyMode,
                     subtitlesEnabled = uiState.subtitlesEnabled,
                     hwEnabled = uiState.preferences.hardwareDecoderEnabled,
@@ -1474,7 +1479,6 @@ private fun VerticalLevelMeterPill(
 private fun OfflinePreviewCanvas(
     isPlaying: Boolean,
     speed: Float,
-    videoId: String,
     modifier: Modifier = Modifier
 ) {
     var phase by remember { mutableFloatStateOf(0f) }
@@ -1491,11 +1495,7 @@ private fun OfflinePreviewCanvas(
         val h = size.height
         val horizon = h * 0.62f
 
-        val skyColors = when (videoId) {
-            "dubai" -> listOf(Color(0xFF1E1B4B), Color(0xFFF59E0B))
-            "travel" -> listOf(Color(0xFFEA580C), Color(0xFFFEF08A))
-            else -> listOf(Color(0xFF0284C7), Color(0xFFE0F2FE))
-        }
+        val skyColors = listOf(Color(0xFF0284C7), Color(0xFFE0F2FE))
         drawRect(
             brush = Brush.verticalGradient(skyColors),
             topLeft = Offset.Zero,

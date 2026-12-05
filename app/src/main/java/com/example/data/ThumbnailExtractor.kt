@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.util.LruCache
+import android.util.Size
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -17,13 +19,23 @@ data class LocalVideoMetadata(
 
 object ThumbnailExtractor {
 
-    private val frameCache = object : LruCache<String, Bitmap>(32) {}
+    private val frameCache = object : LruCache<String, Bitmap>(64) {}
 
     suspend fun extractFrame(context: Context, uri: Uri): Bitmap? {
         val key = uri.toString()
         frameCache.get(key)?.let { return it }
 
         return withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val systemThumb = runCatching {
+                    context.contentResolver.loadThumbnail(uri, Size(360, 240), null)
+                }.getOrNull()
+                if (systemThumb != null) {
+                    frameCache.put(key, systemThumb)
+                    return@withContext systemThumb
+                }
+            }
+
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -60,7 +72,7 @@ object ThumbnailExtractor {
         uri: Uri,
         fallbackName: String? = null
     ): LocalVideoMetadata = withContext(Dispatchers.IO) {
-        var displayName = fallbackName?.takeIf { it.isNotBlank() } ?: "LocalVideo.mp4"
+        var displayName = fallbackName?.takeIf { it.isNotBlank() } ?: "Video.mp4"
         if (fallbackName.isNullOrBlank()) {
             runCatching {
                 context.contentResolver.query(

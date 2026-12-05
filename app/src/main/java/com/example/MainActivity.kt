@@ -65,26 +65,14 @@ class MainActivity : ComponentActivity() {
                     composable(ROUTE_HOME) {
                         HomeScreen(
                             uiState = uiState,
+                            requiredPermission = viewModel.requiredVideoPermission(),
+                            onMediaPermissionPromptLaunched = viewModel::onMediaPermissionPromptLaunched,
+                            onMediaPermissionResult = viewModel::onMediaPermissionResult,
+                            onSyncDeviceVideos = viewModel::syncDeviceVideosIfPermitted,
+                            onRefreshVideos = { viewModel.scanAllDeviceVideos(showFeedbackToast = true) },
+                            onCheckUpdatesIfDue = viewModel::checkUpdatesIfDue,
                             onToggleSearch = viewModel::toggleSearch,
                             onSearchQueryChange = viewModel::updateSearchQuery,
-                            onUrlInputChange = viewModel::updateUrlInput,
-                            onPlayUrl = {
-                                if (viewModel.playFromUrlInput()) {
-                                    navController.navigate(ROUTE_PLAYER) {
-                                        launchSingleTop = true
-                                    }
-                                }
-                            },
-                            onGalleryVideosPicked = { uris ->
-                                viewModel.onGalleryVideosPicked(uris, openFirstImmediately = true) {
-                                    navController.navigate(ROUTE_PLAYER) {
-                                        launchSingleTop = true
-                                    }
-                                }
-                            },
-                            onFolderPermissionResult = viewModel::onFolderPermissionResult,
-                            onRescanFolders = viewModel::rescanDeviceFolders,
-                            onSelectCategory = viewModel::selectCategory,
                             onSelectBottomTab = viewModel::selectBottomTab,
                             onOpenVideo = { video ->
                                 viewModel.openVideo(video)
@@ -93,7 +81,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onToggleFavorite = viewModel::toggleFavorite,
-                            onTogglePlaylist = viewModel::togglePlaylist,
                             onSetDefaultAspect = viewModel::setDefaultAspectSetting,
                             onSetDefaultSpeed = viewModel::setDefaultSpeedSetting,
                             onSetAutoPlayNext = viewModel::setAutoPlayNextSetting,
@@ -139,7 +126,7 @@ class MainActivity : ComponentActivity() {
                             onVolumeChange = viewModel::setVolume,
                             onReadSystemVolumeFraction = viewModel::readSystemVolumeFraction,
                             onSetSystemVolumeFraction = viewModel::setSystemVolumeFraction,
-                            onToggleFavorite = { viewModel.toggleFavorite(uiState.currentVideo.id) },
+                            onToggleFavorite = { viewModel.toggleFavorite(uiState.currentVideo?.id) },
                             onRetryStream = viewModel::retryStream,
                             onShowToast = viewModel::showToast
                         )
