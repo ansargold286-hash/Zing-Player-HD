@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,7 +39,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -49,11 +50,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -178,14 +181,32 @@ fun HomeScreen(
     onCheckForUpdates: (String?) -> Unit,
     onStartUpdateDownload: () -> Unit,
     onDismissUpdatePopup: () -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    onToggleVideoSelection: (String) -> Unit = {},
+    onClearVideoSelection: () -> Unit = {},
+    onRequestDeleteSelected: () -> Unit = {},
+    onConfirmDeleteSelected: () -> Unit = {},
+    onCancelDeleteSelected: () -> Unit = {},
+    onOpenDeletedVideos: () -> Unit = {},
+    onCloseDeletedVideos: () -> Unit = {},
+    onToggleDeletedSearch: () -> Unit = {},
+    onDeletedSearchQueryChange: (String) -> Unit = {},
+    onToggleSingleDeletedSelection: (String) -> Unit = {},
+    onClearSingleDeletedSelection: () -> Unit = {},
+    onRecoverSingleDeleted: (String) -> Unit = {},
+    onRecoverAllDeleted: () -> Unit = {},
+    onPermanentlyRemoveSingleDeleted: (String) -> Unit = {},
+    onClearAllDeleted: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
     BackHandler(
         enabled = uiState.resumePromptVideo != null ||
+            uiState.showDeleteSelectedDialog ||
             uiState.showDownloaderDialog ||
             uiState.showSettingsDialog ||
+            uiState.showDeletedVideosScreen ||
+            uiState.selectedVideoIds.isNotEmpty() ||
             uiState.isSearchOpen ||
             (uiState.activeBottomTab == BottomNavTab.HOME && uiState.selectedHomeCategory != null) ||
             (uiState.activeBottomTab == BottomNavTab.FOLDERS && uiState.selectedFolderName != null) ||
@@ -193,8 +214,17 @@ fun HomeScreen(
     ) {
         when {
             uiState.resumePromptVideo != null -> onDismissResumePrompt()
+            uiState.showDeleteSelectedDialog -> onCancelDeleteSelected()
             uiState.showDownloaderDialog -> onCloseDownloader()
             uiState.showSettingsDialog -> onCloseSettings()
+            uiState.showDeletedVideosScreen -> {
+                when {
+                    uiState.selectedDeletedVideoId != null -> onClearSingleDeletedSelection()
+                    uiState.isDeletedSearchOpen -> onToggleDeletedSearch()
+                    else -> onCloseDeletedVideos()
+                }
+            }
+            uiState.selectedVideoIds.isNotEmpty() -> onClearVideoSelection()
             uiState.isSearchOpen -> onToggleSearch()
             uiState.activeBottomTab == BottomNavTab.HOME && uiState.selectedHomeCategory != null -> onCloseHomeCategory()
             uiState.activeBottomTab == BottomNavTab.FOLDERS && uiState.selectedFolderName != null -> onCloseFolder()
@@ -238,6 +268,7 @@ fun HomeScreen(
     val videosListState = rememberLazyListState()
     val foldersListState = rememberLazyListState()
     val settingsListState = rememberLazyListState()
+    val deletedListState = rememberLazyListState()
 
     val backgroundBrush = remember {
         Brush.verticalGradient(
@@ -258,9 +289,13 @@ fun HomeScreen(
                 .statusBarsPadding()
         ) {
             HomeTopBar(
+                selectedCount = uiState.selectedVideoIds.size,
+                onClearSelection = onClearVideoSelection,
+                onRequestDeleteSelected = onRequestDeleteSelected,
                 onToggleSearch = onToggleSearch,
                 onRefreshVideos = onRefreshVideos,
                 onOpenDownloader = onOpenDownloader,
+                onOpenDeletedVideos = onOpenDeletedVideos,
                 onOpenSettings = onOpenSettings,
                 onShowDecoderStatus = {
                     val status = if (uiState.preferences.hardwareDecoderEnabled) "HW+ Active" else "Software"
@@ -288,7 +323,8 @@ fun HomeScreen(
                 LocalIsScrollBusy provides {
                     homeListState.isScrollInProgress ||
                         videosListState.isScrollInProgress ||
-                        foldersListState.isScrollInProgress
+                        foldersListState.isScrollInProgress ||
+                        deletedListState.isScrollInProgress
                 }
             ) {
                 BoxWithConstraints(
@@ -320,6 +356,14 @@ fun HomeScreen(
                         .widthIn(max = 900.dp)
                         .fillMaxSize()
 
+                    val handleCardTap: (VideoItem) -> Unit = { video ->
+                        if (uiState.selectedVideoIds.isNotEmpty()) {
+                            onToggleVideoSelection(video.id)
+                        } else {
+                            onOpenVideo(video)
+                        }
+                    }
+
                     when (uiState.activeBottomTab) {
                         BottomNavTab.HOME, BottomNavTab.SHORTS -> {
                             HomeTabContent(
@@ -329,6 +373,7 @@ fun HomeScreen(
                                 tvShowVideos = uiState.tvShowVideos,
                                 movieVideos = uiState.movieVideos,
                                 selectedCategory = uiState.selectedHomeCategory,
+                                selectedVideoIds = uiState.selectedVideoIds,
                                 sliderCardWidth = sliderCardWidth,
                                 sliderThumbHeight = sliderThumbHeight,
                                 feedCardWidth = feedCardWidth,
@@ -337,7 +382,8 @@ fun HomeScreen(
                                 isSearching = isSearching,
                                 onOpenCategory = onOpenHomeCategory,
                                 onCloseCategory = onCloseHomeCategory,
-                                onOpenVideo = onOpenVideo,
+                                onOpenVideo = handleCardTap,
+                                onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
                                 modifier = contentWidthMod
                             )
                         }
@@ -345,11 +391,13 @@ fun HomeScreen(
                             VideosTabContent(
                                 listState = videosListState,
                                 videos = uiState.filteredVideos,
+                                selectedVideoIds = uiState.selectedVideoIds,
                                 feedCardWidth = feedCardWidth,
                                 feedThumbHeight = feedThumbHeight,
                                 isScanning = uiState.isScanningDeviceMedia,
                                 isSearching = isSearching,
-                                onOpenVideo = onOpenVideo,
+                                onOpenVideo = handleCardTap,
+                                onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
                                 modifier = contentWidthMod
                             )
                         }
@@ -358,13 +406,15 @@ fun HomeScreen(
                                 listState = foldersListState,
                                 folderGroups = uiState.folderGroups,
                                 selectedFolderName = uiState.selectedFolderName,
+                                selectedVideoIds = uiState.selectedVideoIds,
                                 feedCardWidth = feedCardWidth,
                                 feedThumbHeight = feedThumbHeight,
                                 isScanning = uiState.isScanningDeviceMedia,
                                 isSearching = isSearching,
                                 onOpenFolder = onOpenFolder,
                                 onCloseFolder = onCloseFolder,
-                                onOpenVideo = onOpenVideo,
+                                onOpenVideo = handleCardTap,
+                                onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
                                 modifier = contentWidthMod
                             )
                         }
@@ -381,6 +431,28 @@ fun HomeScreen(
                         onSelectBottomTab(tab)
                     }
                 }
+            )
+        }
+
+        // Deleted Videos recovery modal screen accessible via top 3-dot menu
+        AnimatedVisibility(
+            visible = uiState.showDeletedVideosScreen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            DeletedVideosOverlay(
+                listState = deletedListState,
+                uiState = uiState,
+                onClose = onCloseDeletedVideos,
+                onToggleSearch = onToggleDeletedSearch,
+                onSearchQueryChange = onDeletedSearchQueryChange,
+                onToggleSingleSelection = onToggleSingleDeletedSelection,
+                onClearSingleSelection = onClearSingleDeletedSelection,
+                onRecoverSingle = onRecoverSingleDeleted,
+                onRecoverAll = onRecoverAllDeleted,
+                onRemoveSingle = onPermanentlyRemoveSingleDeleted,
+                onClearAll = onClearAllDeleted
             )
         }
 
@@ -414,11 +486,21 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             VideoDownloaderDialog(
+                prefillUrl = uiState.downloaderPrefillUrl,
                 progress = uiState.downloaderProgress,
                 statusMessage = uiState.downloaderStatusMessage,
                 errorMessage = uiState.downloaderErrorMessage,
                 onStartDownload = onStartVideoDownload,
                 onClose = onCloseDownloader
+            )
+        }
+
+        // Delete Selected Videos confirmation dialog ("Cancel" / "OK")
+        if (uiState.showDeleteSelectedDialog) {
+            HomeDeleteConfirmDialog(
+                count = uiState.selectedVideoIds.size,
+                onConfirm = onConfirmDeleteSelected,
+                onCancel = onCancelDeleteSelected
             )
         }
 
@@ -437,7 +519,7 @@ fun HomeScreen(
         // Small "App Update" popup when a newer GitHub release is found
         val availableRelease = uiState.availableUpdate
         AnimatedVisibility(
-            visible = uiState.updatePopupVisible && availableRelease != null && !uiState.showSettingsDialog,
+            visible = uiState.updatePopupVisible && availableRelease != null && !uiState.showSettingsDialog && !uiState.showDeletedVideosScreen,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -662,9 +744,13 @@ private fun AppUpdatePopupCard(
 
 @Composable
 private fun HomeTopBar(
+    selectedCount: Int,
+    onClearSelection: () -> Unit,
+    onRequestDeleteSelected: () -> Unit,
     onToggleSearch: () -> Unit,
     onRefreshVideos: () -> Unit,
     onOpenDownloader: () -> Unit,
+    onOpenDeletedVideos: () -> Unit,
     onOpenSettings: () -> Unit,
     onShowDecoderStatus: () -> Unit
 ) {
@@ -677,24 +763,62 @@ private fun HomeTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ZingLogoMark(size = 28.dp)
-            Text(
-                text = stringResource(R.string.brand_zing_player),
-                fontFamily = OutfitFontFamily,
-                fontWeight = FontWeight.Black,
-                fontStyle = FontStyle.Italic,
-                fontSize = 21.sp,
-                color = TextWhite,
-                letterSpacing = (-0.4).sp
-            )
-            HdBadge()
+        if (selectedCount > 0) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IconButton(
+                    onClick = onClearSelection,
+                    modifier = Modifier.testTag("clear_selection_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Clear selection",
+                        tint = TextWhite
+                    )
+                }
+                Text(
+                    text = "$selectedCount selected",
+                    color = CyanAccent,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("selected_count_label")
+                )
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ZingLogoMark(size = 28.dp)
+                Text(
+                    text = stringResource(R.string.brand_zing_player),
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Black,
+                    fontStyle = FontStyle.Italic,
+                    fontSize = 21.sp,
+                    color = TextWhite,
+                    letterSpacing = (-0.4).sp
+                )
+                HdBadge()
+            }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selectedCount > 0) {
+                IconButton(
+                    onClick = onRequestDeleteSelected,
+                    modifier = Modifier.testTag("top_delete_selected_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = "Delete selected videos",
+                        tint = Color(0xFFFCA5A5)
+                    )
+                }
+            }
+
             IconButton(
                 onClick = onToggleSearch,
                 modifier = Modifier.testTag("home_search_button")
@@ -740,6 +864,15 @@ private fun HomeTopBar(
                                 onOpenDownloader()
                             },
                             modifier = Modifier.testTag("menu_video_downloader")
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.deleted_videos_title), color = TextWhite) },
+                            leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = Color(0xFFFCA5A5)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenDeletedVideos()
+                            },
+                            modifier = Modifier.testTag("menu_deleted_videos")
                         )
                         DropdownMenuItem(
                             text = { Text("Player Settings", color = TextWhite) },
@@ -830,6 +963,7 @@ private fun HomeTabContent(
     tvShowVideos: List<VideoItem>,
     movieVideos: List<VideoItem>,
     selectedCategory: HomeVideoCategory?,
+    selectedVideoIds: Set<String>,
     sliderCardWidth: Dp,
     sliderThumbHeight: Dp,
     feedCardWidth: Dp,
@@ -839,6 +973,7 @@ private fun HomeTabContent(
     onOpenCategory: (HomeVideoCategory) -> Unit,
     onCloseCategory: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
+    onLongClickVideo: (VideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (selectedCategory != null) {
@@ -906,7 +1041,9 @@ private fun HomeTabContent(
                                 thumbHeight = feedThumbHeight,
                                 onPlay = { onOpenVideo(video) },
                                 modifier = Modifier.width(feedCardWidth),
-                                cardTestTag = "video_card_${video.id}"
+                                cardTestTag = "video_card_${video.id}",
+                                isSelected = video.id in selectedVideoIds,
+                                onLongClick = { onLongClickVideo(video) }
                             )
                         }
                     }
@@ -959,10 +1096,12 @@ private fun HomeTabContent(
                     category = HomeVideoCategory.SHORT_VIDEOS,
                     title = stringResource(R.string.section_short_videos),
                     videos = shortVideos,
+                    selectedVideoIds = selectedVideoIds,
                     cardWidth = sliderCardWidth,
                     thumbHeight = sliderThumbHeight,
                     onClickAll = { onOpenCategory(HomeVideoCategory.SHORT_VIDEOS) },
-                    onOpenVideo = onOpenVideo
+                    onOpenVideo = onOpenVideo,
+                    onLongClickVideo = onLongClickVideo
                 )
             }
 
@@ -971,10 +1110,12 @@ private fun HomeTabContent(
                     category = HomeVideoCategory.TV_SHOWS,
                     title = stringResource(R.string.section_tv_shows),
                     videos = tvShowVideos,
+                    selectedVideoIds = selectedVideoIds,
                     cardWidth = sliderCardWidth,
                     thumbHeight = sliderThumbHeight,
                     onClickAll = { onOpenCategory(HomeVideoCategory.TV_SHOWS) },
-                    onOpenVideo = onOpenVideo
+                    onOpenVideo = onOpenVideo,
+                    onLongClickVideo = onLongClickVideo
                 )
             }
 
@@ -983,10 +1124,12 @@ private fun HomeTabContent(
                     category = HomeVideoCategory.MOVIES,
                     title = stringResource(R.string.section_movies),
                     videos = movieVideos,
+                    selectedVideoIds = selectedVideoIds,
                     cardWidth = sliderCardWidth,
                     thumbHeight = sliderThumbHeight,
                     onClickAll = { onOpenCategory(HomeVideoCategory.MOVIES) },
-                    onOpenVideo = onOpenVideo
+                    onOpenVideo = onOpenVideo,
+                    onLongClickVideo = onLongClickVideo
                 )
             }
         }
@@ -998,10 +1141,12 @@ private fun HomeCategorySliderSection(
     category: HomeVideoCategory,
     title: String,
     videos: List<VideoItem>,
+    selectedVideoIds: Set<String>,
     cardWidth: Dp,
     thumbHeight: Dp,
     onClickAll: () -> Unit,
-    onOpenVideo: (VideoItem) -> Unit
+    onOpenVideo: (VideoItem) -> Unit,
+    onLongClickVideo: (VideoItem) -> Unit
 ) {
     val rowState = rememberLazyListState()
     val parentBusy = LocalIsScrollBusy.current
@@ -1085,7 +1230,9 @@ private fun HomeCategorySliderSection(
                             video = video,
                             cardWidth = cardWidth,
                             thumbHeight = thumbHeight,
-                            onPlay = { onOpenVideo(video) }
+                            onPlay = { onOpenVideo(video) },
+                            isSelected = video.id in selectedVideoIds,
+                            onLongClick = { onLongClickVideo(video) }
                         )
                     }
                 }
@@ -1098,11 +1245,13 @@ private fun HomeCategorySliderSection(
 private fun VideosTabContent(
     listState: LazyListState,
     videos: List<VideoItem>,
+    selectedVideoIds: Set<String>,
     feedCardWidth: Dp,
     feedThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
     onOpenVideo: (VideoItem) -> Unit,
+    onLongClickVideo: (VideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -1144,7 +1293,9 @@ private fun VideosTabContent(
                         thumbHeight = feedThumbHeight,
                         onPlay = { onOpenVideo(video) },
                         modifier = Modifier.width(feedCardWidth),
-                        cardTestTag = "video_card_${video.id}"
+                        cardTestTag = "video_card_${video.id}",
+                        isSelected = video.id in selectedVideoIds,
+                        onLongClick = { onLongClickVideo(video) }
                     )
                 }
             }
@@ -1157,6 +1308,7 @@ private fun FoldersTabContent(
     listState: LazyListState,
     folderGroups: List<FolderGroup>,
     selectedFolderName: String?,
+    selectedVideoIds: Set<String>,
     feedCardWidth: Dp,
     feedThumbHeight: Dp,
     isScanning: Boolean,
@@ -1164,6 +1316,7 @@ private fun FoldersTabContent(
     onOpenFolder: (String) -> Unit,
     onCloseFolder: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
+    onLongClickVideo: (VideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeFolder = remember(folderGroups, selectedFolderName) {
@@ -1228,7 +1381,9 @@ private fun FoldersTabContent(
                                 thumbHeight = feedThumbHeight,
                                 onPlay = { onOpenVideo(video) },
                                 modifier = Modifier.width(feedCardWidth),
-                                cardTestTag = "video_card_${video.id}"
+                                cardTestTag = "video_card_${video.id}",
+                                isSelected = video.id in selectedVideoIds,
+                                onLongClick = { onLongClickVideo(video) }
                             )
                         }
                     }
@@ -1758,16 +1913,408 @@ private fun SettingsToggleRow(
 }
 
 @Composable
+private fun DeletedVideosOverlay(
+    listState: LazyListState,
+    uiState: ZingUiState,
+    onClose: () -> Unit,
+    onToggleSearch: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleSingleSelection: (String) -> Unit,
+    onClearSingleSelection: () -> Unit,
+    onRecoverSingle: (String) -> Unit,
+    onRecoverAll: () -> Unit,
+    onRemoveSingle: (String) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val selectedId = uiState.selectedDeletedVideoId
+    val deletedList = uiState.filteredDeletedVideos
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBase.copy(alpha = 0.99f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("deleted_videos_screen"),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // Header Row: Back + Title + Search + [Single-Select Remove Video & Recovery]
+        Row(
+            modifier = Modifier
+                .widthIn(max = 900.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                IconButton(
+                    onClick = {
+                        if (selectedId != null) onClearSingleSelection() else onClose()
+                    },
+                    modifier = Modifier.testTag("deleted_back_button")
+                ) {
+                    Icon(
+                        imageVector = if (selectedId != null) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = TextWhite
+                    )
+                }
+                Text(
+                    text = if (selectedId != null) "1 Selected" else "${stringResource(R.string.deleted_videos_title)} (${uiState.deletedVideos.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextWhite,
+                    maxLines = 1
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (selectedId != null) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x33EF4444))
+                            .border(1.dp, Color(0xFFFCA5A5), RoundedCornerShape(8.dp))
+                            .clickable { onRemoveSingle(selectedId) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("deleted_single_remove_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.remove_video),
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(IndigoCore)
+                            .border(1.dp, CyanAccent, RoundedCornerShape(8.dp))
+                            .clickable { onRecoverSingle(selectedId) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("deleted_single_recovery_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.recovery),
+                            color = TextWhite,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onToggleSearch,
+                    modifier = Modifier.testTag("deleted_search_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = stringResource(R.string.cd_search),
+                        tint = TextWhite
+                    )
+                }
+            }
+        }
+
+        // Normal top action bar when no single item is selected: Clear Data & Recovery
+        if (selectedId == null) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 900.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val hasItems = uiState.deletedVideos.isNotEmpty()
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (hasItems) Color(0x2AEF4444) else CardDark)
+                        .border(1.dp, if (hasItems) Color(0x66FCA5A5) else SubtleStroke, RoundedCornerShape(10.dp))
+                        .clickable(enabled = hasItems, onClick = onClearAll)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("deleted_clear_data_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = null,
+                        tint = if (hasItems) Color(0xFFFCA5A5) else TextDim,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.clear_data),
+                        color = if (hasItems) Color(0xFFFCA5A5) else TextDim,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (hasItems) IndigoCore else CardDark)
+                        .border(1.dp, if (hasItems) CyanAccent else SubtleStroke, RoundedCornerShape(10.dp))
+                        .clickable(enabled = hasItems, onClick = onRecoverAll)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("deleted_recovery_all_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Restore,
+                        contentDescription = null,
+                        tint = if (hasItems) TextWhite else TextDim,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.recovery),
+                        color = if (hasItems) TextWhite else TextDim,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = uiState.isDeletedSearchOpen) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 900.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 10.dp)
+            ) {
+                SearchInputField(
+                    query = uiState.deletedSearchQuery,
+                    onQueryChange = onSearchQueryChange
+                )
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .widthIn(max = 900.dp)
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            val containerWidth = maxWidth.coerceAtMost(900.dp)
+            val feedCardWidth = if (maxWidth >= 600.dp) {
+                (containerWidth * 0.72f).coerceIn(420.dp, 560.dp)
+            } else {
+                (containerWidth - 28.dp).coerceAtLeast(240.dp)
+            }
+            val feedThumbHeight = if (maxWidth >= 600.dp) {
+                (feedCardWidth * 9f / 16f).coerceIn(220.dp, 280.dp)
+            } else {
+                (feedCardWidth * 9f / 16f).coerceIn(200.dp, 220.dp)
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("deleted_videos_lazy_column"),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                if (deletedList.isEmpty()) {
+                    item(key = "deleted_empty", contentType = "status") {
+                        EmptyVideosCard(
+                            title = "No Deleted Videos",
+                            subtitle = "Long-press any video or delete a Short to move it here."
+                        )
+                    }
+                } else {
+                    items(
+                        items = deletedList,
+                        key = { "deleted_item_${it.id}" },
+                        contentType = { "large_feed_card" }
+                    ) { video ->
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LargeFeedVideoCard(
+                                video = video,
+                                thumbHeight = feedThumbHeight,
+                                onPlay = { onToggleSingleSelection(video.id) },
+                                modifier = Modifier.width(feedCardWidth),
+                                cardTestTag = "deleted_video_card_${video.id}",
+                                isSelected = selectedId == video.id,
+                                onLongClick = { onToggleSingleSelection(video.id) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDeleteConfirmDialog(
+    count: Int,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("home_delete_confirm_dialog"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color(0xA6000000))
+                .clickable(onClick = onCancel)
+        )
+        Column(
+            modifier = Modifier
+                .padding(24.dp)
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF12152B))
+                .border(1.dp, Color(0x66FCA5A5), RoundedCornerShape(18.dp))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = null,
+                    tint = Color(0xFFFCA5A5),
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.delete_videos_title),
+                    color = TextWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = if (count == 1) {
+                    "Move 1 selected video to Deleted Videos?"
+                } else {
+                    "Move $count selected videos to Deleted Videos?"
+                },
+                color = TextSlate,
+                fontSize = 13.sp,
+                lineHeight = 18.sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, SubtleStroke, RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCancel)
+                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                        .testTag("home_delete_cancel_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.cancel),
+                        color = TextSlate,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                        .clickable(onClick = onConfirm)
+                        .padding(horizontal = 20.dp, vertical = 9.dp)
+                        .testTag("home_delete_ok_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.ok),
+                        color = TextWhite,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun VideoDownloaderDialog(
+    prefillUrl: String?,
     progress: Int?,
     statusMessage: String?,
     errorMessage: String?,
     onStartDownload: (String, String) -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var urlInput by remember { mutableStateOf("") }
+    var urlInput by remember { mutableStateOf(prefillUrl.orEmpty()) }
     var selectedQuality by remember { mutableStateOf("720p") }
+
+    LaunchedEffect(prefillUrl) {
+        if (!prefillUrl.isNullOrBlank()) {
+            urlInput = prefillUrl
+        }
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    val triggerDownload: () -> Unit = {
+        if (VideoDownloadManager.isValidHttpUrl(urlInput) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        onStartDownload(urlInput, selectedQuality)
+    }
 
     Box(
         modifier = Modifier
@@ -1827,7 +2374,7 @@ private fun VideoDownloaderDialog(
             }
 
             Text(
-                text = "Paste a video URL (YouTube, TikTok, Instagram, Facebook, or direct MP4)",
+                text = "Paste a video URL (YouTube, TikTok, Instagram, Facebook, or direct MP4). Saves to Movies / Zing Player HD.",
                 color = TextSlate,
                 fontSize = 12.sp
             )
@@ -1965,9 +2512,7 @@ private fun VideoDownloaderDialog(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
                         .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
-                        .clickable(enabled = progress == null) {
-                            onStartDownload(urlInput, selectedQuality)
-                        }
+                        .clickable(enabled = progress == null, onClick = triggerDownload)
                         .padding(horizontal = 18.dp, vertical = 9.dp)
                         .testTag("downloader_start_button")
                 ) {

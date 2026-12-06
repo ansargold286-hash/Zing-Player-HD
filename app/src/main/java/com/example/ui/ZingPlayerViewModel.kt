@@ -90,6 +90,7 @@ data class ZingUiState(
     val selectedHomeCategory: HomeVideoCategory? = null,
     val showSettingsDialog: Boolean = false,
     val showDownloaderDialog: Boolean = false,
+    val downloaderPrefillUrl: String? = null,
     val downloaderProgress: Int? = null,
     val downloaderStatusMessage: String? = null,
     val downloaderErrorMessage: String? = null,
@@ -102,6 +103,14 @@ data class ZingUiState(
     val isSearchOpen: Boolean = false,
     val searchQuery: String = "",
     val preferences: UserPreferences = UserPreferences(),
+    val deletedVideos: List<VideoItem> = emptyList(),
+    val filteredDeletedVideos: List<VideoItem> = emptyList(),
+    val selectedVideoIds: Set<String> = emptySet(),
+    val showDeleteSelectedDialog: Boolean = false,
+    val showDeletedVideosScreen: Boolean = false,
+    val isDeletedSearchOpen: Boolean = false,
+    val deletedSearchQuery: String = "",
+    val selectedDeletedVideoId: String? = null,
     val currentVideo: VideoItem? = null,
     val isShortsActive: Boolean = false,
     val shortsCurrentIndex: Int = 0,
@@ -110,7 +119,8 @@ data class ZingUiState(
     val shortsPlayedInCycleIds: Set<String> = emptySet(),
     val shortsAutoScroll: Boolean = true,
     val shortsAudioMuted: Boolean = false,
-    val shortsHdFillMode: Boolean = false,
+    val shortsDeleteConfirmVideo: VideoItem? = null,
+    val shouldAutoRestoreShortsOnLaunch: Boolean = false,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val speedOptions: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f),
@@ -177,6 +187,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var speedBeforeBoost: Float? = null
     private var shouldResumeOnForeground: Boolean = false
     private var skipDeviceSyncForTest: Boolean = false
+    private var rawLibraryVideos: List<VideoItem> = emptyList()
+    private val knownVideosById = LinkedHashMap<String, VideoItem>()
+    private var shortsWasPlayingBeforeDeleteDialog: Boolean = false
+    private var pendingRestoreShortId: String? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -265,17 +279,24 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             prefsRepo.preferencesFlow.collect { prefs ->
                 val firstLoad = !appliedInitialPrefs
+                val deletionSetsChanged =
+                    prefs.deletedVideoIds != _uiState.value.preferences.deletedVideoIds ||
+                        prefs.permanentlyRemovedIds != _uiState.value.preferences.permanentlyRemovedIds
                 _uiState.update { state ->
                     if (firstLoad) {
                         appliedInitialPrefs = true
                         exoPlayer.setPlaybackSpeed(prefs.defaultPlaybackSpeed)
+                        if (prefs.lastActiveRouteIsShorts) {
+                            pendingRestoreShortId = prefs.lastShortVideoId
+                        }
                         state.copy(
                             preferences = prefs,
                             prefsLoaded = true,
                             aspectMode = prefs.defaultAspectMode,
                             playbackSpeed = prefs.defaultPlaybackSpeed,
                             subtitlesEnabled = prefs.subtitlesDefaultOn,
-                            shortsAutoScroll = prefs.shortsAutoScroll
+                            shortsAutoScroll = prefs.shortsAutoScroll,
+                            shouldAutoRestoreShortsOnLaunch = prefs.lastActiveRouteIsShorts
                         )
                     } else {
                         state.copy(preferences = prefs, prefsLoaded = true)
@@ -287,6 +308,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
                     }
                     startPeriodicUpdateSync()
+                } else if (deletionSetsChanged && rawLibraryVideos.isNotEmpty()) {
+                    applyVideoListOffMainThread(
+                        newVideos = rawLibraryVideos,
+                        accessState = _uiState.value.mediaAccessState,
+                        isScanning = _uiState.value.isScanningDeviceMedia,
+                        cacheReady = _uiState.value.cacheInitialized
+                    )
                 }
             }
         }
@@ -449,20 +477,28 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     @VisibleForTesting
     fun applyScannedVideosForTest(items: List<VideoItem>) {
         skipDeviceSyncForTest = true
-        val computed = computeProjectionsSync(items, _uiState.value.searchQuery)
+        rawLibraryVideos = items
+        items.forEach { knownVideosById[it.id] = it }
+        val prefs = _uiState.value.preferences
+        val split = splitActiveAndDeleted(items, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+        val computed = computeProjectionsSync(split.active, _uiState.value.searchQuery)
+        val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
         _uiState.update {
             it.copy(
-                videos = items,
+                videos = split.active,
                 filteredVideos = computed.filtered,
                 shortVideos = computed.shorts,
                 tvShowVideos = computed.tvShows,
                 movieVideos = computed.movies,
                 folderGroups = computed.folders,
+                deletedVideos = split.deleted,
+                filteredDeletedVideos = filteredDeleted,
                 mediaAccessState = MediaAccessState.GRANTED,
                 isScanningDeviceMedia = false,
                 cacheInitialized = true
             )
         }
+        reconcileActiveShortsAfterLibraryChange()
     }
 
     private fun refreshDeviceVideosInBackground(
@@ -502,22 +538,71 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             )
             lastMediaSyncElapsedMs = SystemClock.elapsedRealtime()
 
-            val currentVideos = _uiState.value.videos
-            if (scanned != currentVideos || _uiState.value.isScanningDeviceMedia) {
+            val permanentlyRemoved = _uiState.value.preferences.permanentlyRemovedIds
+            val cleanScanned = if (permanentlyRemoved.isEmpty()) {
+                scanned
+            } else {
+                scanned.filter { it.id !in permanentlyRemoved }
+            }
+
+            if (cleanScanned != rawLibraryVideos || _uiState.value.isScanningDeviceMedia) {
                 applyVideoListOffMainThread(
-                    newVideos = scanned,
+                    newVideos = cleanScanned,
                     accessState = MediaAccessState.GRANTED,
                     isScanning = false,
                     cacheReady = true
                 )
-                VideoCacheRepository.saveCachedVideos(appContext, scanned)
+                VideoCacheRepository.saveCachedVideos(appContext, cleanScanned)
             }
 
             if (showFeedbackToast) {
+                val activeCount = _uiState.value.videos.size
                 showToast(
-                    if (scanned.isEmpty()) "No Videos found on device"
-                    else "Loaded ${scanned.size} video(s)"
+                    if (activeCount == 0) "No Videos found on device"
+                    else "Loaded $activeCount video(s)"
                 )
+            }
+        }
+    }
+
+    private data class ActiveDeletedSplit(
+        val active: List<VideoItem>,
+        val deleted: List<VideoItem>
+    )
+
+    private fun splitActiveAndDeleted(
+        source: List<VideoItem>,
+        deletedIds: Set<String>,
+        permanentlyRemovedIds: Set<String>
+    ): ActiveDeletedSplit {
+        val active = ArrayList<VideoItem>(source.size)
+        val deleted = ArrayList<VideoItem>()
+        val seenIds = HashSet<String>(source.size)
+        for (item in source) {
+            if (item.id in permanentlyRemovedIds) continue
+            seenIds.add(item.id)
+            if (item.id in deletedIds) {
+                deleted.add(item)
+            } else {
+                active.add(item)
+            }
+        }
+        // Preserve metadata for deleted IDs cached in memory even if device rescan omits them
+        for (id in deletedIds) {
+            if (id !in permanentlyRemovedIds && id !in seenIds) {
+                knownVideosById[id]?.let { deleted.add(it) }
+            }
+        }
+        return ActiveDeletedSplit(active = active, deleted = deleted)
+    }
+
+    private fun filterDeletedVideosSync(source: List<VideoItem>, rawQuery: String): List<VideoItem> {
+        val q = rawQuery.trim().lowercase()
+        return if (q.isEmpty()) {
+            source
+        } else {
+            source.filter {
+                it.title.lowercase().contains(q) || it.folderName.lowercase().contains(q)
             }
         }
     }
@@ -528,23 +613,45 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScanning: Boolean,
         cacheReady: Boolean
     ) {
-        val query = _uiState.value.searchQuery
-        val computed = computeProjections(newVideos, query)
+        rawLibraryVideos = newVideos
+        newVideos.forEach { knownVideosById[it.id] = it }
+        val stateSnapshot = _uiState.value
+        val prefs = stateSnapshot.preferences
+        val query = stateSnapshot.searchQuery
+        val deletedQuery = stateSnapshot.deletedSearchQuery
+        val result = withContext(Dispatchers.Default) {
+            val split = splitActiveAndDeleted(newVideos, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+            val projections = computeProjectionsSync(split.active, query)
+            val filteredDeleted = filterDeletedVideosSync(split.deleted, deletedQuery)
+            Triple(split, projections, filteredDeleted)
+        }
+        val split = result.first
+        val computed = result.second
+        val filteredDeleted = result.third
+
         _uiState.update { state ->
             val updatedCurrent = state.currentVideo?.let { cur ->
-                newVideos.firstOrNull { it.id == cur.id } ?: cur
+                split.active.firstOrNull { it.id == cur.id } ?: cur
             }
             val validSelectedFolder = state.selectedFolderName?.takeIf { sel ->
                 computed.folders.any { it.name == sel }
             }
+            val validSelection = state.selectedVideoIds.filter { id -> split.active.any { it.id == id } }.toSet()
+            val validSelectedDeleted = state.selectedDeletedVideoId?.takeIf { id ->
+                split.deleted.any { it.id == id }
+            }
             if (state.searchQuery == query) {
                 state.copy(
-                    videos = newVideos,
+                    videos = split.active,
                     filteredVideos = computed.filtered,
                     shortVideos = computed.shorts,
                     tvShowVideos = computed.tvShows,
                     movieVideos = computed.movies,
                     folderGroups = computed.folders,
+                    deletedVideos = split.deleted,
+                    filteredDeletedVideos = filteredDeleted,
+                    selectedVideoIds = validSelection,
+                    selectedDeletedVideoId = validSelectedDeleted,
                     selectedFolderName = validSelectedFolder,
                     currentVideo = updatedCurrent,
                     mediaAccessState = accessState,
@@ -553,7 +660,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 )
             } else {
                 state.copy(
-                    videos = newVideos,
+                    videos = split.active,
+                    deletedVideos = split.deleted,
+                    filteredDeletedVideos = filteredDeleted,
+                    selectedVideoIds = validSelection,
+                    selectedDeletedVideoId = validSelectedDeleted,
                     currentVideo = updatedCurrent,
                     mediaAccessState = accessState,
                     isScanningDeviceMedia = isScanning,
@@ -562,7 +673,71 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         if (_uiState.value.searchQuery != query) {
-            scheduleProjectionUpdate(newVideos, _uiState.value.searchQuery)
+            scheduleProjectionUpdate(_uiState.value.videos, _uiState.value.searchQuery)
+        }
+        reconcileActiveShortsAfterLibraryChange()
+    }
+
+    private fun reconcileActiveShortsAfterLibraryChange() {
+        val state = _uiState.value
+        if (!state.isShortsActive) return
+        val shorts = state.shortVideos
+        if (shorts.isEmpty()) {
+            if (state.currentVideo != null) {
+                exoPlayer.playWhenReady = false
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                _uiState.update { it.copy(currentVideo = null, isPlaying = false, isBuffering = false) }
+                _playbackProgress.value = PlaybackProgress()
+            }
+            return
+        }
+
+        val restoreId = pendingRestoreShortId
+        if (restoreId != null) {
+            val restoredIdx = shorts.indexOfFirst { it.id == restoreId }
+            pendingRestoreShortId = null
+            val targetIdx = if (restoredIdx >= 0) restoredIdx else 0
+            val target = shorts[targetIdx]
+            _uiState.update {
+                it.copy(
+                    shortsCurrentIndex = targetIdx,
+                    shortsTargetPage = targetIdx,
+                    shortsScrollTrigger = it.shortsScrollTrigger + 1,
+                    shortsPlayedInCycleIds = setOf(target.id),
+                    currentVideo = target,
+                    isBuffering = true
+                )
+            }
+            loadShortInPlayer(target)
+            return
+        }
+
+        val cur = state.currentVideo
+        if (cur == null) {
+            val first = shorts.first()
+            _uiState.update {
+                it.copy(
+                    shortsCurrentIndex = 0,
+                    shortsTargetPage = 0,
+                    shortsPlayedInCycleIds = setOf(first.id),
+                    currentVideo = first,
+                    isBuffering = true
+                )
+            }
+            loadShortInPlayer(first)
+            return
+        }
+
+        val existingIdx = shorts.indexOfFirst { it.id == cur.id }
+        if (existingIdx >= 0 && existingIdx != state.shortsCurrentIndex) {
+            _uiState.update {
+                it.copy(
+                    shortsCurrentIndex = existingIdx,
+                    shortsTargetPage = existingIdx,
+                    shortsScrollTrigger = it.shortsScrollTrigger + 1
+                )
+            }
         }
     }
 
@@ -871,12 +1046,235 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun openDownloaderWithUrl(rawText: String?) {
+        val url = rawText?.let { VideoDownloadManager.extractFirstUrl(it) }
+            ?.takeIf { VideoDownloadManager.isValidHttpUrl(it) }
+        _uiState.update {
+            it.copy(
+                showDownloaderDialog = true,
+                downloaderPrefillUrl = url ?: it.downloaderPrefillUrl,
+                downloaderErrorMessage = null
+            )
+        }
+    }
+
     fun closeDownloaderDialog() {
         _uiState.update {
             it.copy(
                 showDownloaderDialog = false,
+                downloaderPrefillUrl = null,
                 downloaderErrorMessage = null
             )
+        }
+    }
+
+    // --- Long-press multi-selection & Deleted Videos recovery ---
+
+    fun toggleVideoSelection(videoId: String) {
+        _uiState.update { state ->
+            val next = state.selectedVideoIds.toMutableSet()
+            if (!next.add(videoId)) next.remove(videoId)
+            state.copy(selectedVideoIds = next)
+        }
+    }
+
+    fun clearVideoSelection() {
+        _uiState.update {
+            it.copy(selectedVideoIds = emptySet(), showDeleteSelectedDialog = false)
+        }
+    }
+
+    fun requestDeleteSelectedVideos() {
+        if (_uiState.value.selectedVideoIds.isEmpty()) return
+        _uiState.update { it.copy(showDeleteSelectedDialog = true) }
+    }
+
+    fun cancelDeleteSelectedVideos() {
+        _uiState.update { it.copy(showDeleteSelectedDialog = false) }
+    }
+
+    fun confirmDeleteSelectedVideos() {
+        val toDelete = _uiState.value.selectedVideoIds
+        if (toDelete.isEmpty()) {
+            _uiState.update { it.copy(showDeleteSelectedDialog = false) }
+            return
+        }
+        applyDeletedIdsImmediately(toDelete)
+        _uiState.update {
+            it.copy(
+                selectedVideoIds = emptySet(),
+                showDeleteSelectedDialog = false
+            )
+        }
+        viewModelScope.launch {
+            prefsRepo.moveVideosToDeleted(toDelete)
+        }
+        showToast(
+            if (toDelete.size == 1) "Moved 1 video to Deleted Videos"
+            else "Moved ${toDelete.size} videos to Deleted Videos"
+        )
+    }
+
+    fun openDeletedVideosScreen() {
+        _uiState.update {
+            it.copy(
+                showDeletedVideosScreen = true,
+                selectedDeletedVideoId = null,
+                isDeletedSearchOpen = false,
+                deletedSearchQuery = "",
+                filteredDeletedVideos = it.deletedVideos
+            )
+        }
+    }
+
+    fun closeDeletedVideosScreen() {
+        _uiState.update {
+            it.copy(
+                showDeletedVideosScreen = false,
+                selectedDeletedVideoId = null,
+                isDeletedSearchOpen = false,
+                deletedSearchQuery = ""
+            )
+        }
+    }
+
+    fun toggleDeletedSearch() {
+        _uiState.update { state ->
+            val opening = !state.isDeletedSearchOpen
+            val nextQuery = if (!opening) "" else state.deletedSearchQuery
+            state.copy(
+                isDeletedSearchOpen = opening,
+                deletedSearchQuery = nextQuery,
+                filteredDeletedVideos = filterDeletedVideosSync(state.deletedVideos, nextQuery)
+            )
+        }
+    }
+
+    fun updateDeletedSearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(
+                deletedSearchQuery = query,
+                filteredDeletedVideos = filterDeletedVideosSync(state.deletedVideos, query)
+            )
+        }
+    }
+
+    fun toggleSingleDeletedVideoSelection(videoId: String) {
+        _uiState.update { state ->
+            val nextId = if (state.selectedDeletedVideoId == videoId) null else videoId
+            state.copy(selectedDeletedVideoId = nextId)
+        }
+    }
+
+    fun clearSingleDeletedVideoSelection() {
+        _uiState.update { it.copy(selectedDeletedVideoId = null) }
+    }
+
+    fun recoverSingleDeletedVideo(videoId: String) {
+        applyRecoverIdsImmediately(setOf(videoId))
+        viewModelScope.launch { prefsRepo.recoverDeletedVideos(listOf(videoId)) }
+        showToast("Video recovered")
+    }
+
+    fun recoverAllDeletedVideos() {
+        val count = _uiState.value.deletedVideos.size
+        if (count == 0) return
+        applyRecoverIdsImmediately(_uiState.value.deletedVideos.map { it.id }.toSet())
+        viewModelScope.launch { prefsRepo.recoverAllDeletedVideos() }
+        showToast(if (count == 1) "Recovered 1 video" else "Recovered $count videos")
+    }
+
+    fun permanentlyRemoveSingleDeletedVideo(videoId: String) {
+        applyPermanentRemovalImmediately(setOf(videoId))
+        viewModelScope.launch { prefsRepo.permanentlyRemoveDeletedVideos(listOf(videoId)) }
+        showToast("Video permanently removed")
+    }
+
+    fun clearAllDeletedVideos() {
+        val ids = _uiState.value.deletedVideos.map { it.id }.toSet()
+        if (ids.isEmpty()) return
+        applyPermanentRemovalImmediately(ids)
+        viewModelScope.launch { prefsRepo.clearAllDeletedVideos() }
+        showToast("Deleted Videos cleared")
+    }
+
+    private fun applyDeletedIdsImmediately(ids: Set<String>) {
+        val updatedDeletedSet = _uiState.value.preferences.deletedVideoIds + ids
+        val prefs = _uiState.value.preferences.copy(deletedVideoIds = updatedDeletedSet)
+        val split = splitActiveAndDeleted(rawLibraryVideos, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+        val computed = computeProjectionsSync(split.active, _uiState.value.searchQuery)
+        val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
+        _uiState.update { state ->
+            state.copy(
+                preferences = prefs,
+                videos = split.active,
+                filteredVideos = computed.filtered,
+                shortVideos = computed.shorts,
+                tvShowVideos = computed.tvShows,
+                movieVideos = computed.movies,
+                folderGroups = computed.folders,
+                deletedVideos = split.deleted,
+                filteredDeletedVideos = filteredDeleted,
+                selectedFolderName = state.selectedFolderName?.takeIf { sel ->
+                    computed.folders.any { it.name == sel }
+                }
+            )
+        }
+    }
+
+    private fun applyRecoverIdsImmediately(ids: Set<String>) {
+        val updatedDeletedSet = _uiState.value.preferences.deletedVideoIds - ids
+        val prefs = _uiState.value.preferences.copy(deletedVideoIds = updatedDeletedSet)
+        val split = splitActiveAndDeleted(rawLibraryVideos, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+        val computed = computeProjectionsSync(split.active, _uiState.value.searchQuery)
+        val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
+        _uiState.update { state ->
+            state.copy(
+                preferences = prefs,
+                videos = split.active,
+                filteredVideos = computed.filtered,
+                shortVideos = computed.shorts,
+                tvShowVideos = computed.tvShows,
+                movieVideos = computed.movies,
+                folderGroups = computed.folders,
+                deletedVideos = split.deleted,
+                filteredDeletedVideos = filteredDeleted,
+                selectedDeletedVideoId = state.selectedDeletedVideoId?.takeIf { sel ->
+                    split.deleted.any { it.id == sel }
+                }
+            )
+        }
+    }
+
+    private fun applyPermanentRemovalImmediately(ids: Set<String>) {
+        val updatedDeletedSet = _uiState.value.preferences.deletedVideoIds - ids
+        val updatedRemovedSet = _uiState.value.preferences.permanentlyRemovedIds + ids
+        val prefs = _uiState.value.preferences.copy(
+            deletedVideoIds = updatedDeletedSet,
+            permanentlyRemovedIds = updatedRemovedSet
+        )
+        rawLibraryVideos = rawLibraryVideos.filter { it.id !in updatedRemovedSet }
+        val split = splitActiveAndDeleted(rawLibraryVideos, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+        val computed = computeProjectionsSync(split.active, _uiState.value.searchQuery)
+        val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
+        _uiState.update { state ->
+            state.copy(
+                preferences = prefs,
+                videos = split.active,
+                filteredVideos = computed.filtered,
+                shortVideos = computed.shorts,
+                tvShowVideos = computed.tvShows,
+                movieVideos = computed.movies,
+                folderGroups = computed.folders,
+                deletedVideos = split.deleted,
+                filteredDeletedVideos = filteredDeleted,
+                selectedDeletedVideoId = state.selectedDeletedVideoId?.takeIf { sel ->
+                    split.deleted.any { it.id == sel }
+                }
+            )
+        }
+        viewModelScope.launch {
+            VideoCacheRepository.saveCachedVideos(appContext, rawLibraryVideos)
         }
     }
 
@@ -1072,7 +1470,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _playbackProgress.value = PlaybackProgress()
     }
 
-    fun openShortsPlayer() {
+    fun consumeAutoRestoreShortsFlag() {
+        _uiState.update { it.copy(shouldAutoRestoreShortsOnLaunch = false) }
+    }
+
+    fun openShortsPlayer(restoreSavedVideoId: Boolean = false) {
         seekDebounceJob?.cancel()
         pendingSeekTargetMs = null
         speedBeforeBoost = null
@@ -1080,23 +1482,42 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScrubbing = false
 
         val shorts = _uiState.value.shortVideos
-        val firstShort = shorts.firstOrNull()
+        val desiredId = if (restoreSavedVideoId) {
+            pendingRestoreShortId ?: _uiState.value.preferences.lastShortVideoId
+        } else {
+            null
+        }
+        val restoredIndex = if (!desiredId.isNullOrBlank()) {
+            shorts.indexOfFirst { it.id == desiredId }.takeIf { it >= 0 } ?: 0
+        } else {
+            0
+        }
+        if (shorts.isNotEmpty()) {
+            pendingRestoreShortId = null
+        }
+
+        val targetShort = shorts.getOrNull(restoredIndex)
         _uiState.update {
             it.copy(
                 isShortsActive = true,
-                shortsCurrentIndex = 0,
-                shortsTargetPage = 0,
-                shortsScrollTrigger = 0,
-                shortsPlayedInCycleIds = if (firstShort != null) setOf(firstShort.id) else emptySet(),
-                currentVideo = firstShort,
+                shortsCurrentIndex = restoredIndex,
+                shortsTargetPage = restoredIndex,
+                shortsScrollTrigger = if (restoredIndex > 0) it.shortsScrollTrigger + 1 else 0,
+                shortsPlayedInCycleIds = if (targetShort != null) setOf(targetShort.id) else emptySet(),
+                shortsDeleteConfirmVideo = null,
+                shouldAutoRestoreShortsOnLaunch = false,
+                currentVideo = targetShort,
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
-                isBuffering = firstShort != null,
+                isBuffering = targetShort != null,
                 isSpeedBoostActive = false
             )
         }
-        if (firstShort != null) {
-            loadShortInPlayer(firstShort)
+        viewModelScope.launch {
+            prefsRepo.setShortsSession(active = true, videoId = targetShort?.id ?: desiredId)
+        }
+        if (targetShort != null) {
+            loadShortInPlayer(targetShort)
         } else {
             exoPlayer.playWhenReady = false
             exoPlayer.stop()
@@ -1131,12 +1552,17 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 isBuffering = true
             )
         }
+        viewModelScope.launch {
+            prefsRepo.setShortsSession(active = true, videoId = target.id)
+        }
+        // Always start from 00:00 whenever switching to or swiping back to a short video
         loadShortInPlayer(target)
     }
 
     fun handleShortVideoEnded() {
         val state = _uiState.value
         if (!state.isShortsActive) return
+        if (state.shortsDeleteConfirmVideo != null) return
         val shorts = state.shortVideos
         if (shorts.isEmpty()) return
 
@@ -1153,12 +1579,16 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     step.updatedPlayedIds
                 }
+                val nextShort = shorts[step.nextIndex]
                 _uiState.update {
                     it.copy(
                         shortsPlayedInCycleIds = nextPlayed,
                         shortsTargetPage = step.nextIndex,
                         shortsScrollTrigger = it.shortsScrollTrigger + 1
                     )
+                }
+                viewModelScope.launch {
+                    prefsRepo.setShortsSession(active = true, videoId = nextShort.id)
                 }
             } else {
                 _uiState.update { it.copy(shortsPlayedInCycleIds = step.updatedPlayedIds) }
@@ -1186,10 +1616,85 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         showToast(if (nextMuted) "Audio Muted" else "Audio On")
     }
 
-    fun toggleShortsHdMode() {
-        val nextFill = !_uiState.value.shortsHdFillMode
-        _uiState.update { it.copy(shortsHdFillMode = nextFill) }
-        showToast(if (nextFill) "HD 1080p Fullscreen" else "HD 1080p Original")
+    fun requestDeleteShortVideo() {
+        val state = _uiState.value
+        val active = state.currentVideo ?: return
+        shortsWasPlayingBeforeDeleteDialog = state.isPlaying || exoPlayer.isPlaying || exoPlayer.playWhenReady
+        exoPlayer.pause()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                shortsDeleteConfirmVideo = active
+            )
+        }
+    }
+
+    fun cancelDeleteShortVideo() {
+        if (_uiState.value.shortsDeleteConfirmVideo == null) return
+        val resumePlayback = shortsWasPlayingBeforeDeleteDialog
+        shortsWasPlayingBeforeDeleteDialog = false
+        _uiState.update { it.copy(shortsDeleteConfirmVideo = null) }
+        if (resumePlayback) {
+            exoPlayer.play()
+            _uiState.update { it.copy(isPlaying = true) }
+        }
+    }
+
+    fun confirmDeleteShortVideo() {
+        val target = _uiState.value.shortsDeleteConfirmVideo ?: return
+        val currentIdx = _uiState.value.shortsCurrentIndex
+        shortsWasPlayingBeforeDeleteDialog = false
+
+        val updatedDeletedSet = _uiState.value.preferences.deletedVideoIds + target.id
+        val prefs = _uiState.value.preferences.copy(deletedVideoIds = updatedDeletedSet)
+        val split = splitActiveAndDeleted(rawLibraryVideos, prefs.deletedVideoIds, prefs.permanentlyRemovedIds)
+        val computed = computeProjectionsSync(split.active, _uiState.value.searchQuery)
+        val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
+
+        val remainingShorts = computed.shorts
+        val nextIdx = if (remainingShorts.isEmpty()) 0 else currentIdx.coerceIn(0, remainingShorts.lastIndex)
+        val nextShort = remainingShorts.getOrNull(nextIdx)
+        val updatedPlayed = (_uiState.value.shortsPlayedInCycleIds - target.id).let { set ->
+            if (nextShort != null) set + nextShort.id else set
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                preferences = prefs,
+                videos = split.active,
+                filteredVideos = computed.filtered,
+                shortVideos = remainingShorts,
+                tvShowVideos = computed.tvShows,
+                movieVideos = computed.movies,
+                folderGroups = computed.folders,
+                deletedVideos = split.deleted,
+                filteredDeletedVideos = filteredDeleted,
+                shortsDeleteConfirmVideo = null,
+                shortsCurrentIndex = nextIdx,
+                shortsTargetPage = nextIdx,
+                shortsScrollTrigger = if (remainingShorts.isNotEmpty()) state.shortsScrollTrigger + 1 else state.shortsScrollTrigger,
+                shortsPlayedInCycleIds = updatedPlayed,
+                currentVideo = nextShort,
+                isPreviewFallbackMode = false,
+                playbackErrorMessage = null,
+                isBuffering = nextShort != null
+            )
+        }
+
+        viewModelScope.launch {
+            prefsRepo.moveVideosToDeleted(listOf(target.id))
+            prefsRepo.setShortsSession(active = true, videoId = nextShort?.id)
+        }
+
+        if (nextShort != null) {
+            loadShortInPlayer(nextShort)
+        } else {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            _playbackProgress.value = PlaybackProgress()
+        }
+        showToast("Moved to Deleted Videos")
     }
 
     fun closeShortsPlayer() {
@@ -1197,6 +1702,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         pendingSeekTargetMs = null
         speedBeforeBoost = null
         shouldResumeOnForeground = false
+        shortsWasPlayingBeforeDeleteDialog = false
+        pendingRestoreShortId = null
         isScrubbing = false
 
         exoPlayer.playWhenReady = false
@@ -1209,6 +1716,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 isShortsActive = false,
+                shortsDeleteConfirmVideo = null,
                 currentVideo = null,
                 isPlaying = false,
                 isBuffering = false,
@@ -1217,6 +1725,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         _playbackProgress.value = PlaybackProgress()
+        viewModelScope.launch {
+            prefsRepo.setShortsSession(active = false, videoId = null)
+        }
     }
 
     private fun loadShortInPlayer(video: VideoItem) {

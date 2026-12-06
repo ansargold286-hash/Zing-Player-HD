@@ -27,7 +27,11 @@ data class UserPreferences(
     val autoCheckUpdates: Boolean = true,
     val hasPromptedMediaPermission: Boolean = false,
     val savedPositionsSec: Map<String, Long> = emptyMap(),
-    val shortsAutoScroll: Boolean = true
+    val shortsAutoScroll: Boolean = true,
+    val deletedVideoIds: Set<String> = emptySet(),
+    val permanentlyRemovedIds: Set<String> = emptySet(),
+    val lastActiveRouteIsShorts: Boolean = false,
+    val lastShortVideoId: String? = null
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -44,6 +48,10 @@ class UserPreferencesRepository(private val context: Context) {
         val HAS_PROMPTED_MEDIA_PERMISSION = booleanPreferencesKey("has_prompted_media_permission")
         val SAVED_POSITIONS_JSON = stringPreferencesKey("saved_positions_json")
         val SHORTS_AUTO_SCROLL = booleanPreferencesKey("shorts_auto_scroll")
+        val DELETED_VIDEO_IDS = stringSetPreferencesKey("deleted_video_ids")
+        val PERMANENTLY_REMOVED_IDS = stringSetPreferencesKey("permanently_removed_ids")
+        val LAST_ACTIVE_ROUTE_IS_SHORTS = booleanPreferencesKey("last_active_route_is_shorts")
+        val LAST_SHORT_VIDEO_ID = stringPreferencesKey("last_short_video_id")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -61,6 +69,10 @@ class UserPreferencesRepository(private val context: Context) {
         val hasPromptedPerm = prefs[Keys.HAS_PROMPTED_MEDIA_PERMISSION] ?: false
         val savedPositions = parseSavedPositions(prefs[Keys.SAVED_POSITIONS_JSON])
         val shortsAutoScroll = prefs[Keys.SHORTS_AUTO_SCROLL] ?: true
+        val deletedIds = prefs[Keys.DELETED_VIDEO_IDS] ?: emptySet()
+        val removedIds = prefs[Keys.PERMANENTLY_REMOVED_IDS] ?: emptySet()
+        val lastIsShorts = prefs[Keys.LAST_ACTIVE_ROUTE_IS_SHORTS] ?: false
+        val lastShortId = prefs[Keys.LAST_SHORT_VIDEO_ID]?.takeIf { it.isNotBlank() }
 
         UserPreferences(
             favoriteIds = favorites,
@@ -73,7 +85,11 @@ class UserPreferencesRepository(private val context: Context) {
             autoCheckUpdates = autoUpdates,
             hasPromptedMediaPermission = hasPromptedPerm,
             savedPositionsSec = savedPositions,
-            shortsAutoScroll = shortsAutoScroll
+            shortsAutoScroll = shortsAutoScroll,
+            deletedVideoIds = deletedIds,
+            permanentlyRemovedIds = removedIds,
+            lastActiveRouteIsShorts = lastIsShorts,
+            lastShortVideoId = lastShortId
         )
     }
 
@@ -101,6 +117,65 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setShortsAutoScroll(enabled: Boolean) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.SHORTS_AUTO_SCROLL] = enabled
+        }
+    }
+
+    suspend fun setShortsSession(active: Boolean, videoId: String?) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.LAST_ACTIVE_ROUTE_IS_SHORTS] = active
+            if (!videoId.isNullOrBlank()) {
+                prefs[Keys.LAST_SHORT_VIDEO_ID] = videoId
+            } else if (!active) {
+                prefs.remove(Keys.LAST_SHORT_VIDEO_ID)
+            }
+        }
+    }
+
+    suspend fun moveVideosToDeleted(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        context.zingDataStore.edit { prefs ->
+            val current = prefs[Keys.DELETED_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            current.addAll(ids)
+            prefs[Keys.DELETED_VIDEO_IDS] = current
+        }
+    }
+
+    suspend fun recoverDeletedVideos(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        context.zingDataStore.edit { prefs ->
+            val current = prefs[Keys.DELETED_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            current.removeAll(ids.toSet())
+            prefs[Keys.DELETED_VIDEO_IDS] = current
+        }
+    }
+
+    suspend fun recoverAllDeletedVideos() {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.DELETED_VIDEO_IDS] = emptySet()
+        }
+    }
+
+    suspend fun permanentlyRemoveDeletedVideos(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        context.zingDataStore.edit { prefs ->
+            val idSet = ids.toSet()
+            val deleted = prefs[Keys.DELETED_VIDEO_IDS]?.toMutableSet() ?: mutableSetOf()
+            deleted.removeAll(idSet)
+            prefs[Keys.DELETED_VIDEO_IDS] = deleted
+
+            val removed = prefs[Keys.PERMANENTLY_REMOVED_IDS]?.toMutableSet() ?: mutableSetOf()
+            removed.addAll(idSet)
+            prefs[Keys.PERMANENTLY_REMOVED_IDS] = removed
+        }
+    }
+
+    suspend fun clearAllDeletedVideos() {
+        context.zingDataStore.edit { prefs ->
+            val deleted = prefs[Keys.DELETED_VIDEO_IDS] ?: emptySet()
+            val removed = prefs[Keys.PERMANENTLY_REMOVED_IDS]?.toMutableSet() ?: mutableSetOf()
+            removed.addAll(deleted)
+            prefs[Keys.PERMANENTLY_REMOVED_IDS] = removed
+            prefs[Keys.DELETED_VIDEO_IDS] = emptySet()
         }
     }
 
@@ -159,6 +234,13 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setSubtitlesDefault(enabled: Boolean) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.SUBTITLES_DEFAULT] = enabled
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    suspend fun clearAllPreferencesForTest() {
+        context.zingDataStore.edit { prefs ->
+            prefs.clear()
         }
     }
 

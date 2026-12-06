@@ -112,11 +112,17 @@ class ExampleUnitTest {
 
     @Test
     fun videoDownloaderUrlValidationAndHtmlExtractorWork() {
+        assertEquals("Zing Player HD", VideoDownloadManager.PUBLIC_FOLDER_NAME)
         assertTrue(VideoDownloadManager.isValidHttpUrl("https://example.com/video.mp4"))
         assertTrue(VideoDownloadManager.isValidHttpUrl("http://cdn.example.org/watch?v=1"))
         assertFalse(VideoDownloadManager.isValidHttpUrl(""))
         assertFalse(VideoDownloadManager.isValidHttpUrl("ftp://example.com/a.mp4"))
         assertFalse(VideoDownloadManager.isValidHttpUrl("not a url"))
+
+        assertEquals(
+            "https://cdn.example.com/clip.mp4",
+            VideoDownloadManager.extractFirstUrl("Watch this video https://cdn.example.com/clip.mp4)")
+        )
 
         val htmlWithOgVideo = """
             <html><head>
@@ -126,6 +132,18 @@ class ExampleUnitTest {
         assertEquals(
             "https://cdn.example.com/clip.mp4?hd=1",
             VideoDownloadManager.extractVideoUrlFromHtml(htmlWithOgVideo)
+        )
+
+        val htmlWithSocialStreams = """
+            {"sd_src":"https:\/\/cdn.example.net\/sd.mp4","hd_src":"https:\/\/cdn.example.net\/hd.mp4"}
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.net/hd.mp4",
+            VideoDownloadManager.extractVideoUrlFromHtml(htmlWithSocialStreams, "720p")
+        )
+        assertEquals(
+            "https://cdn.example.net/sd.mp4",
+            VideoDownloadManager.extractVideoUrlFromHtml(htmlWithSocialStreams, "360p")
         )
 
         val htmlWithJsonPlayAddr = """{"playAddr":"https:\/\/media.example.net\/stream\/short.mp4"}"""

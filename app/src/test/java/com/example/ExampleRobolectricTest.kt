@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.model.ProceduralScene
 import com.example.model.ThumbnailSource
@@ -28,12 +30,14 @@ import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.theme.ZingPlayerTheme
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,6 +50,15 @@ class ExampleRobolectricTest {
 
     @get:Rule
     val composeTestRule = createComposeRule()
+
+    @Before
+    fun resetAppState() {
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            UserPreferencesRepository(context).clearAllPreferencesForTest()
+            VideoCacheRepository.clearCache(context)
+        }
+    }
 
     private fun sampleVideos(): List<VideoItem> {
         fun item(
@@ -128,7 +141,22 @@ class ExampleRobolectricTest {
                     onCheckForUpdates = {},
                     onStartUpdateDownload = {},
                     onDismissUpdatePopup = viewModel::dismissUpdatePopup,
-                    onShowToast = viewModel::showToast
+                    onShowToast = viewModel::showToast,
+                    onToggleVideoSelection = viewModel::toggleVideoSelection,
+                    onClearVideoSelection = viewModel::clearVideoSelection,
+                    onRequestDeleteSelected = viewModel::requestDeleteSelectedVideos,
+                    onConfirmDeleteSelected = viewModel::confirmDeleteSelectedVideos,
+                    onCancelDeleteSelected = viewModel::cancelDeleteSelectedVideos,
+                    onOpenDeletedVideos = viewModel::openDeletedVideosScreen,
+                    onCloseDeletedVideos = viewModel::closeDeletedVideosScreen,
+                    onToggleDeletedSearch = viewModel::toggleDeletedSearch,
+                    onDeletedSearchQueryChange = viewModel::updateDeletedSearchQuery,
+                    onToggleSingleDeletedSelection = viewModel::toggleSingleDeletedVideoSelection,
+                    onClearSingleDeletedSelection = viewModel::clearSingleDeletedVideoSelection,
+                    onRecoverSingleDeleted = viewModel::recoverSingleDeletedVideo,
+                    onRecoverAllDeleted = viewModel::recoverAllDeletedVideos,
+                    onPermanentlyRemoveSingleDeleted = viewModel::permanentlyRemoveSingleDeletedVideo,
+                    onClearAllDeleted = viewModel::clearAllDeletedVideos
                 )
             }
         }
@@ -407,7 +435,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `shorts player displays sample layout buttons and auto scrolls without repeating until full cycle`() {
+    fun `shorts player replaces HD with Delete popup and auto scrolls without repeating`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
@@ -435,7 +463,9 @@ class ExampleRobolectricTest {
                         onSeekFinish = viewModel::onSeekFinished,
                         onToggleAutoScroll = viewModel::toggleShortsAutoScroll,
                         onToggleAudio = viewModel::toggleShortsAudio,
-                        onToggleHdMode = viewModel::toggleShortsHdMode,
+                        onRequestDeleteShort = viewModel::requestDeleteShortVideo,
+                        onConfirmDeleteShort = viewModel::confirmDeleteShortVideo,
+                        onCancelDeleteShort = viewModel::cancelDeleteShortVideo,
                         onCycleSpeed = viewModel::cycleSpeed,
                         onShowToast = viewModel::showToast
                     )
@@ -443,7 +473,7 @@ class ExampleRobolectricTest {
             }
             composeTestRule.waitForIdle()
 
-            // Verify sample layout UI elements
+            // Verify overlay UI elements: Trash Bucket Delete button replaces HD 1080p button
             composeTestRule.onNodeWithTag("shorts_player_root").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_back_button").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_title").assertIsDisplayed()
@@ -451,16 +481,15 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("shorts_play_pause_overlay").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_btn_auto_scroll").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_btn_audio").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("shorts_btn_hd").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_btn_hd").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("shorts_btn_delete").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_btn_share").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_btn_speed").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_progress_bar").assertIsDisplayed()
 
-            // Audio mute toggle, HD toggle, Speed cycle, Settings overlay
+            // Audio mute toggle, Speed cycle, Settings overlay
             composeTestRule.onNodeWithTag("shorts_btn_audio").performClick()
             assertTrue(viewModel.uiState.value.shortsAudioMuted)
-            composeTestRule.onNodeWithTag("shorts_btn_hd").performClick()
-            assertTrue(viewModel.uiState.value.shortsHdFillMode)
             composeTestRule.onNodeWithTag("shorts_btn_speed").performClick()
             assertEquals(1.25f, viewModel.uiState.value.playbackSpeed)
 
@@ -470,28 +499,134 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("shorts_settings_close_button").performClick()
             composeTestRule.waitForIdle()
 
-            // Auto-scroll sequencing across all 3 local short videos without repeating, then looping back to 0
-            assertEquals(0, viewModel.uiState.value.shortsCurrentIndex)
-            viewModel.handleShortVideoEnded()
+            // Tap Delete button -> opens Cancel/OK dialog and pauses playback
+            composeTestRule.onNodeWithTag("shorts_btn_delete").performClick()
             composeTestRule.waitForIdle()
-            assertEquals(1, viewModel.uiState.value.shortsCurrentIndex)
+            composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_delete_cancel_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_delete_ok_button").assertIsDisplayed()
+            assertFalse(viewModel.uiState.value.isPlaying)
+
+            // Tap Cancel -> preserves video intact
+            composeTestRule.onNodeWithTag("shorts_delete_cancel_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertDoesNotExist()
+            assertEquals(3, viewModel.uiState.value.shortVideos.size)
+            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
+
+            // Tap Delete again -> tap OK -> moves short1 to Deleted Videos and advances to short2
+            composeTestRule.onNodeWithTag("shorts_btn_delete").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_delete_ok_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertDoesNotExist()
+            assertEquals(listOf("short2", "short3"), viewModel.uiState.value.shortVideos.map { it.id })
+            assertEquals(listOf("short1"), viewModel.uiState.value.deletedVideos.map { it.id })
             assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
 
+            // Swipe away & swipe back resets short video playback position cleanly to 00:00
+            viewModel.onSeekStarted()
+            viewModel.onSeekPreview(15L)
+            viewModel.onSeekFinished()
+            viewModel.selectShortPage(1) // swipe to short3
+            assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+            viewModel.selectShortPage(0) // swipe back to short2 -> restarts from 00:00
+            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+
+            // Auto-scroll sequencing across remaining short videos without repeating, then looping back to 0
             viewModel.handleShortVideoEnded()
             composeTestRule.waitForIdle()
-            assertEquals(2, viewModel.uiState.value.shortsCurrentIndex)
             assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
 
             viewModel.handleShortVideoEnded()
             composeTestRule.waitForIdle()
-            assertEquals(0, viewModel.uiState.value.shortsCurrentIndex)
-            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
 
             // Back closes Shorts player cleanly
             composeTestRule.onNodeWithTag("shorts_back_button").performClick()
             composeTestRule.waitForIdle()
             assertTrue(closed)
             assertFalse(viewModel.uiState.value.isShortsActive)
+        } finally {
+            viewModel.exoPlayer.release()
+        }
+    }
+
+    @Test
+    fun `long press selection delete and Deleted Videos recovery or permanent removal work end to end`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            // Switch to Videos tab and long-press a video card
+            composeTestRule.onNodeWithTag("bottom_nav_videos").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("videos_lazy_column")
+                .performScrollToNode(hasTestTag("video_card_movie1"))
+            composeTestRule.onNodeWithTag("video_card_movie1").performTouchInput { longClick() }
+            composeTestRule.waitForIdle()
+
+            // Top Trash Bucket icon appears next to Search
+            composeTestRule.onNodeWithTag("top_delete_selected_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_search_button").assertIsDisplayed()
+
+            // Tap Trash Bucket -> shows Cancel / OK confirmation popup
+            composeTestRule.onNodeWithTag("top_delete_selected_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("home_delete_confirm_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_delete_ok_button").performClick()
+            composeTestRule.waitForIdle()
+
+            // movie1 moved to Deleted Videos and hidden from Videos feed
+            composeTestRule.onNodeWithTag("video_card_movie1").assertDoesNotExist()
+            assertEquals(listOf("movie1"), viewModel.uiState.value.deletedVideos.map { it.id })
+
+            // Open top 3-dot menu -> Deleted Videos
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("deleted_videos_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_clear_data_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_recovery_all_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_video_card_movie1").assertIsDisplayed()
+
+            // Long-press single deleted video -> reveals "Remove Video" & "Recovery" next to Search
+            composeTestRule.onNodeWithTag("deleted_video_card_movie1").performTouchInput { longClick() }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("deleted_single_remove_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_single_recovery_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_search_button").assertIsDisplayed()
+
+            // Recover single video -> disappears from Deleted Videos and returns to active Videos feed
+            composeTestRule.onNodeWithTag("deleted_single_recovery_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
+            assertTrue(viewModel.uiState.value.videos.any { it.id == "movie1" })
+
+            // Close Deleted Videos, delete tv1 + mid1, then test Clear Data
+            composeTestRule.onNodeWithTag("deleted_back_button").performClick()
+            composeTestRule.waitForIdle()
+            viewModel.toggleVideoSelection("tv1")
+            viewModel.toggleVideoSelection("mid1")
+            viewModel.requestDeleteSelectedVideos()
+            viewModel.confirmDeleteSelectedVideos()
+            assertEquals(2, viewModel.uiState.value.deletedVideos.size)
+
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("deleted_clear_data_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
+            assertTrue(viewModel.uiState.value.preferences.permanentlyRemovedIds.containsAll(listOf("tv1", "mid1")))
         } finally {
             viewModel.exoPlayer.release()
         }

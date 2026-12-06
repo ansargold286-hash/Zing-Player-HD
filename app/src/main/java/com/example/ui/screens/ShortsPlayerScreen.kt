@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -33,7 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Hd
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -61,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -78,6 +81,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.example.R
+import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
@@ -86,7 +90,8 @@ import com.example.ui.components.VideoThumbnailView
 import com.example.ui.theme.CardDark
 import com.example.ui.theme.CardSlate
 import com.example.ui.theme.CyanAccent
-import com.example.ui.theme.GoldHdLight
+import com.example.ui.theme.IndigoCore
+import com.example.ui.theme.IndigoDeep
 import com.example.ui.theme.ObsidianBase
 import com.example.ui.theme.SubtleStroke
 import com.example.ui.theme.TextSlate
@@ -111,7 +116,9 @@ fun ShortsPlayerScreen(
     onSeekFinish: () -> Unit,
     onToggleAutoScroll: () -> Unit,
     onToggleAudio: () -> Unit,
-    onToggleHdMode: () -> Unit,
+    onRequestDeleteShort: () -> Unit,
+    onConfirmDeleteShort: () -> Unit,
+    onCancelDeleteShort: () -> Unit,
     onCycleSpeed: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -121,10 +128,10 @@ fun ShortsPlayerScreen(
     var tapFeedbackVisible by remember { mutableStateOf(false) }
 
     val handleExit: () -> Unit = {
-        if (showShortsSettings) {
-            showShortsSettings = false
-        } else {
-            onBack()
+        when {
+            uiState.shortsDeleteConfirmVideo != null -> onCancelDeleteShort()
+            showShortsSettings -> showShortsSettings = false
+            else -> onBack()
         }
     }
 
@@ -190,12 +197,16 @@ fun ShortsPlayerScreen(
             )
 
             LaunchedEffect(pagerState.settledPage, shortVideos.size) {
-                onSelectShortPage(pagerState.settledPage)
+                if (pagerState.settledPage in shortVideos.indices) {
+                    onSelectShortPage(pagerState.settledPage)
+                }
             }
 
             LaunchedEffect(uiState.shortsScrollTrigger) {
                 if (uiState.shortsScrollTrigger > 0 && uiState.shortsTargetPage in shortVideos.indices) {
-                    pagerState.animateScrollToPage(uiState.shortsTargetPage)
+                    if (pagerState.currentPage != uiState.shortsTargetPage) {
+                        pagerState.animateScrollToPage(uiState.shortsTargetPage)
+                    }
                 }
             }
 
@@ -229,11 +240,7 @@ fun ShortsPlayerScreen(
                             player = player,
                             modifier = Modifier.fillMaxSize(),
                             surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-                            contentScale = if (uiState.shortsHdFillMode) {
-                                ContentScale.Crop
-                            } else {
-                                ContentScale.Fit
-                            }
+                            contentScale = ContentScale.Fit
                         )
                     } else {
                         VideoThumbnailView(
@@ -277,7 +284,7 @@ fun ShortsPlayerScreen(
                         }
                     }
 
-                    // Right-side Action Stack: Auto Scroll | Audio | HD 1080p | Share | Speed
+                    // Right-side Action Stack: Auto Scroll | Audio | Delete | Share | Speed
                     if (isSettledCurrent) {
                         Column(
                             modifier = Modifier
@@ -308,12 +315,12 @@ fun ShortsPlayerScreen(
                                 onClick = onToggleAudio
                             )
                             ShortsRightActionButton(
-                                icon = Icons.Filled.Hd,
-                                label = "HD 1080p",
-                                active = uiState.shortsHdFillMode,
-                                activeColor = GoldHdLight,
-                                testTag = "shorts_btn_hd",
-                                onClick = onToggleHdMode
+                                icon = Icons.Filled.Delete,
+                                label = "Delete",
+                                active = false,
+                                activeColor = Color(0xFFFCA5A5),
+                                testTag = "shorts_btn_delete",
+                                onClick = onRequestDeleteShort
                             )
                             ShortsRightActionButton(
                                 icon = Icons.Filled.Share,
@@ -410,6 +417,16 @@ fun ShortsPlayerScreen(
             }
         }
 
+        // Delete Short Confirmation Popup ("Cancel" / "OK")
+        val deleteCandidate = uiState.shortsDeleteConfirmVideo
+        if (deleteCandidate != null) {
+            ShortsDeleteConfirmDialog(
+                video = deleteCandidate,
+                onConfirmDelete = onConfirmDeleteShort,
+                onCancel = onCancelDeleteShort
+            )
+        }
+
         // Shorts Quick Settings Modal
         AnimatedVisibility(
             visible = showShortsSettings,
@@ -422,7 +439,6 @@ fun ShortsPlayerScreen(
                 onDismiss = { showShortsSettings = false },
                 onToggleAutoScroll = onToggleAutoScroll,
                 onToggleAudio = onToggleAudio,
-                onToggleHdMode = onToggleHdMode,
                 onCycleSpeed = onCycleSpeed
             )
         }
@@ -434,6 +450,105 @@ fun ShortsPlayerScreen(
                 .statusBarsPadding()
                 .padding(top = 64.dp)
         )
+    }
+}
+
+@Composable
+private fun ShortsDeleteConfirmDialog(
+    video: VideoItem,
+    onConfirmDelete: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("shorts_delete_confirm_dialog"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color(0xA6000000))
+                .clickable(onClick = onCancel)
+        )
+        Column(
+            modifier = Modifier
+                .padding(24.dp)
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF12152B))
+                .border(1.dp, Color(0x66FCA5A5), RoundedCornerShape(18.dp))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = null,
+                    tint = Color(0xFFFCA5A5),
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.delete_short_title),
+                    color = TextWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = "Move \"${video.title}\" to Deleted Videos?",
+                color = TextSlate,
+                fontSize = 13.sp,
+                lineHeight = 18.sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, SubtleStroke, RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCancel)
+                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                        .testTag("shorts_delete_cancel_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.cancel),
+                        color = TextSlate,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                        .clickable(onClick = onConfirmDelete)
+                        .padding(horizontal = 20.dp, vertical = 9.dp)
+                        .testTag("shorts_delete_ok_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.ok),
+                        color = TextWhite,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -562,17 +677,20 @@ private fun ShortsSettingsSheet(
     onDismiss: () -> Unit,
     onToggleAutoScroll: () -> Unit,
     onToggleAudio: () -> Unit,
-    onToggleHdMode: () -> Unit,
     onCycleSpeed: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x99000000))
-            .clickable(onClick = onDismiss)
             .testTag("shorts_settings_overlay"),
         contentAlignment = Alignment.Center
     ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color(0x99000000))
+                .clickable(onClick = onDismiss)
+        )
         Column(
             modifier = Modifier
                 .padding(20.dp)
@@ -581,7 +699,7 @@ private fun ShortsSettingsSheet(
                 .clip(RoundedCornerShape(18.dp))
                 .background(ObsidianBase)
                 .border(1.dp, SubtleStroke, RoundedCornerShape(18.dp))
-                .clickable(enabled = false) {}
+                .pointerInput(Unit) { detectTapGestures { } }
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -617,12 +735,6 @@ private fun ShortsSettingsSheet(
                 subtitle = "Play sound for short videos",
                 checked = !uiState.shortsAudioMuted,
                 onClick = onToggleAudio
-            )
-            ShortsSettingToggleRow(
-                title = "HD 1080p Fullscreen Fill",
-                subtitle = "Crop to fill vertical screen edges",
-                checked = uiState.shortsHdFillMode,
-                onClick = onToggleHdMode
             )
 
             Row(

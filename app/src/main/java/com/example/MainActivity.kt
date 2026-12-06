@@ -8,7 +8,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -25,6 +27,8 @@ const val ROUTE_PLAYER = "player"
 const val ROUTE_SHORTS = "shorts"
 
 class MainActivity : ComponentActivity() {
+    private val sharedUrlState = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -37,6 +41,8 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        handleIncomingShareIntent(intent)
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -46,6 +52,25 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
                 val viewModel: ZingPlayerViewModel = viewModel()
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                val incomingSharedUrl by sharedUrlState
+
+                LaunchedEffect(incomingSharedUrl) {
+                    val url = incomingSharedUrl
+                    if (!url.isNullOrBlank()) {
+                        viewModel.openDownloaderWithUrl(url)
+                        sharedUrlState.value = null
+                    }
+                }
+
+                LaunchedEffect(uiState.shouldAutoRestoreShortsOnLaunch) {
+                    if (uiState.shouldAutoRestoreShortsOnLaunch && incomingSharedUrl.isNullOrBlank()) {
+                        viewModel.consumeAutoRestoreShortsFlag()
+                        viewModel.openShortsPlayer(restoreSavedVideoId = true)
+                        navController.navigate(ROUTE_SHORTS) {
+                            launchSingleTop = true
+                        }
+                    }
+                }
 
                 NavHost(
                     navController = navController,
@@ -88,7 +113,7 @@ class MainActivity : ComponentActivity() {
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectBottomTab = viewModel::selectBottomTab,
                             onOpenShorts = {
-                                viewModel.openShortsPlayer()
+                                viewModel.openShortsPlayer(restoreSavedVideoId = false)
                                 navController.navigate(ROUTE_SHORTS) {
                                     launchSingleTop = true
                                 }
@@ -135,7 +160,22 @@ class MainActivity : ComponentActivity() {
                             onCheckForUpdates = { slug -> viewModel.checkForGitHubUpdate(slug, silent = false) },
                             onStartUpdateDownload = viewModel::startUpdateDownload,
                             onDismissUpdatePopup = viewModel::dismissUpdatePopup,
-                            onShowToast = viewModel::showToast
+                            onShowToast = viewModel::showToast,
+                            onToggleVideoSelection = viewModel::toggleVideoSelection,
+                            onClearVideoSelection = viewModel::clearVideoSelection,
+                            onRequestDeleteSelected = viewModel::requestDeleteSelectedVideos,
+                            onConfirmDeleteSelected = viewModel::confirmDeleteSelectedVideos,
+                            onCancelDeleteSelected = viewModel::cancelDeleteSelectedVideos,
+                            onOpenDeletedVideos = viewModel::openDeletedVideosScreen,
+                            onCloseDeletedVideos = viewModel::closeDeletedVideosScreen,
+                            onToggleDeletedSearch = viewModel::toggleDeletedSearch,
+                            onDeletedSearchQueryChange = viewModel::updateDeletedSearchQuery,
+                            onToggleSingleDeletedSelection = viewModel::toggleSingleDeletedVideoSelection,
+                            onClearSingleDeletedSelection = viewModel::clearSingleDeletedVideoSelection,
+                            onRecoverSingleDeleted = viewModel::recoverSingleDeletedVideo,
+                            onRecoverAllDeleted = viewModel::recoverAllDeletedVideos,
+                            onPermanentlyRemoveSingleDeleted = viewModel::permanentlyRemoveSingleDeletedVideo,
+                            onClearAllDeleted = viewModel::clearAllDeletedVideos
                         )
                     }
 
@@ -157,7 +197,9 @@ class MainActivity : ComponentActivity() {
                             onSeekFinish = viewModel::onSeekFinished,
                             onToggleAutoScroll = viewModel::toggleShortsAutoScroll,
                             onToggleAudio = viewModel::toggleShortsAudio,
-                            onToggleHdMode = viewModel::toggleShortsHdMode,
+                            onRequestDeleteShort = viewModel::requestDeleteShortVideo,
+                            onConfirmDeleteShort = viewModel::confirmDeleteShortVideo,
+                            onCancelDeleteShort = viewModel::cancelDeleteShortVideo,
                             onCycleSpeed = viewModel::cycleSpeed,
                             onShowToast = viewModel::showToast
                         )
@@ -202,6 +244,21 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
+                sharedUrlState.value = sharedText
             }
         }
     }

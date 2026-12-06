@@ -7,10 +7,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,8 +26,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
@@ -236,40 +240,80 @@ fun VideoThumbnailView(
  * Large YouTube-style video card with wide ~16:9 rounded thumbnail and clean 2-line title only
  * (zero duration badges, favorite stars, menus, or metadata clutter).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LargeFeedVideoCard(
     video: VideoItem,
     thumbHeight: Dp,
     onPlay: () -> Unit,
     modifier: Modifier = Modifier,
-    cardTestTag: String = "video_card_${video.id}"
+    cardTestTag: String = "video_card_${video.id}",
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
+    val shape = RoundedCornerShape(14.dp)
+    val clickModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            onClick = onPlay,
+            onLongClick = onLongClick
+        )
+    } else {
+        Modifier.clickable(onClick = onPlay)
+    }
+
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onPlay)
+            .clip(shape)
+            .then(clickModifier)
             .testTag(cardTestTag)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(thumbHeight)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(shape)
                 .background(CardSlate)
-                .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+                .border(
+                    width = if (isSelected) 2.5.dp else 1.dp,
+                    color = if (isSelected) CyanAccent else SubtleStroke,
+                    shape = shape
+                )
         ) {
             VideoThumbnailView(
                 thumbnail = video.thumbnail,
                 contentDescription = video.title,
                 modifier = Modifier.fillMaxSize()
             )
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(CyanAccent.copy(alpha = 0.22f))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD90A0D1D)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CheckCircle,
+                        contentDescription = "Selected",
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
         Text(
             text = video.title,
-            color = TextWhite,
+            color = if (isSelected) CyanAccent else TextWhite,
             fontSize = 15.sp,
             lineHeight = 20.sp,
             fontWeight = FontWeight.Bold,
@@ -292,14 +336,18 @@ fun HomeSliderVideoCard(
     cardWidth: Dp,
     thumbHeight: Dp,
     onPlay: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     LargeFeedVideoCard(
         video = video,
         thumbHeight = thumbHeight,
         onPlay = onPlay,
         modifier = modifier.width(cardWidth),
-        cardTestTag = "home_slider_card_${video.id}"
+        cardTestTag = "home_slider_card_${video.id}",
+        isSelected = isSelected,
+        onLongClick = onLongClick
     )
 }
 

@@ -32,4 +32,13 @@
     <string name="screen_locked_banner">Screen Locked — Tap to Unlock</string>
     <string name="empty_search">No matching videos found</string>
     <string name="empty_no_videos">No Videos</string>
+    <string name="deleted_videos_title">Deleted Videos</string>
+    <string name="clear_data">Clear Data</string>
+    <string name="recovery">Recovery</string>
+    <string name="remove_video">Remove Video</string>
+    <string name="delete_short_title">Delete Short Video?</string>
+    <string name="delete_short_message">Move this short video to Deleted Videos?</string>
+    <string name="delete_videos_title">Delete Selected Videos?</string>
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
 </resources>
