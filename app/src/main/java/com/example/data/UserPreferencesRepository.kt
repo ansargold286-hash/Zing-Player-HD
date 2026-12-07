@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -31,7 +32,8 @@ data class UserPreferences(
     val deletedVideoIds: Set<String> = emptySet(),
     val permanentlyRemovedIds: Set<String> = emptySet(),
     val lastActiveRouteIsShorts: Boolean = false,
-    val lastShortVideoId: String? = null
+    val lastShortVideoId: String? = null,
+    val lastShortPositionMs: Long = 0L
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -52,6 +54,7 @@ class UserPreferencesRepository(private val context: Context) {
         val PERMANENTLY_REMOVED_IDS = stringSetPreferencesKey("permanently_removed_ids")
         val LAST_ACTIVE_ROUTE_IS_SHORTS = booleanPreferencesKey("last_active_route_is_shorts")
         val LAST_SHORT_VIDEO_ID = stringPreferencesKey("last_short_video_id")
+        val LAST_SHORT_POSITION_MS = longPreferencesKey("last_short_position_ms")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -73,6 +76,7 @@ class UserPreferencesRepository(private val context: Context) {
         val removedIds = prefs[Keys.PERMANENTLY_REMOVED_IDS] ?: emptySet()
         val lastIsShorts = prefs[Keys.LAST_ACTIVE_ROUTE_IS_SHORTS] ?: false
         val lastShortId = prefs[Keys.LAST_SHORT_VIDEO_ID]?.takeIf { it.isNotBlank() }
+        val lastShortPosMs = (prefs[Keys.LAST_SHORT_POSITION_MS] ?: 0L).coerceAtLeast(0L)
 
         UserPreferences(
             favoriteIds = favorites,
@@ -89,7 +93,8 @@ class UserPreferencesRepository(private val context: Context) {
             deletedVideoIds = deletedIds,
             permanentlyRemovedIds = removedIds,
             lastActiveRouteIsShorts = lastIsShorts,
-            lastShortVideoId = lastShortId
+            lastShortVideoId = lastShortId,
+            lastShortPositionMs = lastShortPosMs
         )
     }
 
@@ -120,13 +125,12 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setShortsSession(active: Boolean, videoId: String?) {
+    suspend fun setShortsSession(active: Boolean, videoId: String?, positionMs: Long = 0L) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.LAST_ACTIVE_ROUTE_IS_SHORTS] = active
             if (!videoId.isNullOrBlank()) {
                 prefs[Keys.LAST_SHORT_VIDEO_ID] = videoId
-            } else if (!active) {
-                prefs.remove(Keys.LAST_SHORT_VIDEO_ID)
+                prefs[Keys.LAST_SHORT_POSITION_MS] = positionMs.coerceAtLeast(0L)
             }
         }
     }

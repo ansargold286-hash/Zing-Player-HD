@@ -154,6 +154,37 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun youtubeAndTikTokUrlDetectionAndHtmlExtractionWork() {
+        assertEquals(
+            "dQw4w9WgXcQ",
+            VideoDownloadManager.extractYouTubeVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=5s")
+        )
+        assertEquals(
+            "AbCdEfGhIjK",
+            VideoDownloadManager.extractYouTubeVideoId("https://youtube.com/shorts/AbCdEfGhIjK?si=xyz")
+        )
+        assertEquals(
+            "dQw4w9WgXcQ",
+            VideoDownloadManager.extractYouTubeVideoId("https://youtu.be/dQw4w9WgXcQ")
+        )
+        assertNull(VideoDownloadManager.extractYouTubeVideoId("https://vt.tiktok.com/ZSsvgCS3M/"))
+
+        assertTrue(VideoDownloadManager.isTikTokUrl("https://vt.tiktok.com/ZSsvgCS3M/"))
+        assertTrue(VideoDownloadManager.isTikTokUrl("https://www.tiktok.com/@user/video/123456"))
+        assertFalse(VideoDownloadManager.isTikTokUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        val tikHtml = """{"downloadAddr":"https:\/\/v16.tiktokcdn.com\/hd_video.mp4","playAddr":"https:\/\/v16.tiktokcdn.com\/sd_video.mp4"}"""
+        assertEquals(
+            "https://v16.tiktokcdn.com/hd_video.mp4",
+            VideoDownloadManager.extractTikTokStreamFromHtml(tikHtml, "720p")
+        )
+        assertEquals(
+            "https://v16.tiktokcdn.com/sd_video.mp4",
+            VideoDownloadManager.extractTikTokStreamFromHtml(tikHtml, "360p")
+        )
+    }
+
+    @Test
     fun githubVersionAndFallbackParsersWorkCorrectly() {
         assertTrue(GitHubUpdateChecker.isNewerVersion("1.2.0", "1.1"))
         assertTrue(GitHubUpdateChecker.isNewerVersion("v2.0", "1.9.9"))

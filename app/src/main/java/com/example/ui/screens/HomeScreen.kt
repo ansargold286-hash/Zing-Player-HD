@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -55,6 +57,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
@@ -163,6 +166,7 @@ fun HomeScreen(
     onCloseFolder: () -> Unit,
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
+    onOpenYouTube: () -> Unit = {},
     onOpenDownloader: () -> Unit,
     onCloseDownloader: () -> Unit,
     onStartVideoDownload: (String, String) -> Unit,
@@ -187,6 +191,7 @@ fun HomeScreen(
     onRequestDeleteSelected: () -> Unit = {},
     onConfirmDeleteSelected: () -> Unit = {},
     onCancelDeleteSelected: () -> Unit = {},
+    onSystemDeleteResult: (Boolean) -> Unit = {},
     onOpenDeletedVideos: () -> Unit = {},
     onCloseDeletedVideos: () -> Unit = {},
     onToggleDeletedSearch: () -> Unit = {},
@@ -199,6 +204,25 @@ fun HomeScreen(
     onClearAllDeleted: () -> Unit = {}
 ) {
     val context = LocalContext.current
+
+    val deleteSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(uiState.pendingSystemDeleteRequest?.requestId) {
+        val pending = uiState.pendingSystemDeleteRequest ?: return@LaunchedEffect
+        if (!pending.fromShorts) {
+            runCatching {
+                deleteSenderLauncher.launch(
+                    IntentSenderRequest.Builder(pending.intentSender).build()
+                )
+            }.onFailure {
+                onSystemDeleteResult(false)
+            }
+        }
+    }
 
     BackHandler(
         enabled = uiState.resumePromptVideo != null ||
@@ -294,8 +318,8 @@ fun HomeScreen(
                 onRequestDeleteSelected = onRequestDeleteSelected,
                 onToggleSearch = onToggleSearch,
                 onRefreshVideos = onRefreshVideos,
+                onOpenYouTube = onOpenYouTube,
                 onOpenDownloader = onOpenDownloader,
-                onOpenDeletedVideos = onOpenDeletedVideos,
                 onOpenSettings = onOpenSettings,
                 onShowDecoderStatus = {
                     val status = if (uiState.preferences.hardwareDecoderEnabled) "HW+ Active" else "Software"
@@ -749,8 +773,8 @@ private fun HomeTopBar(
     onRequestDeleteSelected: () -> Unit,
     onToggleSearch: () -> Unit,
     onRefreshVideos: () -> Unit,
+    onOpenYouTube: () -> Unit,
     onOpenDownloader: () -> Unit,
-    onOpenDeletedVideos: () -> Unit,
     onOpenSettings: () -> Unit,
     onShowDecoderStatus: () -> Unit
 ) {
@@ -857,6 +881,15 @@ private fun HomeTopBar(
                             }
                         )
                         DropdownMenuItem(
+                            text = { Text(stringResource(R.string.menu_youtube), color = TextWhite) },
+                            leadingIcon = { Icon(Icons.Filled.PlayCircle, contentDescription = null, tint = Color(0xFFFF4D4D)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenYouTube()
+                            },
+                            modifier = Modifier.testTag("menu_youtube")
+                        )
+                        DropdownMenuItem(
                             text = { Text("Video Downloader", color = TextWhite) },
                             leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null, tint = CyanAccent) },
                             onClick = {
@@ -864,15 +897,6 @@ private fun HomeTopBar(
                                 onOpenDownloader()
                             },
                             modifier = Modifier.testTag("menu_video_downloader")
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.deleted_videos_title), color = TextWhite) },
-                            leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = Color(0xFFFCA5A5)) },
-                            onClick = {
-                                menuExpanded = false
-                                onOpenDeletedVideos()
-                            },
-                            modifier = Modifier.testTag("menu_deleted_videos")
                         )
                         DropdownMenuItem(
                             text = { Text("Player Settings", color = TextWhite) },
@@ -2223,9 +2247,9 @@ private fun HomeDeleteConfirmDialog(
             }
             Text(
                 text = if (count == 1) {
-                    "Move 1 selected video to Deleted Videos?"
+                    "Permanently delete 1 selected video from device storage?"
                 } else {
-                    "Move $count selected videos to Deleted Videos?"
+                    "Permanently delete $count selected videos from device storage?"
                 },
                 color = TextSlate,
                 fontSize = 13.sp,

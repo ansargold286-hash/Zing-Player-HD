@@ -20,11 +20,13 @@ import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
+import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
 
 const val ROUTE_HOME = "home"
 const val ROUTE_PLAYER = "player"
 const val ROUTE_SHORTS = "shorts"
+const val ROUTE_YOUTUBE = "youtube"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
@@ -113,7 +115,7 @@ class MainActivity : ComponentActivity() {
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectBottomTab = viewModel::selectBottomTab,
                             onOpenShorts = {
-                                viewModel.openShortsPlayer(restoreSavedVideoId = false)
+                                viewModel.openShortsPlayer(restoreSavedVideoId = true)
                                 navController.navigate(ROUTE_SHORTS) {
                                     launchSingleTop = true
                                 }
@@ -124,6 +126,11 @@ class MainActivity : ComponentActivity() {
                             onCloseFolder = viewModel::closeFolder,
                             onOpenSettings = viewModel::openSettingsDialog,
                             onCloseSettings = viewModel::closeSettingsDialog,
+                            onOpenYouTube = {
+                                navController.navigate(ROUTE_YOUTUBE) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onOpenDownloader = viewModel::openDownloaderDialog,
                             onCloseDownloader = viewModel::closeDownloaderDialog,
                             onStartVideoDownload = viewModel::startVideoDownload,
@@ -166,6 +173,7 @@ class MainActivity : ComponentActivity() {
                             onRequestDeleteSelected = viewModel::requestDeleteSelectedVideos,
                             onConfirmDeleteSelected = viewModel::confirmDeleteSelectedVideos,
                             onCancelDeleteSelected = viewModel::cancelDeleteSelectedVideos,
+                            onSystemDeleteResult = viewModel::onSystemDeleteConfirmationResult,
                             onOpenDeletedVideos = viewModel::openDeletedVideosScreen,
                             onCloseDeletedVideos = viewModel::closeDeletedVideosScreen,
                             onToggleDeletedSearch = viewModel::toggleDeletedSearch,
@@ -176,6 +184,14 @@ class MainActivity : ComponentActivity() {
                             onRecoverAllDeleted = viewModel::recoverAllDeletedVideos,
                             onPermanentlyRemoveSingleDeleted = viewModel::permanentlyRemoveSingleDeletedVideo,
                             onClearAllDeleted = viewModel::clearAllDeletedVideos
+                        )
+                    }
+
+                    composable(ROUTE_YOUTUBE) {
+                        YouTubeBrowserScreen(
+                            uiState = uiState,
+                            onClose = { navController.popBackStack() },
+                            onStartVideoDownload = viewModel::startVideoDownload
                         )
                     }
 
@@ -200,6 +216,7 @@ class MainActivity : ComponentActivity() {
                             onRequestDeleteShort = viewModel::requestDeleteShortVideo,
                             onConfirmDeleteShort = viewModel::confirmDeleteShortVideo,
                             onCancelDeleteShort = viewModel::cancelDeleteShortVideo,
+                            onSystemDeleteResult = viewModel::onSystemDeleteConfirmationResult,
                             onCycleSpeed = viewModel::cycleSpeed,
                             onShowToast = viewModel::showToast
                         )

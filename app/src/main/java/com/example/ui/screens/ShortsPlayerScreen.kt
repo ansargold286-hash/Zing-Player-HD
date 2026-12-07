@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -119,6 +123,7 @@ fun ShortsPlayerScreen(
     onRequestDeleteShort: () -> Unit,
     onConfirmDeleteShort: () -> Unit,
     onCancelDeleteShort: () -> Unit,
+    onSystemDeleteResult: (Boolean) -> Unit = {},
     onCycleSpeed: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -126,6 +131,25 @@ fun ShortsPlayerScreen(
     val shortVideos = uiState.shortVideos
     var showShortsSettings by remember { mutableStateOf(false) }
     var tapFeedbackVisible by remember { mutableStateOf(false) }
+
+    val deleteSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(uiState.pendingSystemDeleteRequest?.requestId) {
+        val pending = uiState.pendingSystemDeleteRequest ?: return@LaunchedEffect
+        if (pending.fromShorts) {
+            runCatching {
+                deleteSenderLauncher.launch(
+                    IntentSenderRequest.Builder(pending.intentSender).build()
+                )
+            }.onFailure {
+                onSystemDeleteResult(false)
+            }
+        }
+    }
 
     val handleExit: () -> Unit = {
         when {
@@ -501,7 +525,7 @@ private fun ShortsDeleteConfirmDialog(
                 )
             }
             Text(
-                text = "Move \"${video.title}\" to Deleted Videos?",
+                text = "Permanently delete \"${video.title}\" from device storage?",
                 color = TextSlate,
                 fontSize = 13.sp,
                 lineHeight = 18.sp

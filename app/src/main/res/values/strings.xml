@@ -36,9 +36,10 @@
     <string name="clear_data">Clear Data</string>
     <string name="recovery">Recovery</string>
     <string name="remove_video">Remove Video</string>
-    <string name="delete_short_title">Delete Short Video?</string>
-    <string name="delete_short_message">Move this short video to Deleted Videos?</string>
+    <string name="delete_short_title">Delete Video?</string>
+    <string name="delete_short_message">Permanently delete this video from your device storage?</string>
     <string name="delete_videos_title">Delete Selected Videos?</string>
+    <string name="menu_youtube">YouTube</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
 </resources>

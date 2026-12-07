@@ -22,16 +22,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
+import com.example.data.VideoDownloadManager
 import com.example.model.ProceduralScene
 import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.ZingPlayerViewModel
+import com.example.ui.ZingUiState
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ShortsPlayerScreen
+import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -97,7 +101,8 @@ class ExampleRobolectricTest {
 
     private fun mountHomeScreen(
         viewModel: ZingPlayerViewModel,
-        onOpenShortsClicked: () -> Unit = {}
+        onOpenShortsClicked: () -> Unit = {},
+        onOpenYouTubeClicked: () -> Unit = {}
     ) {
         composeTestRule.setContent {
             ZingPlayerTheme {
@@ -114,7 +119,7 @@ class ExampleRobolectricTest {
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onSelectBottomTab = viewModel::selectBottomTab,
                     onOpenShorts = {
-                        viewModel.openShortsPlayer()
+                        viewModel.openShortsPlayer(restoreSavedVideoId = true)
                         onOpenShortsClicked()
                     },
                     onOpenHomeCategory = viewModel::openHomeCategory,
@@ -123,6 +128,7 @@ class ExampleRobolectricTest {
                     onCloseFolder = viewModel::closeFolder,
                     onOpenSettings = viewModel::openSettingsDialog,
                     onCloseSettings = viewModel::closeSettingsDialog,
+                    onOpenYouTube = onOpenYouTubeClicked,
                     onOpenDownloader = viewModel::openDownloaderDialog,
                     onCloseDownloader = viewModel::closeDownloaderDialog,
                     onStartVideoDownload = viewModel::startVideoDownload,
@@ -292,7 +298,7 @@ class ExampleRobolectricTest {
             assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
             viewModel.closeShortsPlayer()
         } finally {
-            viewModel.exoPlayer.release()
+            viewModel.disposeForTest()
         }
     }
 
@@ -337,7 +343,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("folder_card_Camera").assertIsDisplayed()
             composeTestRule.onNodeWithTag("video_card_short1").assertDoesNotExist()
         } finally {
-            viewModel.exoPlayer.release()
+            viewModel.disposeForTest()
         }
     }
 
@@ -430,16 +436,21 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("settings_modal_overlay").assertDoesNotExist()
         } finally {
-            viewModel.exoPlayer.release()
+            viewModel.disposeForTest()
         }
     }
 
     @Test
     fun `shorts player replaces HD with Delete popup and auto scrolls without repeating`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        val tempShortFile = File(app.cacheDir, "shorts_real_delete_ui_test.mp4").apply {
+            writeBytes(byteArrayOf(0x01, 0x02, 0x03, 0x04))
+        }
         val viewModel = ZingPlayerViewModel(app)
         try {
-            viewModel.applyScannedVideosForTest(sampleVideos())
+            val baseVideos = sampleVideos().toMutableList()
+            baseVideos[0] = baseVideos[0].copy(mediaUrl = Uri.fromFile(tempShortFile).toString())
+            viewModel.applyScannedVideosForTest(baseVideos)
             viewModel.openShortsPlayer()
 
             var closed = false
@@ -512,123 +523,280 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertDoesNotExist()
             assertEquals(3, viewModel.uiState.value.shortVideos.size)
-            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
 
-            // Tap Delete again -> tap OK -> moves short1 to Deleted Videos and advances to short2
-            composeTestRule.onNodeWithTag("shorts_btn_delete").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("shorts_delete_ok_button").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertDoesNotExist()
-            assertEquals(listOf("short2", "short3"), viewModel.uiState.value.shortVideos.map { it.id })
-            assertEquals(listOf("short1"), viewModel.uiState.value.deletedVideos.map { it.id })
-            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
-
-            // Swipe away & swipe back resets short video playback position cleanly to 00:00
+            // Back closes Shorts player cleanly, and returning resumes saved video & position
             viewModel.onSeekStarted()
-            viewModel.onSeekPreview(15L)
+            viewModel.onSeekPreview(18L)
             viewModel.onSeekFinished()
-            viewModel.selectShortPage(1) // swipe to short3
-            assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
-            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
-            viewModel.selectShortPage(0) // swipe back to short2 -> restarts from 00:00
-            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
-            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+            assertEquals(18L, viewModel.playbackProgress.value.currentPositionSec)
 
-            // Auto-scroll sequencing across remaining short videos without repeating, then looping back to 0
-            viewModel.handleShortVideoEnded()
-            composeTestRule.waitForIdle()
-            assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
-
-            viewModel.handleShortVideoEnded()
-            composeTestRule.waitForIdle()
-            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
-
-            // Back closes Shorts player cleanly
             composeTestRule.onNodeWithTag("shorts_back_button").performClick()
             composeTestRule.waitForIdle()
             assertTrue(closed)
             assertFalse(viewModel.uiState.value.isShortsActive)
+
+            // Returning via Shorts tab restores short1 at 18s
+            viewModel.openShortsPlayer(restoreSavedVideoId = true)
+            assertTrue(viewModel.uiState.value.isShortsActive)
+            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(18L, viewModel.playbackProgress.value.currentPositionSec)
+
+            // Swiping away to short2 and swiping back to short1 restarts short1 at 00:00
+            viewModel.selectShortPage(1) // short2
+            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+            viewModel.selectShortPage(0) // short1
+            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+            assertEquals(0L, viewModel.playbackProgress.value.currentPositionSec)
+
+            // Auto-scroll sequencing across all short videos without repeating, then looping
+            viewModel.closeShortsPlayer()
+            viewModel.openShortsPlayer(restoreSavedVideoId = false)
+            assertEquals("short1", viewModel.uiState.value.currentVideo?.id)
+
+            viewModel.handleShortVideoEnded()
+            assertEquals(1, viewModel.uiState.value.shortsTargetPage)
+            viewModel.selectShortPage(1)
+            assertEquals("short2", viewModel.uiState.value.currentVideo?.id)
+
+            viewModel.handleShortVideoEnded()
+            assertEquals(2, viewModel.uiState.value.shortsTargetPage)
+            viewModel.selectShortPage(2)
+            assertEquals("short3", viewModel.uiState.value.currentVideo?.id)
+
+            viewModel.handleShortVideoEnded()
+            assertEquals(0, viewModel.uiState.value.shortsTargetPage)
+
+            // Tap Delete -> OK on real short1 file while ShortsPlayerScreen is mounted -> deletes file from disk
+            assertTrue(tempShortFile.exists())
+            viewModel.selectShortPage(0)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_btn_delete").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_delete_ok_button").performClick()
+            val deleteDeadlineNs = System.nanoTime() + 8_000_000_000L
+            while (System.nanoTime() < deleteDeadlineNs) {
+                composeTestRule.waitForIdle()
+                if (!tempShortFile.exists() && !viewModel.uiState.value.shortVideos.any { it.id == "short1" }) {
+                    break
+                }
+                composeTestRule.mainClock.advanceTimeBy(50L)
+            }
+            composeTestRule.waitForIdle()
+            assertFalse(tempShortFile.exists())
+            assertFalse(viewModel.uiState.value.shortVideos.any { it.id == "short1" })
+
+            viewModel.closeShortsPlayer()
         } finally {
-            viewModel.exoPlayer.release()
+            viewModel.disposeForTest()
+            tempShortFile.delete()
         }
     }
 
     @Test
-    fun `long press selection delete and Deleted Videos recovery or permanent removal work end to end`() {
+    fun `real file deletion permanently deletes video files on OK and preserves on Cancel`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val cacheDir = app.cacheDir
+        val tempShortFile = File(cacheDir, "real_short_delete_test.mp4").apply {
+            writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x03))
+        }
+        val tempMovieFile = File(cacheDir, "real_movie_delete_test.mp4").apply {
+            writeBytes(byteArrayOf(0x04, 0x05, 0x06, 0x07))
+        }
+        val tempKeepFile = File(cacheDir, "real_keep_test.mp4").apply {
+            writeBytes(byteArrayOf(0x08, 0x09, 0x0A))
+        }
+
+        val items = listOf(
+            VideoItem(
+                id = "real_s1",
+                title = "Real Short Clip",
+                folderName = "Camera",
+                isRecent = true,
+                durationSec = 25L,
+                durationText = "00:25",
+                aspectHintPortrait = true,
+                mediaUrl = Uri.fromFile(tempShortFile).toString(),
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Real Short Clip",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            ),
+            VideoItem(
+                id = "real_m1",
+                title = "Real Movie Clip",
+                folderName = "Movies",
+                isRecent = true,
+                durationSec = 5000L,
+                durationText = "1:23:20",
+                aspectHintPortrait = false,
+                mediaUrl = Uri.fromFile(tempMovieFile).toString(),
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Real Movie Clip",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            ),
+            VideoItem(
+                id = "real_keep",
+                title = "Keep Safe Clip",
+                folderName = "Movies",
+                isRecent = true,
+                durationSec = 3600L,
+                durationText = "1:00:00",
+                aspectHintPortrait = false,
+                mediaUrl = Uri.fromFile(tempKeepFile).toString(),
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Keep Safe Clip",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            )
+        )
+
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(items)
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            // Select real_m1 and click Cancel -> file remains intact on disk
+            viewModel.toggleVideoSelection("real_m1")
+            viewModel.requestDeleteSelectedVideos()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("home_delete_confirm_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_delete_cancel_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(tempMovieFile.exists())
+
+            // real_m1 is still selected; request Delete and click OK -> genuinely deletes file from disk
+            assertTrue(viewModel.uiState.value.selectedVideoIds.contains("real_m1"))
+            viewModel.requestDeleteSelectedVideos()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.showDeleteSelectedDialog)
+            composeTestRule.onNodeWithTag("home_delete_ok_button").performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(
+                "Expected dialog to close after clicking OK, pending=${viewModel.uiState.value.pendingSystemDeleteRequest}, toast=${viewModel.uiState.value.toastMessage}",
+                viewModel.uiState.value.showDeleteSelectedDialog
+            )
+            val movieDeleteDeadlineNs = System.nanoTime() + 8_000_000_000L
+            while (System.nanoTime() < movieDeleteDeadlineNs) {
+                composeTestRule.waitForIdle()
+                if (!tempMovieFile.exists() && !viewModel.uiState.value.videos.any { it.id == "real_m1" }) {
+                    break
+                }
+                composeTestRule.mainClock.advanceTimeBy(50L)
+            }
+            composeTestRule.waitForIdle()
+
+            assertFalse(tempMovieFile.exists())
+            assertTrue(tempKeepFile.exists())
+            assertTrue(tempShortFile.exists())
+            assertFalse(viewModel.uiState.value.videos.any { it.id == "real_m1" })
+            assertTrue(viewModel.uiState.value.preferences.permanentlyRemovedIds.contains("real_m1"))
+        } finally {
+            viewModel.disposeForTest()
+            tempShortFile.delete()
+            tempMovieFile.delete()
+            tempKeepFile.delete()
+        }
+    }
+
+    @Test
+    fun `top 3-dot YouTube menu opens in-app YouTube screen`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
             viewModel.applyScannedVideosForTest(sampleVideos())
-            mountHomeScreen(viewModel)
+            var ytOpened = false
+            mountHomeScreen(viewModel, onOpenYouTubeClicked = { ytOpened = true })
             composeTestRule.waitForIdle()
-
-            // Switch to Videos tab and long-press a video card
-            composeTestRule.onNodeWithTag("bottom_nav_videos").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("videos_lazy_column")
-                .performScrollToNode(hasTestTag("video_card_movie1"))
-            composeTestRule.onNodeWithTag("video_card_movie1").performTouchInput { longClick() }
-            composeTestRule.waitForIdle()
-
-            // Top Trash Bucket icon appears next to Search
-            composeTestRule.onNodeWithTag("top_delete_selected_button").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("home_search_button").assertIsDisplayed()
-
-            // Tap Trash Bucket -> shows Cancel / OK confirmation popup
-            composeTestRule.onNodeWithTag("top_delete_selected_button").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("home_delete_confirm_dialog").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("home_delete_ok_button").performClick()
-            composeTestRule.waitForIdle()
-
-            // movie1 moved to Deleted Videos and hidden from Videos feed
-            composeTestRule.onNodeWithTag("video_card_movie1").assertDoesNotExist()
-            assertEquals(listOf("movie1"), viewModel.uiState.value.deletedVideos.map { it.id })
-
-            // Open top 3-dot menu -> Deleted Videos
-            composeTestRule.onNodeWithTag("home_menu_button").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
-            composeTestRule.waitForIdle()
-
-            composeTestRule.onNodeWithTag("deleted_videos_screen").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("deleted_clear_data_button").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("deleted_recovery_all_button").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("deleted_video_card_movie1").assertIsDisplayed()
-
-            // Long-press single deleted video -> reveals "Remove Video" & "Recovery" next to Search
-            composeTestRule.onNodeWithTag("deleted_video_card_movie1").performTouchInput { longClick() }
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("deleted_single_remove_button").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("deleted_single_recovery_button").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("deleted_search_button").assertIsDisplayed()
-
-            // Recover single video -> disappears from Deleted Videos and returns to active Videos feed
-            composeTestRule.onNodeWithTag("deleted_single_recovery_button").performClick()
-            composeTestRule.waitForIdle()
-            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
-            assertTrue(viewModel.uiState.value.videos.any { it.id == "movie1" })
-
-            // Close Deleted Videos, delete tv1 + mid1, then test Clear Data
-            composeTestRule.onNodeWithTag("deleted_back_button").performClick()
-            composeTestRule.waitForIdle()
-            viewModel.toggleVideoSelection("tv1")
-            viewModel.toggleVideoSelection("mid1")
-            viewModel.requestDeleteSelectedVideos()
-            viewModel.confirmDeleteSelectedVideos()
-            assertEquals(2, viewModel.uiState.value.deletedVideos.size)
 
             composeTestRule.onNodeWithTag("home_menu_button").performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
+            composeTestRule.onNodeWithTag("menu_youtube").assertIsDisplayed().performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("deleted_clear_data_button").performClick()
-            composeTestRule.waitForIdle()
-            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
-            assertTrue(viewModel.uiState.value.preferences.permanentlyRemovedIds.containsAll(listOf("tv1", "mid1")))
+            assertTrue(ytOpened)
         } finally {
-            viewModel.exoPlayer.release()
+            viewModel.disposeForTest()
         }
+    }
+
+    @Test
+    fun `in-app YouTube shows floating Download on playing video and starts selected quality download`() {
+        var capturedUrl: String? = null
+        var capturedQuality: String? = null
+        composeTestRule.setContent {
+            ZingPlayerTheme {
+                YouTubeBrowserScreen(
+                    uiState = ZingUiState(),
+                    onClose = {},
+                    onStartVideoDownload = { url, q ->
+                        capturedUrl = url
+                        capturedQuality = q
+                    },
+                    initialPageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+                    initialVideoPlaying = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_browser_root").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_quality_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("yt_quality_1080p").performClick()
+        composeTestRule.onNodeWithTag("yt_confirm_download_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals("https://m.youtube.com/watch?v=dQw4w9WgXcQ", capturedUrl)
+        assertEquals("1080p", capturedQuality)
+    }
+
+    @Test
+    fun `youtube InnerTube JSON and TikTok tikwm JSON parsers select requested quality streams`() {
+        val playerJson = """
+            {
+              "videoDetails": { "title": "Nature Escape 4K" },
+              "streamingData": {
+                "formats": [
+                  { "itag": 18, "url": "https://cdn.example.com/prog_360.mp4", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "qualityLabel": "360p" }
+                ],
+                "adaptiveFormats": [
+                  { "itag": 137, "url": "https://cdn.example.com/vid_1080.mp4", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "qualityLabel": "1080p" },
+                  { "itag": 140, "url": "https://cdn.example.com/aud_128.m4a", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val hd1080 = VideoDownloadManager.parseYouTubePlayerResponseJson(playerJson, "1080p")!!
+        assertEquals("https://cdn.example.com/vid_1080.mp4", hd1080.primaryVideoUrl)
+        assertEquals("https://cdn.example.com/aud_128.m4a", hd1080.adaptiveAudioUrl)
+        assertEquals("https://cdn.example.com/prog_360.mp4", hd1080.fallbackProgressiveUrl)
+        assertEquals("Nature Escape 4K", hd1080.titleHint)
+
+        val sd360 = VideoDownloadManager.parseYouTubePlayerResponseJson(playerJson, "360p")!!
+        assertEquals("https://cdn.example.com/prog_360.mp4", sd360.primaryVideoUrl)
+        assertNull(sd360.adaptiveAudioUrl)
+
+        val tikwmJson = """
+            {
+              "code": 0,
+              "data": {
+                "title": "Sunset Drift",
+                "play": "/video/media/sd.mp4",
+                "hdplay": "https://cdn.tiktok.example/hd_video.mp4"
+              }
+            }
+        """.trimIndent()
+        val tikHd = VideoDownloadManager.parseTikWmJsonResponse(tikwmJson, "720p")!!
+        assertEquals("https://cdn.tiktok.example/hd_video.mp4", tikHd.primaryVideoUrl)
+        assertEquals("Sunset Drift", tikHd.titleHint)
+
+        val tikSd = VideoDownloadManager.parseTikWmJsonResponse(tikwmJson, "360p")!!
+        assertEquals("https://www.tikwm.com/video/media/sd.mp4", tikSd.primaryVideoUrl)
     }
 }
