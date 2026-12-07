@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -99,6 +100,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -170,6 +172,8 @@ fun HomeScreen(
     onOpenDownloader: () -> Unit,
     onCloseDownloader: () -> Unit,
     onStartVideoDownload: (String, String) -> Unit,
+    onPlayLastDownloaded: () -> Unit = {},
+    onOpenLastDownloadedFolder: () -> Unit = {},
     onConfirmResumePlayback: () -> Unit,
     onCancelResumePlayback: () -> Unit,
     onDismissResumePrompt: () -> Unit,
@@ -314,12 +318,14 @@ fun HomeScreen(
         ) {
             HomeTopBar(
                 selectedCount = uiState.selectedVideoIds.size,
+                deletedCount = uiState.deletedVideos.size,
                 onClearSelection = onClearVideoSelection,
                 onRequestDeleteSelected = onRequestDeleteSelected,
                 onToggleSearch = onToggleSearch,
                 onRefreshVideos = onRefreshVideos,
                 onOpenYouTube = onOpenYouTube,
                 onOpenDownloader = onOpenDownloader,
+                onOpenDeletedVideos = onOpenDeletedVideos,
                 onOpenSettings = onOpenSettings,
                 onShowDecoderStatus = {
                     val status = if (uiState.preferences.hardwareDecoderEnabled) "HW+ Active" else "Software"
@@ -514,7 +520,13 @@ fun HomeScreen(
                 progress = uiState.downloaderProgress,
                 statusMessage = uiState.downloaderStatusMessage,
                 errorMessage = uiState.downloaderErrorMessage,
+                lastDownloadedTitle = uiState.lastDownloadedTitle,
+                lastDownloadedFolderName = uiState.lastDownloadedFolderName,
+                lastDownloadedMediaUri = uiState.lastDownloadedMediaUri,
+                lastDownloadedSizeBytes = uiState.lastDownloadedSizeBytes,
                 onStartDownload = onStartVideoDownload,
+                onPlayNow = onPlayLastDownloaded,
+                onOpenFolder = onOpenLastDownloadedFolder,
                 onClose = onCloseDownloader
             )
         }
@@ -769,12 +781,14 @@ private fun AppUpdatePopupCard(
 @Composable
 private fun HomeTopBar(
     selectedCount: Int,
+    deletedCount: Int,
     onClearSelection: () -> Unit,
     onRequestDeleteSelected: () -> Unit,
     onToggleSearch: () -> Unit,
     onRefreshVideos: () -> Unit,
     onOpenYouTube: () -> Unit,
     onOpenDownloader: () -> Unit,
+    onOpenDeletedVideos: () -> Unit,
     onOpenSettings: () -> Unit,
     onShowDecoderStatus: () -> Unit
 ) {
@@ -897,6 +911,28 @@ private fun HomeTopBar(
                                 onOpenDownloader()
                             },
                             modifier = Modifier.testTag("menu_video_downloader")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val label = if (deletedCount > 0) {
+                                    "Trash / Recovery ($deletedCount)"
+                                } else {
+                                    "Trash / Recovery"
+                                }
+                                Text(label, color = TextWhite)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Filled.RestoreFromTrash,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFCA5A5)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenDeletedVideos()
+                            },
+                            modifier = Modifier.testTag("menu_deleted_videos")
                         )
                         DropdownMenuItem(
                             text = { Text("Player Settings", color = TextWhite) },
@@ -2307,7 +2343,13 @@ private fun VideoDownloaderDialog(
     progress: Int?,
     statusMessage: String?,
     errorMessage: String?,
+    lastDownloadedTitle: String?,
+    lastDownloadedFolderName: String?,
+    lastDownloadedMediaUri: String?,
+    lastDownloadedSizeBytes: Long,
     onStartDownload: (String, String) -> Unit,
+    onPlayNow: () -> Unit,
+    onOpenFolder: () -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -2398,7 +2440,7 @@ private fun VideoDownloaderDialog(
             }
 
             Text(
-                text = "Paste a video URL (YouTube, TikTok, Instagram, Facebook, or direct MP4). Saves to Movies / Zing Player HD.",
+                text = "Paste a TikTok, Instagram, Facebook, or direct MP4 URL. Saves to Movies / Zing Player HD. Use ⋮ → YouTube for YouTube videos.",
                 color = TextSlate,
                 fontSize = 12.sp
             )
@@ -2516,6 +2558,68 @@ private fun VideoDownloaderDialog(
                     fontSize = 12.sp,
                     modifier = Modifier.testTag("downloader_error_text")
                 )
+            }
+
+            if (progress == null && !lastDownloadedMediaUri.isNullOrBlank()) {
+                val sizeLabel = lastDownloadedSizeBytes.takeIf { it > 0L }?.let {
+                    " • ${VideoDownloadManager.formatBytes(it)}"
+                }.orEmpty()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF17213B))
+                        .border(1.dp, CyanAccent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                        .testTag("downloader_completed_panel"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${lastDownloadedTitle ?: "Download Complete"}$sizeLabel",
+                        color = TextWhite,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Saved in Movies / ${lastDownloadedFolderName ?: VideoDownloadManager.PUBLIC_FOLDER_NAME}",
+                        color = CyanAccent,
+                        fontSize = 11.5.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                                .clickable(onClick = onPlayNow)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .testTag("downloader_play_now_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Play Now", color = TextWhite, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CardDark)
+                                .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                .clickable(onClick = onOpenFolder)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .testTag("downloader_open_folder_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Open Folder", color = CyanAccent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
 
             Row(

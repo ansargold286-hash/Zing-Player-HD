@@ -1,7 +1,10 @@
 package com.example
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -9,13 +12,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.VideoDownloadManager
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
@@ -30,6 +36,9 @@ const val ROUTE_YOUTUBE = "youtube"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
+    private var shouldAutoEnterPipOnLeave: Boolean = false
+    private var pipAspectWidth: Int = 16
+    private var pipAspectHeight: Int = 9
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,11 +64,33 @@ class MainActivity : ComponentActivity() {
                 val viewModel: ZingPlayerViewModel = viewModel()
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val incomingSharedUrl by sharedUrlState
+                val navBackStackEntry by navController.currentBackStackEntryAsState()
+
+                SideEffect {
+                    val currentRoute = navBackStackEntry?.destination?.route
+                    val activelyPlaying = uiState.isPlaying || viewModel.exoPlayer.playWhenReady
+                    shouldAutoEnterPipOnLeave = currentRoute == ROUTE_PLAYER &&
+                        activelyPlaying &&
+                        !uiState.isAudioOnlyMode &&
+                        !uiState.controlsLocked &&
+                        uiState.isBackgroundPlayEnabled
+                    val isPortrait = uiState.currentVideo?.aspectHintPortrait == true
+                    pipAspectWidth = if (isPortrait) 9 else 16
+                    pipAspectHeight = if (isPortrait) 16 else 9
+                }
 
                 LaunchedEffect(incomingSharedUrl) {
                     val url = incomingSharedUrl
                     if (!url.isNullOrBlank()) {
-                        viewModel.openDownloaderWithUrl(url)
+                        val firstUrl = VideoDownloadManager.extractFirstUrl(url)
+                        if (firstUrl != null && VideoDownloadManager.isYouTubeUrl(firstUrl)) {
+                            viewModel.openYouTubeWithUrl(firstUrl)
+                            navController.navigate(ROUTE_YOUTUBE) {
+                                launchSingleTop = true
+                            }
+                        } else {
+                            viewModel.openDownloaderWithUrl(url)
+                        }
                         sharedUrlState.value = null
                     }
                 }
@@ -127,6 +158,7 @@ class MainActivity : ComponentActivity() {
                             onOpenSettings = viewModel::openSettingsDialog,
                             onCloseSettings = viewModel::closeSettingsDialog,
                             onOpenYouTube = {
+                                viewModel.openYouTubeWithUrl(null)
                                 navController.navigate(ROUTE_YOUTUBE) {
                                     launchSingleTop = true
                                 }
@@ -134,6 +166,14 @@ class MainActivity : ComponentActivity() {
                             onOpenDownloader = viewModel::openDownloaderDialog,
                             onCloseDownloader = viewModel::closeDownloaderDialog,
                             onStartVideoDownload = viewModel::startVideoDownload,
+                            onPlayLastDownloaded = {
+                                if (viewModel.playLastDownloadedVideo()) {
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onOpenLastDownloadedFolder = viewModel::openLastDownloadedFolder,
                             onConfirmResumePlayback = {
                                 if (viewModel.confirmResumePlayback() != null) {
                                     navController.navigate(ROUTE_PLAYER) {
@@ -191,7 +231,20 @@ class MainActivity : ComponentActivity() {
                         YouTubeBrowserScreen(
                             uiState = uiState,
                             onClose = { navController.popBackStack() },
-                            onStartVideoDownload = viewModel::startVideoDownload
+                            onStartYouTubeDownload = viewModel::startYouTubeVideoDownload,
+                            onPlayLastDownloaded = {
+                                if (viewModel.playLastDownloadedVideo()) {
+                                    navController.popBackStack()
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onOpenLastDownloadedFolder = {
+                                viewModel.openLastDownloadedFolder()
+                                navController.popBackStack()
+                            },
+                            initialPageUrl = uiState.youtubeInitialUrl
                         )
                     }
 
@@ -218,6 +271,8 @@ class MainActivity : ComponentActivity() {
                             onCancelDeleteShort = viewModel::cancelDeleteShortVideo,
                             onSystemDeleteResult = viewModel::onSystemDeleteConfirmationResult,
                             onCycleSpeed = viewModel::cycleSpeed,
+                            onToggleVolumeBoost = viewModel::toggleHeadphoneMode,
+                            onSetVolume = viewModel::setVolume,
                             onShowToast = viewModel::showToast
                         )
                     }
@@ -249,6 +304,8 @@ class MainActivity : ComponentActivity() {
                             onCaptureFrame = viewModel::captureCurrentFrame,
                             onToggleHeadphoneMode = viewModel::toggleHeadphoneMode,
                             onToggleAudioOnlyMode = viewModel::toggleAudioOnlyMode,
+                            onToggleBackgroundPlay = viewModel::toggleBackgroundPlay,
+                            onToggleRotationLock = viewModel::toggleRotationLock,
                             onCycleRepeatMode = viewModel::cycleRepeatMode,
                             onToggleQuickRowExpanded = viewModel::toggleQuickRowExpanded,
                             onCycleAspectMode = viewModel::cycleAspectMode,
@@ -261,6 +318,21 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            shouldAutoEnterPipOnLeave &&
+            !isInPictureInPictureMode
+        ) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(pipAspectWidth, pipAspectHeight))
+                    .build()
+                enterPictureInPictureMode(params)
             }
         }
     }

@@ -1,5 +1,9 @@
 package com.example
 
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
+import com.example.audio.BoostAudioProcessor
+import com.example.data.DownloadProgressInfo
 import com.example.data.GitHubUpdateChecker
 import com.example.data.VideoDownloadManager
 import com.example.model.AspectMode
@@ -13,9 +17,12 @@ import com.example.model.formatDurationClock
 import com.example.model.nextNonRepeatingShortIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class ExampleUnitTest {
 
@@ -113,6 +120,7 @@ class ExampleUnitTest {
     @Test
     fun videoDownloaderUrlValidationAndHtmlExtractorWork() {
         assertEquals("Zing Player HD", VideoDownloadManager.PUBLIC_FOLDER_NAME)
+        assertEquals("Zinc Player HD YouTube Video", VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME)
         assertTrue(VideoDownloadManager.isValidHttpUrl("https://example.com/video.mp4"))
         assertTrue(VideoDownloadManager.isValidHttpUrl("http://cdn.example.org/watch?v=1"))
         assertFalse(VideoDownloadManager.isValidHttpUrl(""))
@@ -169,6 +177,10 @@ class ExampleUnitTest {
         )
         assertNull(VideoDownloadManager.extractYouTubeVideoId("https://vt.tiktok.com/ZSsvgCS3M/"))
 
+        assertTrue(VideoDownloadManager.isYouTubeUrl("https://m.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertTrue(VideoDownloadManager.isYouTubeUrl("https://youtu.be/dQw4w9WgXcQ"))
+        assertFalse(VideoDownloadManager.isYouTubeUrl("https://vt.tiktok.com/ZSsvgCS3M/"))
+
         assertTrue(VideoDownloadManager.isTikTokUrl("https://vt.tiktok.com/ZSsvgCS3M/"))
         assertTrue(VideoDownloadManager.isTikTokUrl("https://www.tiktok.com/@user/video/123456"))
         assertFalse(VideoDownloadManager.isTikTokUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
@@ -182,6 +194,145 @@ class ExampleUnitTest {
             "https://v16.tiktokcdn.com/sd_video.mp4",
             VideoDownloadManager.extractTikTokStreamFromHtml(tikHtml, "360p")
         )
+    }
+
+    @Test
+    fun youtubeCipherDecipherHlsParsingAndCapturedStreamSelectionWork() {
+        val sampleJs = """
+            var xy={aB:function(a){a.reverse()},cD:function(a,b){a.splice(0,b)},eF:function(a,b){var c=a[0];a[0]=a[b%a.length];a[b%a.length]=c}};
+            zz=function(a){a=a.split("");xy.cD(a,1);xy.aB(a);xy.eF(a,2);return a.join("")};
+        """.trimIndent()
+        // "abcdef": splice(0,1) -> "bcdef"; reverse -> "fedcb"; swap(0,2) -> "defcb"
+        assertEquals("defcb", VideoDownloadManager.decipherSignatureWithJs(sampleJs, "abcdef"))
+
+        val resolvedCipher = VideoDownloadManager.resolveSignatureCipherUrl(
+            cipherText = "s=abcdef&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D18",
+            signatureDecipher = { VideoDownloadManager.decipherSignatureWithJs(sampleJs, it) }
+        )
+        assertEquals(
+            "https://rr1.googlevideo.com/videoplayback?itag=18&sig=defcb",
+            resolvedCipher
+        )
+
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_mp4",NAME="English",URI="audio_128.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="avc1.4d401f",AUDIO="aud_mp4"
+            video_720.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="aud_mp4"
+            video_1080.m3u8
+        """.trimIndent()
+        val (vid720, aud720) = VideoDownloadManager.selectHlsPlaylistVariants(
+            masterUrl = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8",
+            masterPlaylist = masterPlaylist,
+            targetHeight = 720
+        )
+        assertEquals("https://manifest.googlevideo.com/api/manifest/hls_variant/video_720.m3u8", vid720)
+        assertEquals("https://manifest.googlevideo.com/api/manifest/hls_variant/audio_128.m3u8", aud720)
+
+        val (vid1080, _) = VideoDownloadManager.selectHlsPlaylistVariants(
+            masterUrl = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8",
+            masterPlaylist = masterPlaylist,
+            targetHeight = 1080
+        )
+        assertEquals("https://manifest.googlevideo.com/api/manifest/hls_variant/video_1080.m3u8", vid1080)
+
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:5.0,
+            seg_001.m4s
+            #EXTINF:5.0,
+            seg_002.m4s
+        """.trimIndent()
+        val segments = VideoDownloadManager.parseHlsMediaSegments(
+            playlistUrl = "https://manifest.googlevideo.com/hls/video_720.m3u8",
+            playlistText = mediaPlaylist
+        )
+        assertEquals("https://manifest.googlevideo.com/hls/init.mp4", segments.initMapUrl)
+        assertEquals(
+            listOf(
+                "https://manifest.googlevideo.com/hls/seg_001.m4s",
+                "https://manifest.googlevideo.com/hls/seg_002.m4s"
+            ),
+            segments.segmentUrls
+        )
+
+        val normalizedVid = VideoDownloadManager.normalizeCapturedPlaybackUrl(
+            "https://rr2---sn.googlevideo.com/videoplayback?itag=136&mime=video%2Fmp4&range=0-65535&rn=1&rbuf=0&ump=1"
+        )
+        assertNotNull(normalizedVid)
+        assertEquals(136, normalizedVid!!.itag)
+        assertEquals(720, normalizedVid.height)
+        assertFalse(normalizedVid.isAudio)
+        assertFalse(normalizedVid.url.contains("range="))
+        assertFalse(normalizedVid.url.contains("rn="))
+
+        val normalizedAud = VideoDownloadManager.normalizeCapturedPlaybackUrl(
+            "https://rr2---sn.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&range=0-1000"
+        )!!
+        assertTrue(normalizedAud.isAudio)
+
+        val picked = VideoDownloadManager.selectFromCapturedYouTubeStreams(
+            capturedStreams = listOf(normalizedVid, normalizedAud),
+            qualityLabel = "720p",
+            headers = mapOf("User-Agent" to "Chrome"),
+            titleHint = "Live Video"
+        )
+        assertNotNull(picked)
+        assertEquals(normalizedVid.url, picked!!.primaryVideoUrl)
+        assertEquals(normalizedAud.url, picked.adaptiveAudioUrl)
+    }
+
+    @Test
+    fun boostAudioProcessorAppliesCleanGainUpTo200PercentWithoutClipping() {
+        val processor = BoostAudioProcessor()
+        assertEquals(1.0f, processor.currentGainMultiplier(), 0.001f)
+
+        val format16 = AudioProcessor.AudioFormat(44100, 2, C.ENCODING_PCM_16BIT)
+        processor.configure(format16)
+        processor.setVolumePercent(100)
+        processor.flush()
+        assertFalse(processor.isActive())
+
+        processor.setVolumePercent(200)
+        processor.flush()
+        assertTrue(processor.isActive())
+        assertEquals(2.5f, processor.currentGainMultiplier(), 0.001f)
+
+        // Quiet sample (4000 -> ~10000 after 2.5x) & hot peak (28000 -> soft-limited cleanly inside [-32767, 32767])
+        val pcm16In = ByteBuffer.allocate(6).order(ByteOrder.nativeOrder()).apply {
+            putShort(4000)
+            putShort(28000)
+            putShort(-28000)
+            flip()
+        }
+        processor.queueInput(pcm16In)
+        val pcm16Out = processor.output.order(ByteOrder.nativeOrder())
+        assertEquals(6, pcm16Out.remaining())
+        val sQuiet = pcm16Out.short.toInt()
+        val sPosPeak = pcm16Out.short.toInt()
+        val sNegPeak = pcm16Out.short.toInt()
+        assertTrue("Quiet sample should amplify ~2.5x: was $sQuiet", sQuiet in 9500..10500)
+        assertTrue("Positive peak must soft-limit below clip: was $sPosPeak", sPosPeak in 24000..32767)
+        assertTrue("Negative peak must soft-limit without sign wraparound: was $sNegPeak", sNegPeak in -32767..-24000)
+
+        // Float PCM encoding test
+        val formatFloat = AudioProcessor.AudioFormat(48000, 1, C.ENCODING_PCM_FLOAT)
+        processor.configure(formatFloat)
+        processor.setVolumePercent(200)
+        processor.flush()
+        val floatIn = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).apply {
+            putFloat(0.10f)
+            putFloat(0.95f)
+            flip()
+        }
+        processor.queueInput(floatIn)
+        val floatOut = processor.output.order(ByteOrder.nativeOrder())
+        val fQuiet = floatOut.float
+        val fPeak = floatOut.float
+        assertEquals(0.25f, fQuiet, 0.01f)
+        assertTrue("Float peak must stay in (0.85, 1.0]: was $fPeak", fPeak in 0.85f..1.0f)
     }
 
     @Test
@@ -209,4 +360,27 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun downloadProgressFormattingWorks() {
+        assertEquals("1 KB", VideoDownloadManager.formatBytes(512L))
+        assertEquals("500 KB", VideoDownloadManager.formatBytes(500L * 1024L))
+        assertEquals("14.8 MB", VideoDownloadManager.formatBytes((14.8 * 1024.0 * 1024.0).toLong()))
+        assertEquals("2.4 MB/s", VideoDownloadManager.formatSpeed((2.4 * 1024.0 * 1024.0).toLong()))
+
+        val summary = VideoDownloadManager.formatProgressSummary(
+            qualityLabel = "720p",
+            info = DownloadProgressInfo(
+                percent = 45,
+                downloadedBytes = (6.2 * 1024.0 * 1024.0).toLong(),
+                totalBytes = (14.8 * 1024.0 * 1024.0).toLong(),
+                speedBytesPerSec = (2.1 * 1024.0 * 1024.0).toLong()
+            )
+        )
+        assertTrue(summary.contains("720p"))
+        assertTrue(summary.contains("45%"))
+        assertTrue(summary.contains("6.2 MB / 14.8 MB"))
+        assertTrue(summary.contains("2.1 MB/s"))
+    }
 }
+

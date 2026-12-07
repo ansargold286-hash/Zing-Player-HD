@@ -20,6 +20,7 @@ import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -27,9 +28,14 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.example.BuildConfig
+import com.example.audio.BoostAudioProcessor
+import com.example.data.CapturedYouTubeStream
 import com.example.data.DeviceDeleteResult
 import com.example.data.DeviceVideoFileDeleter
 import com.example.data.DeviceVideoScanner
@@ -45,6 +51,8 @@ import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
 import com.example.model.MediaAccessState
+import com.example.model.ProceduralScene
+import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.nextNonRepeatingShortIndex
@@ -102,9 +110,14 @@ data class ZingUiState(
     val showSettingsDialog: Boolean = false,
     val showDownloaderDialog: Boolean = false,
     val downloaderPrefillUrl: String? = null,
+    val youtubeInitialUrl: String = "https://m.youtube.com",
     val downloaderProgress: Int? = null,
     val downloaderStatusMessage: String? = null,
     val downloaderErrorMessage: String? = null,
+    val lastDownloadedTitle: String? = null,
+    val lastDownloadedFolderName: String? = null,
+    val lastDownloadedMediaUri: String? = null,
+    val lastDownloadedSizeBytes: Long = 0L,
     val resumePromptVideo: VideoItem? = null,
     val resumePromptPositionSec: Long = 0L,
     val mediaAccessState: MediaAccessState = MediaAccessState.NOT_GRANTED,
@@ -134,12 +147,14 @@ data class ZingUiState(
     val shortsDeleteConfirmVideo: VideoItem? = null,
     val shouldAutoRestoreShortsOnLaunch: Boolean = false,
     val isPlaying: Boolean = false,
+    val isPlayWhenReady: Boolean = false,
     val isBuffering: Boolean = false,
     val speedOptions: List<Float> = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f),
     val playbackSpeed: Float = 1.0f,
     val brightnessOptions: List<Int> = listOf(100, 80, 60, 40),
     val brightnessPercent: Int = 100,
     val rotationDegrees: Int = 0,
+    val isRotationLocked: Boolean = false,
     val subtitlesEnabled: Boolean = false,
     val liveCueText: String? = null,
     val controlsLocked: Boolean = false,
@@ -154,6 +169,7 @@ data class ZingUiState(
     val repeatMode: Int = Player.REPEAT_MODE_ONE,
     val isHeadphoneMode: Boolean = false,
     val isAudioOnlyMode: Boolean = false,
+    val isBackgroundPlayEnabled: Boolean = true,
     val isQuickRowExpanded: Boolean = false,
     val showPlayerControls: Boolean = true,
     val isSpeedBoostActive: Boolean = false,
@@ -171,8 +187,30 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private val prefsRepo = UserPreferencesRepository(appContext)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
+    private val boostAudioProcessor = BoostAudioProcessor()
+
+    val exoPlayer: ExoPlayer = ExoPlayer.Builder(
+        appContext,
+        object : DefaultRenderersFactory(appContext) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(boostAudioProcessor))
+                    .build()
+            }
+        }
+    ).build().apply {
         setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true
+        )
     }
 
     private val _uiState = MutableStateFlow(ZingUiState())
@@ -212,6 +250,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (!_uiState.value.isPreviewFallbackMode) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!_uiState.value.isPreviewFallbackMode) {
+                _uiState.update { it.copy(isPlayWhenReady = playWhenReady) }
             }
         }
 
@@ -273,6 +317,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     isBuffering = false,
                     isPreviewFallbackMode = true,
                     isPlaying = false,
+                    isPlayWhenReady = false,
                     playbackErrorMessage = error.localizedMessage ?: "Unable to play video"
                 )
             }
@@ -1103,6 +1148,18 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun openYouTubeWithUrl(rawText: String?) {
+        val url = rawText?.let { VideoDownloadManager.extractFirstUrl(it) }
+            ?.takeIf { VideoDownloadManager.isValidHttpUrl(it) }
+        _uiState.update {
+            it.copy(
+                youtubeInitialUrl = url ?: "https://m.youtube.com",
+                downloaderErrorMessage = null,
+                downloaderStatusMessage = null
+            )
+        }
+    }
+
     fun closeDownloaderDialog() {
         _uiState.update {
             it.copy(
@@ -1443,36 +1500,59 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             }
             return
         }
+        if (VideoDownloadManager.isYouTubeUrl(trimmed)) {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = null,
+                    downloaderStatusMessage = null,
+                    downloaderErrorMessage = "Please download YouTube videos inside ⋮ → YouTube (saved to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME})."
+                )
+            }
+            return
+        }
         downloadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     downloaderProgress = 0,
                     downloaderErrorMessage = null,
-                    downloaderStatusMessage = "Connecting..."
+                    downloaderStatusMessage = "Connecting...",
+                    lastDownloadedTitle = null,
+                    lastDownloadedFolderName = null,
+                    lastDownloadedMediaUri = null,
+                    lastDownloadedSizeBytes = 0L
                 )
             }
             when (val outcome = VideoDownloadManager.downloadVideo(
                 context = appContext,
                 rawUrl = trimmed,
                 qualityLabel = qualityLabel,
-                onProgress = { pct ->
+                onProgress = { info ->
+                    val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
                     _uiState.update {
                         it.copy(
-                            downloaderProgress = pct,
-                            downloaderStatusMessage = "Downloading ($qualityLabel)... $pct%"
+                            downloaderProgress = info.percent,
+                            downloaderStatusMessage = statusText
                         )
                     }
                 }
             )) {
                 is VideoDownloadOutcome.Success -> {
+                    val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
+                        " (${VideoDownloadManager.formatBytes(it)})"
+                    }.orEmpty()
+                    val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
                     _uiState.update {
                         it.copy(
                             downloaderProgress = null,
                             downloaderErrorMessage = null,
-                            downloaderStatusMessage = "Saved: ${outcome.savedDisplayName}"
+                            downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
+                            lastDownloadedTitle = outcome.savedDisplayName,
+                            lastDownloadedFolderName = outcome.folderName,
+                            lastDownloadedMediaUri = fallbackUri,
+                            lastDownloadedSizeBytes = outcome.totalBytes
                         )
                     }
-                    showToast("Downloaded ${outcome.savedDisplayName}")
+                    showToast("Downloaded to ${outcome.folderName}: ${outcome.savedDisplayName}")
                     if (hasMediaPermission()) {
                         refreshDeviceVideosInBackground(
                             showSpinner = false,
@@ -1491,6 +1571,138 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
             }
+        }
+    }
+
+    fun startYouTubeVideoDownload(
+        url: String,
+        qualityLabel: String,
+        titleHint: String? = null,
+        capturedPlayerJson: String? = null,
+        capturedStreams: List<CapturedYouTubeStream> = emptyList()
+    ) {
+        if (downloadJob?.isActive == true) return
+        val trimmed = url.trim()
+        if (!VideoDownloadManager.isValidHttpUrl(trimmed)) {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = null,
+                    downloaderStatusMessage = null,
+                    downloaderErrorMessage = "No valid YouTube video URL found on this page."
+                )
+            }
+            return
+        }
+        downloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = 0,
+                    downloaderErrorMessage = null,
+                    downloaderStatusMessage = "Extracting YouTube stream ($qualityLabel)...",
+                    lastDownloadedTitle = null,
+                    lastDownloadedFolderName = null,
+                    lastDownloadedMediaUri = null,
+                    lastDownloadedSizeBytes = 0L
+                )
+            }
+            when (val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                context = appContext,
+                rawUrl = trimmed,
+                qualityLabel = qualityLabel,
+                titleHint = titleHint,
+                capturedPlayerJson = capturedPlayerJson,
+                capturedStreams = capturedStreams,
+                onProgress = { info ->
+                    val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = info.percent,
+                            downloaderStatusMessage = statusText
+                        )
+                    }
+                }
+            )) {
+                is VideoDownloadOutcome.Success -> {
+                    val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
+                        " (${VideoDownloadManager.formatBytes(it)})"
+                    }.orEmpty()
+                    val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = null,
+                            downloaderErrorMessage = null,
+                            downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
+                            lastDownloadedTitle = outcome.savedDisplayName,
+                            lastDownloadedFolderName = outcome.folderName,
+                            lastDownloadedMediaUri = fallbackUri,
+                            lastDownloadedSizeBytes = outcome.totalBytes
+                        )
+                    }
+                    showToast("Saved to ${outcome.folderName}: ${outcome.savedDisplayName}")
+                    if (hasMediaPermission()) {
+                        refreshDeviceVideosInBackground(
+                            showSpinner = false,
+                            showFeedbackToast = false,
+                            forceScan = true
+                        )
+                    }
+                }
+                is VideoDownloadOutcome.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            downloaderProgress = null,
+                            downloaderStatusMessage = null,
+                            downloaderErrorMessage = outcome.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun playLastDownloadedVideo(): Boolean {
+        val state = _uiState.value
+        val uri = state.lastDownloadedMediaUri
+        val title = state.lastDownloadedTitle ?: "Downloaded Video"
+        val folder = state.lastDownloadedFolderName ?: VideoDownloadManager.PUBLIC_FOLDER_NAME
+        val matchingLibraryItem = state.videos.firstOrNull {
+            (!uri.isNullOrBlank() && it.mediaUrl == uri) ||
+                it.title.equals(title.substringBeforeLast('.'), ignoreCase = true) ||
+                it.title.equals(title, ignoreCase = true)
+        }
+        val targetVideo = matchingLibraryItem ?: if (!uri.isNullOrBlank()) {
+            VideoItem(
+                id = "dl_${title.hashCode()}",
+                title = title.substringBeforeLast('.').ifBlank { title },
+                folderName = folder,
+                isRecent = true,
+                durationSec = 0L,
+                durationText = "00:00",
+                aspectHintPortrait = false,
+                mediaUrl = uri,
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = title,
+                isDeviceVideo = true,
+                hasKnownDuration = false
+            )
+        } else {
+            return false
+        }
+        _uiState.update { it.copy(showDownloaderDialog = false) }
+        openVideo(targetVideo, startFromBeginning = true, startPositionSec = 0L)
+        return true
+    }
+
+    fun openLastDownloadedFolder() {
+        val folderName = _uiState.value.lastDownloadedFolderName ?: VideoDownloadManager.PUBLIC_FOLDER_NAME
+        _uiState.update {
+            it.copy(
+                showDownloaderDialog = false,
+                activeBottomTab = BottomNavTab.FOLDERS,
+                selectedFolderName = folderName,
+                selectedHomeCategory = null,
+                showDeletedVideosScreen = false
+            )
         }
     }
 
@@ -1576,6 +1788,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 liveCueText = null,
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
+                isPlayWhenReady = true,
                 isBuffering = true,
                 rotationDegrees = 0,
                 showPlayerControls = true,
@@ -1614,6 +1827,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 currentVideo = null,
                 isShortsActive = false,
                 isPlaying = false,
+                isPlayWhenReady = false,
                 isBuffering = false,
                 isSpeedBoostActive = false,
                 liveCueText = null
@@ -1679,6 +1893,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 currentVideo = targetShort,
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
+                isPlayWhenReady = targetShort != null,
                 isBuffering = targetShort != null,
                 isSpeedBoostActive = false
             )
@@ -1795,7 +2010,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleShortsAudio() {
         val nextMuted = !_uiState.value.shortsAudioMuted
-        exoPlayer.volume = if (nextMuted) 0f else 1f
+        val activePct = if (nextMuted) 0 else _uiState.value.volumePercent
+        boostAudioProcessor.setVolumePercent(activePct)
+        exoPlayer.volume = if (nextMuted || activePct == 0) 0f else 1f
         _uiState.update { it.copy(shortsAudioMuted = nextMuted) }
         showToast(if (nextMuted) "Audio Muted" else "Audio On")
     }
@@ -1852,8 +2069,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.repeatMode = _uiState.value.repeatMode
-        val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
-        exoPlayer.volume = if (liveVol == 0) 0f else 1.0f
+        val restoredPct = _uiState.value.volumePercent.coerceIn(0, 200)
+        boostAudioProcessor.setVolumePercent(restoredPct)
+        exoPlayer.volume = if (restoredPct == 0) 0f else 1.0f
 
         _uiState.update {
             it.copy(
@@ -1861,6 +2079,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 shortsDeleteConfirmVideo = null,
                 currentVideo = null,
                 isPlaying = false,
+                isPlayWhenReady = false,
                 isBuffering = false,
                 shortsAudioMuted = false,
                 liveCueText = null
@@ -1900,14 +2119,17 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.prepare()
         exoPlayer.seekTo(clampedStartMs)
         exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
-        exoPlayer.volume = if (_uiState.value.shortsAudioMuted) 0f else 1.0f
+        val activePct = if (_uiState.value.shortsAudioMuted) 0 else _uiState.value.volumePercent
+        boostAudioProcessor.setVolumePercent(activePct)
+        exoPlayer.volume = if (_uiState.value.shortsAudioMuted || activePct == 0) 0f else 1.0f
         exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
         exoPlayer.playWhenReady = true
     }
 
     fun onPlayerBackgrounded(isInPip: Boolean) {
         setTemporarySpeedBoost(false)
-        if (!isInPip && !_uiState.value.isAudioOnlyMode) {
+        val keepPlayingInBg = isInPip || _uiState.value.isAudioOnlyMode || _uiState.value.isBackgroundPlayEnabled
+        if (!keepPlayingInBg) {
             shouldResumeOnForeground = exoPlayer.isPlaying || exoPlayer.playWhenReady
             exoPlayer.pause()
         }
@@ -1971,7 +2193,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             exoPlayer.seekTo(startPositionMs)
         }
         exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
-        val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 100)
+        val liveVol = (readSystemVolumeFraction() * 100f).roundToInt().coerceIn(0, 200)
+        boostAudioProcessor.setVolumePercent(liveVol)
         exoPlayer.volume = if (liveVol == 0) 0f else 1.0f
         exoPlayer.repeatMode = _uiState.value.repeatMode
         exoPlayer.playWhenReady = true
@@ -1988,16 +2211,23 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         if (state.isPreviewFallbackMode) {
-            _uiState.update { it.copy(isPlaying = !it.isPlaying) }
+            val next = !state.isPlaying
+            _uiState.update { it.copy(isPlaying = next, isPlayWhenReady = next) }
         } else {
-            if (exoPlayer.isPlaying) {
+            val activeNow = exoPlayer.isPlaying ||
+                (exoPlayer.playWhenReady &&
+                    exoPlayer.playbackState != Player.STATE_ENDED &&
+                    exoPlayer.playbackState != Player.STATE_IDLE)
+            if (activeNow) {
                 shouldResumeOnForeground = false
                 exoPlayer.pause()
+                _uiState.update { it.copy(isPlaying = false, isPlayWhenReady = false) }
             } else {
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
                     exoPlayer.seekTo(0L)
                 }
                 exoPlayer.play()
+                _uiState.update { it.copy(isPlayWhenReady = true) }
             }
         }
     }
@@ -2153,12 +2383,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     fun toggleHeadphoneMode() {
         val state = _uiState.value
         if (state.controlsLocked) return
-        val next = !state.isHeadphoneMode
-        if (next && state.volumePercent < 80) {
+        val enableBoost = state.volumePercent <= 100 && !state.isHeadphoneMode
+        if (enableBoost) {
+            setVolume(200)
+            showToast("200% Volume Boost Active")
+        } else {
             setVolume(100)
+            showToast("Volume Boost Off (100%)")
         }
-        _uiState.update { it.copy(isHeadphoneMode = next) }
-        showToast(if (next) "Headphone Audio Boost On" else "Headphone Audio Boost Off")
     }
 
     fun toggleAudioOnlyMode() {
@@ -2167,6 +2399,23 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val next = !state.isAudioOnlyMode
         _uiState.update { it.copy(isAudioOnlyMode = next) }
         showToast(if (next) "Background Audio Mode On" else "Video Track Active")
+    }
+
+    fun toggleBackgroundPlay() {
+        val next = !_uiState.value.isBackgroundPlayEnabled
+        _uiState.update { it.copy(isBackgroundPlayEnabled = next) }
+        showToast(if (next) "Background Playback On" else "Background Playback Off")
+    }
+
+    fun toggleRotationLock(): Boolean {
+        val next = !_uiState.value.isRotationLocked
+        _uiState.update { it.copy(isRotationLocked = next) }
+        showToast(if (next) "Screen Rotation Locked" else "Auto-Rotate Unlocked")
+        return next
+    }
+
+    fun setRotationLocked(locked: Boolean) {
+        _uiState.update { it.copy(isRotationLocked = locked) }
     }
 
     fun toggleQuickRowExpanded() {
@@ -2238,36 +2487,42 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun readSystemVolumeFraction(): Float {
-        val am = audioManager ?: return (_uiState.value.volumePercent / 100f).coerceIn(0f, 1f)
+        val currentPct = _uiState.value.volumePercent
+        val am = audioManager ?: return (currentPct / 100f).coerceIn(0f, 2f)
         val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        if (curVol >= maxVol && currentPct > 100) {
+            return (currentPct / 100f).coerceIn(1f, 2f)
+        }
         return (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
     }
 
     fun setSystemVolumeFraction(fraction: Float) {
-        val clamped = fraction.coerceIn(0f, 1f)
+        val clamped = fraction.coerceIn(0f, 2f)
+        val hardwareFraction = clamped.coerceIn(0f, 1f)
         val am = audioManager
         if (am != null) {
             val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val targetStreamVol = (clamped * maxVol).roundToInt().coerceIn(0, maxVol)
+            val targetStreamVol = (hardwareFraction * maxVol).roundToInt().coerceIn(0, maxVol)
             runCatching {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
             }
         }
-        val percent = (clamped * 100f).roundToInt().coerceIn(0, 100)
-        exoPlayer.volume = if (percent == 0) 0f else 1.0f
-        if (_uiState.value.volumePercent != percent) {
-            _uiState.update {
-                it.copy(
-                    volumePercent = percent,
-                    previousVolumeBeforeMute = if (percent > 0) percent else it.previousVolumeBeforeMute
-                )
-            }
+        val percent = (clamped * 100f).roundToInt().coerceIn(0, 200)
+        boostAudioProcessor.setVolumePercent(percent)
+        val muteForShorts = _uiState.value.isShortsActive && _uiState.value.shortsAudioMuted
+        exoPlayer.volume = if (percent == 0 || muteForShorts) 0f else 1.0f
+        _uiState.update {
+            it.copy(
+                volumePercent = percent,
+                isHeadphoneMode = percent > 100,
+                previousVolumeBeforeMute = if (percent > 0) percent else it.previousVolumeBeforeMute
+            )
         }
     }
 
     fun setVolume(percent: Int) {
-        setSystemVolumeFraction(percent.coerceIn(0, 100) / 100f)
+        setSystemVolumeFraction(percent.coerceIn(0, 200) / 100f)
     }
 
     fun toggleFavorite(videoId: String?) {

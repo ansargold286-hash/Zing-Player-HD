@@ -89,11 +89,13 @@ import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
+import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
 import com.example.ui.components.VideoThumbnailView
 import com.example.ui.theme.CardDark
 import com.example.ui.theme.CardSlate
 import com.example.ui.theme.CyanAccent
+import com.example.ui.theme.GoldHdLight
 import com.example.ui.theme.IndigoCore
 import com.example.ui.theme.IndigoDeep
 import com.example.ui.theme.ObsidianBase
@@ -103,6 +105,7 @@ import com.example.ui.theme.TextWhite
 import com.example.ui.theme.VioletBright
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -125,8 +128,15 @@ fun ShortsPlayerScreen(
     onCancelDeleteShort: () -> Unit,
     onSystemDeleteResult: (Boolean) -> Unit = {},
     onCycleSpeed: () -> Unit,
+    onToggleVolumeBoost: () -> Unit = {},
+    onSetVolume: (Int) -> Unit = {},
     onShowToast: (String) -> Unit
 ) {
+    KeepScreenAwakeEffect(
+        keepAwake = uiState.isPlaying ||
+            (uiState.isPlayWhenReady && !uiState.isPreviewFallbackMode && uiState.playbackErrorMessage == null)
+    )
+
     val context = LocalContext.current
     val shortVideos = uiState.shortVideos
     var showShortsSettings by remember { mutableStateOf(false) }
@@ -441,6 +451,27 @@ fun ShortsPlayerScreen(
             }
         }
 
+        if (uiState.volumePercent > 100) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 58.dp, end = 14.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xB8090C1C))
+                    .border(1.dp, GoldHdLight.copy(alpha = 0.78f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("shorts_boost_indicator")
+            ) {
+                Text(
+                    text = "${uiState.volumePercent}% BOOST",
+                    color = GoldHdLight,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+
         // Delete Short Confirmation Popup ("Cancel" / "OK")
         val deleteCandidate = uiState.shortsDeleteConfirmVideo
         if (deleteCandidate != null) {
@@ -463,7 +494,9 @@ fun ShortsPlayerScreen(
                 onDismiss = { showShortsSettings = false },
                 onToggleAutoScroll = onToggleAutoScroll,
                 onToggleAudio = onToggleAudio,
-                onCycleSpeed = onCycleSpeed
+                onCycleSpeed = onCycleSpeed,
+                onToggleVolumeBoost = onToggleVolumeBoost,
+                onSetVolume = onSetVolume
             )
         }
 
@@ -701,7 +734,9 @@ private fun ShortsSettingsSheet(
     onDismiss: () -> Unit,
     onToggleAutoScroll: () -> Unit,
     onToggleAudio: () -> Unit,
-    onCycleSpeed: () -> Unit
+    onCycleSpeed: () -> Unit,
+    onToggleVolumeBoost: () -> Unit,
+    onSetVolume: (Int) -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -760,6 +795,50 @@ private fun ShortsSettingsSheet(
                 checked = !uiState.shortsAudioMuted,
                 onClick = onToggleAudio
             )
+            ShortsSettingToggleRow(
+                title = "200% Volume Boost",
+                subtitle = "Extra audio gain (${uiState.volumePercent}%)",
+                checked = uiState.volumePercent > 100,
+                testTag = "shorts_volume_boost_toggle",
+                onClick = onToggleVolumeBoost
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardSlate)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Volume & Boost", color = TextWhite, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                    Text(
+                        text = if (uiState.volumePercent > 100) "${uiState.volumePercent}% BOOST" else "${uiState.volumePercent}%",
+                        color = if (uiState.volumePercent > 100) GoldHdLight else CyanAccent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                }
+                Slider(
+                    value = uiState.volumePercent.toFloat().coerceIn(0f, 200f),
+                    onValueChange = { onSetVolume(it.roundToInt()) },
+                    valueRange = 0f..200f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = if (uiState.volumePercent > 100) GoldHdLight else CyanAccent,
+                        activeTrackColor = if (uiState.volumePercent > 100) GoldHdLight else CyanAccent,
+                        inactiveTrackColor = Color(0x55FFFFFF)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .testTag("shorts_volume_slider")
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -783,11 +862,13 @@ private fun ShortsSettingToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    testTag: String? = null,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clip(RoundedCornerShape(12.dp))
             .background(CardSlate)
             .clickable(onClick = onClick)

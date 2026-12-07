@@ -1,9 +1,13 @@
 package com.example
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
+import android.view.WindowManager
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -20,6 +24,7 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.CapturedYouTubeStream
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.data.VideoDownloadManager
@@ -30,6 +35,7 @@ import com.example.model.formatDurationClock
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.ZingUiState
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
@@ -478,6 +484,8 @@ class ExampleRobolectricTest {
                         onConfirmDeleteShort = viewModel::confirmDeleteShortVideo,
                         onCancelDeleteShort = viewModel::cancelDeleteShortVideo,
                         onCycleSpeed = viewModel::cycleSpeed,
+                        onToggleVolumeBoost = viewModel::toggleHeadphoneMode,
+                        onSetVolume = viewModel::setVolume,
                         onShowToast = viewModel::showToast
                     )
                 }
@@ -498,7 +506,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("shorts_btn_speed").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_progress_bar").assertIsDisplayed()
 
-            // Audio mute toggle, Speed cycle, Settings overlay
+            // Audio mute toggle, Speed cycle, Settings overlay + 200% Volume Boost toggle
             composeTestRule.onNodeWithTag("shorts_btn_audio").performClick()
             assertTrue(viewModel.uiState.value.shortsAudioMuted)
             composeTestRule.onNodeWithTag("shorts_btn_speed").performClick()
@@ -507,6 +515,12 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("shorts_settings_button").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("shorts_settings_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("shorts_volume_boost_toggle").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(200, viewModel.uiState.value.volumePercent)
+            composeTestRule.onNodeWithTag("shorts_volume_boost_toggle").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(100, viewModel.uiState.value.volumePercent)
             composeTestRule.onNodeWithTag("shorts_settings_close_button").performClick()
             composeTestRule.waitForIdle()
 
@@ -723,17 +737,29 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `in-app YouTube shows floating Download on playing video and starts selected quality download`() {
+    fun `in-app YouTube shows floating Download on playing video targets dedicated folder and keeps screen awake`() {
         var capturedUrl: String? = null
         var capturedQuality: String? = null
+        var capturedStreams: List<CapturedYouTubeStream>? = null
+        var hostActivity: Activity? = null
+
+        fun findAct(ctx: Context): Activity? = when (ctx) {
+            is Activity -> ctx
+            is ContextWrapper -> findAct(ctx.baseContext)
+            else -> null
+        }
+
         composeTestRule.setContent {
+            val ctx = LocalContext.current
+            hostActivity = findAct(ctx)
             ZingPlayerTheme {
                 YouTubeBrowserScreen(
                     uiState = ZingUiState(),
                     onClose = {},
-                    onStartVideoDownload = { url, q ->
+                    onStartYouTubeDownload = { url, q, _, _, streams ->
                         capturedUrl = url
                         capturedQuality = q
+                        capturedStreams = streams
                     },
                     initialPageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
                     initialVideoPlaying = true
@@ -742,17 +768,229 @@ class ExampleRobolectricTest {
         }
         composeTestRule.waitForIdle()
 
+        val flagsWhilePlaying = hostActivity?.window?.attributes?.flags ?: 0
+        assertTrue(
+            "Expected FLAG_KEEP_SCREEN_ON while in-app YouTube video plays",
+            (flagsWhilePlaying and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        )
+
         composeTestRule.onNodeWithTag("youtube_browser_root").assertIsDisplayed()
         composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("youtube_quality_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Saves directly to Movies / Zinc Player HD YouTube Video").assertIsDisplayed()
         composeTestRule.onNodeWithTag("yt_quality_1080p").performClick()
         composeTestRule.onNodeWithTag("yt_confirm_download_button").performClick()
         composeTestRule.waitForIdle()
 
         assertEquals("https://m.youtube.com/watch?v=dQw4w9WgXcQ", capturedUrl)
         assertEquals("1080p", capturedQuality)
+        assertNotNull(capturedStreams)
+    }
+
+    @Test
+    fun `completed downloads display Play Now and Open Folder buttons in YouTube and Downloader dialogs`() {
+        var ytPlayNowClicked = false
+        var ytOpenFolderClicked = false
+
+        composeTestRule.setContent {
+            ZingPlayerTheme {
+                YouTubeBrowserScreen(
+                    uiState = ZingUiState(
+                        lastDownloadedTitle = "Sample_YT_Clip_720p.mp4",
+                        lastDownloadedFolderName = VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME,
+                        lastDownloadedMediaUri = "content://media/external/video/media/991",
+                        lastDownloadedSizeBytes = 15L * 1024L * 1024L
+                    ),
+                    onClose = {},
+                    onPlayLastDownloaded = { ytPlayNowClicked = true },
+                    onOpenLastDownloadedFolder = { ytOpenFolderClicked = true },
+                    initialPageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+                    initialVideoPlaying = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_floating_download_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("yt_download_completed_panel").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("yt_play_now_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(ytPlayNowClicked)
+
+        composeTestRule.onNodeWithTag("youtube_floating_download_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("yt_open_folder_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(ytOpenFolderClicked)
+    }
+
+    @Test
+    fun `top 3-dot Trash Recovery menu opens deleted videos screen and downloader rejects YouTube URLs`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            // Top 3-dot Trash / Recovery opens deleted_videos_screen
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("deleted_videos_screen").assertIsDisplayed()
+            assertTrue(viewModel.uiState.value.showDeletedVideosScreen)
+            viewModel.closeDeletedVideosScreen()
+            composeTestRule.waitForIdle()
+
+            // ViewModel 200% volume boost controls
+            viewModel.setVolume(200)
+            assertEquals(200, viewModel.uiState.value.volumePercent)
+            assertTrue(viewModel.uiState.value.isHeadphoneMode)
+
+            viewModel.toggleHeadphoneMode()
+            assertEquals(100, viewModel.uiState.value.volumePercent)
+            assertFalse(viewModel.uiState.value.isHeadphoneMode)
+
+            viewModel.setSystemVolumeFraction(1.75f)
+            assertEquals(175, viewModel.uiState.value.volumePercent)
+
+            // Top Video Downloader rejects YouTube links & routes user to dedicated YouTube folder flow
+            viewModel.startVideoDownload("https://m.youtube.com/watch?v=dQw4w9WgXcQ", "720p")
+            val deadlineNs = System.nanoTime() + 4_000_000_000L
+            while (System.nanoTime() < deadlineNs) {
+                composeTestRule.waitForIdle()
+                if (viewModel.uiState.value.downloaderErrorMessage != null) break
+                composeTestRule.mainClock.advanceTimeBy(50L)
+            }
+            val err = viewModel.uiState.value.downloaderErrorMessage
+            assertNotNull(err)
+            assertTrue(err!!.contains("Zinc Player HD YouTube Video"))
+        } finally {
+            viewModel.disposeForTest()
+        }
+    }
+
+    @Test
+    fun `player screen keeps screen awake while playing applies 200 percent boost and clears wake lock on pause`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        var hostActivity: Activity? = null
+
+        fun findAct(ctx: Context): Activity? = when (ctx) {
+            is Activity -> ctx
+            is ContextWrapper -> findAct(ctx.baseContext)
+            else -> null
+        }
+
+        try {
+            val movie = sampleVideos().last()
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openVideo(movie)
+
+            composeTestRule.setContent {
+                val ctx = LocalContext.current
+                hostActivity = findAct(ctx)
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    PlayerScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        playbackProgressFlow = viewModel.playbackProgress,
+                        onBack = viewModel::closeVideo,
+                        onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                        onAppForegrounded = viewModel::onPlayerForegrounded,
+                        onToggleControlsVisibility = viewModel::toggleControlsVisibility,
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onStepVideo = viewModel::stepVideo,
+                        onSeekStart = viewModel::onSeekStarted,
+                        onSeekPreview = viewModel::onSeekPreview,
+                        onSeekFinish = viewModel::onSeekFinished,
+                        onSeekBySeconds = viewModel::seekBySeconds,
+                        onToggleLock = viewModel::toggleLock,
+                        onCycleBrightness = viewModel::cycleBrightness,
+                        onBrightnessPercentChanged = viewModel::setBrightnessPercent,
+                        onToggleSubtitles = viewModel::toggleSubtitles,
+                        onCycleSpeed = viewModel::cycleSpeed,
+                        onLongPressSpeedBoost = viewModel::setTemporarySpeedBoost,
+                        onCaptureFrame = { },
+                        onToggleHeadphoneMode = viewModel::toggleHeadphoneMode,
+                        onToggleAudioOnlyMode = viewModel::toggleAudioOnlyMode,
+                        onToggleBackgroundPlay = viewModel::toggleBackgroundPlay,
+                        onToggleRotationLock = viewModel::toggleRotationLock,
+                        onCycleRepeatMode = viewModel::cycleRepeatMode,
+                        onToggleQuickRowExpanded = viewModel::toggleQuickRowExpanded,
+                        onCycleAspectMode = viewModel::cycleAspectMode,
+                        onVolumeChange = viewModel::setVolume,
+                        onReadSystemVolumeFraction = viewModel::readSystemVolumeFraction,
+                        onSetSystemVolumeFraction = viewModel::setSystemVolumeFraction,
+                        onToggleFavorite = { viewModel.toggleFavorite(movie.id) },
+                        onRetryStream = { },
+                        onShowToast = viewModel::showToast
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // On Robolectric synthetic content:// URI enters preview fallback mode cleanly; toggle play to verify active playback wake-lock
+            if (viewModel.uiState.value.isPreviewFallbackMode && !viewModel.uiState.value.isPlaying) {
+                viewModel.togglePlayPause()
+                composeTestRule.waitForIdle()
+            }
+            val playingState = viewModel.uiState.value
+            assertTrue(
+                playingState.isPlaying ||
+                    (playingState.isPlayWhenReady && !playingState.isPreviewFallbackMode && playingState.playbackErrorMessage == null)
+            )
+            val playingFlags = hostActivity?.window?.attributes?.flags ?: 0
+            assertTrue(
+                "Expected FLAG_KEEP_SCREEN_ON during active video playback",
+                (playingFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+            )
+
+            // Open 3-dot player menu -> Volume Boost -> select 200% Max & verify boost indicator badge
+            composeTestRule.onNodeWithTag("player_more_menu").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_volume_boost").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("volume_boost_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("volume_preset_200").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(200, viewModel.uiState.value.volumePercent)
+            composeTestRule.onNodeWithTag("volume_boost_close_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("player_boost_indicator").assertIsDisplayed()
+            composeTestRule.onNodeWithText("200% BOOST").assertIsDisplayed()
+
+            // Toggle Screen Rotation Lock & quick_expand in quick-action row
+            composeTestRule.onNodeWithTag("quick_rotation_lock").performScrollTo().assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.isRotationLocked)
+
+            composeTestRule.onNodeWithTag("quick_expand").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("quick_volume_boost").performScrollTo().assertIsDisplayed()
+
+            // Toggle Background / PiP Play from 3-dot menu
+            composeTestRule.onNodeWithTag("player_more_menu").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_background_play").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.isBackgroundPlayEnabled)
+
+            // Pausing playback clears FLAG_KEEP_SCREEN_ON cleanly
+            viewModel.togglePlayPause()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.isPlayWhenReady)
+            assertFalse(viewModel.uiState.value.isPlaying)
+            val pausedFlags = hostActivity?.window?.attributes?.flags ?: 0
+            assertEquals(0, pausedFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } finally {
+            viewModel.disposeForTest()
+        }
     }
 
     @Test

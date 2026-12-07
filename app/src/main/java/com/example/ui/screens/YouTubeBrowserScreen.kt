@@ -13,6 +13,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -86,8 +87,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.example.data.CapturedYouTubeStream
 import com.example.data.VideoDownloadManager
 import com.example.ui.ZingUiState
+import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
 import com.example.ui.theme.CardDark
 import com.example.ui.theme.CardSlate
@@ -107,6 +110,25 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
     (function() {
         if (!window.__zingYtBridgeInstalled) {
             window.__zingYtBridgeInstalled = true;
+            window.__zingLastPlayerKey = '';
+            window.__zingCapturePlayerJson = function(forceReport) {
+                try {
+                    if (!window.ZingYouTubeBridge || !window.ZingYouTubeBridge.onPlayerResponseJson) return;
+                    var href = window.location.href || '';
+                    var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    var pr = (mp && typeof mp.getPlayerResponse === 'function') ? mp.getPlayerResponse() : null;
+                    if (!pr && window.ytInitialPlayerResponse) {
+                        pr = window.ytInitialPlayerResponse;
+                    }
+                    if (pr && pr.streamingData) {
+                        var vid = (pr.videoDetails && pr.videoDetails.videoId) ? pr.videoDetails.videoId : href;
+                        if (forceReport || window.__zingLastPlayerKey !== vid) {
+                            window.__zingLastPlayerKey = vid;
+                            window.ZingYouTubeBridge.onPlayerResponseJson(href, JSON.stringify(pr));
+                        }
+                    }
+                } catch (e) {}
+            };
             window.__zingReportState = function() {
                 try {
                     var href = window.location.href || '';
@@ -123,6 +145,7 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
                     if (window.ZingYouTubeBridge) {
                         window.ZingYouTubeBridge.onPlayerStateChanged(href, title, playing);
                     }
+                    window.__zingCapturePlayerJson(false);
                 } catch (e) {}
             };
             var events = ['play', 'playing', 'pause', 'ended', 'loadeddata', 'timeupdate'];
@@ -142,7 +165,16 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
 fun YouTubeBrowserScreen(
     uiState: ZingUiState,
     onClose: () -> Unit,
-    onStartVideoDownload: (String, String) -> Unit,
+    onStartYouTubeDownload: (
+        url: String,
+        quality: String,
+        titleHint: String?,
+        capturedPlayerJson: String?,
+        capturedStreams: List<CapturedYouTubeStream>
+    ) -> Unit = { _, _, _, _, _ -> },
+    onStartVideoDownload: ((String, String) -> Unit)? = null,
+    onPlayLastDownloaded: () -> Unit = {},
+    onOpenLastDownloadedFolder: () -> Unit = {},
     initialPageUrl: String = YOUTUBE_MOBILE_URL,
     initialVideoPlaying: Boolean = false
 ) {
@@ -154,6 +186,16 @@ fun YouTubeBrowserScreen(
     var showQualityDialog by remember { mutableStateOf(false) }
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    val capturedPlayerJsonByVideoId = remember {
+        java.util.Collections.synchronizedMap(LinkedHashMap<String, String>())
+    }
+    val capturedStreamsByVideoId = remember {
+        java.util.Collections.synchronizedMap(LinkedHashMap<String, MutableList<CapturedYouTubeStream>>())
+    }
+    var latestCapturedJson by remember { mutableStateOf<String?>(null) }
+
+    KeepScreenAwakeEffect(keepAwake = isVideoPlaying)
 
     val webViewHolder = remember { arrayOfNulls<WebView>(1) }
 
@@ -204,6 +246,16 @@ fun YouTubeBrowserScreen(
                     }
                     isVideoPlaying = playing
                 }
+            }
+
+            @JavascriptInterface
+            fun onPlayerResponseJson(url: String, json: String) {
+                if (json.isBlank()) return
+                val vid = VideoDownloadManager.extractYouTubeVideoId(url) ?: "active"
+                synchronized(capturedPlayerJsonByVideoId) {
+                    capturedPlayerJsonByVideoId[vid] = json
+                }
+                latestCapturedJson = json
             }
         }
     }
@@ -407,6 +459,25 @@ fun YouTubeBrowserScreen(
                                     view?.evaluateJavascript(YOUTUBE_VIDEO_STATE_OBSERVER_JS, null)
                                 }
 
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val reqUrl = request?.url?.toString()
+                                    if (!reqUrl.isNullOrBlank()) {
+                                        VideoDownloadManager.normalizeCapturedPlaybackUrl(reqUrl)?.let { stream ->
+                                            val key = VideoDownloadManager.extractYouTubeVideoId(currentUrl) ?: "active"
+                                            synchronized(capturedStreamsByVideoId) {
+                                                val list = capturedStreamsByVideoId.getOrPut(key) { mutableListOf() }
+                                                list.removeAll { it.itag > 0 && it.itag == stream.itag }
+                                                list.add(stream)
+                                                if (list.size > 24) list.removeAt(0)
+                                            }
+                                        }
+                                    }
+                                    return null
+                                }
+
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?,
                                     request: WebResourceRequest?
@@ -481,7 +552,13 @@ fun YouTubeBrowserScreen(
                                 )
                             )
                             .border(1.2.dp, CyanAccent.copy(alpha = 0.85f), RoundedCornerShape(24.dp))
-                            .clickable { showQualityDialog = true }
+                            .clickable {
+                                webViewHolder[0]?.evaluateJavascript(
+                                    "if (window.__zingCapturePlayerJson) window.__zingCapturePlayerJson(true);",
+                                    null
+                                )
+                                showQualityDialog = true
+                            }
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                             .testTag("youtube_floating_download_button"),
                         verticalAlignment = Alignment.CenterVertically,
@@ -521,9 +598,41 @@ fun YouTubeBrowserScreen(
                 statusMessage = uiState.downloaderStatusMessage,
                 errorMessage = uiState.downloaderErrorMessage,
                 onStartDownload = { quality ->
-                    onStartVideoDownload(currentUrl, quality)
+                    val vid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
+                    val playerJson = synchronized(capturedPlayerJsonByVideoId) {
+                        vid?.let { capturedPlayerJsonByVideoId[it] } ?: latestCapturedJson
+                    }
+                    val streams = synchronized(capturedStreamsByVideoId) {
+                        val keyList = vid?.let { capturedStreamsByVideoId[it] }
+                            ?: capturedStreamsByVideoId["active"]
+                            ?: emptyList()
+                        keyList.toList()
+                    }
+                    if (onStartVideoDownload != null) {
+                        onStartVideoDownload(currentUrl, quality)
+                    } else {
+                        onStartYouTubeDownload(
+                            currentUrl,
+                            quality,
+                            currentTitle.takeIf { it.isNotBlank() && it != "YouTube" },
+                            playerJson,
+                            streams
+                        )
+                    }
                 },
-                onClose = { showQualityDialog = false }
+                onClose = { showQualityDialog = false },
+                lastDownloadedTitle = uiState.lastDownloadedTitle,
+                lastDownloadedFolderName = uiState.lastDownloadedFolderName,
+                lastDownloadedMediaUri = uiState.lastDownloadedMediaUri,
+                lastDownloadedSizeBytes = uiState.lastDownloadedSizeBytes,
+                onPlayNow = {
+                    showQualityDialog = false
+                    onPlayLastDownloaded()
+                },
+                onOpenFolder = {
+                    showQualityDialog = false
+                    onOpenLastDownloadedFolder()
+                }
             )
         }
 
@@ -544,7 +653,13 @@ private fun YouTubeQualityDownloadDialog(
     progress: Int?,
     statusMessage: String?,
     errorMessage: String?,
+    lastDownloadedTitle: String? = null,
+    lastDownloadedFolderName: String? = null,
+    lastDownloadedMediaUri: String? = null,
+    lastDownloadedSizeBytes: Long = 0L,
     onStartDownload: (String) -> Unit,
+    onPlayNow: () -> Unit = {},
+    onOpenFolder: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -649,7 +764,7 @@ private fun YouTubeQualityDownloadDialog(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Saves directly to Movies / Zing Player HD",
+                    text = "Saves directly to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}",
                     color = CyanAccent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
@@ -732,6 +847,68 @@ private fun YouTubeQualityDownloadDialog(
                     fontSize = 12.sp,
                     modifier = Modifier.testTag("yt_dialog_error_text")
                 )
+            }
+
+            if (progress == null && !lastDownloadedMediaUri.isNullOrBlank()) {
+                val sizeLabel = lastDownloadedSizeBytes.takeIf { it > 0L }?.let {
+                    " • ${VideoDownloadManager.formatBytes(it)}"
+                }.orEmpty()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF17213B))
+                        .border(1.dp, CyanAccent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                        .testTag("yt_download_completed_panel"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${lastDownloadedTitle ?: "Download Complete"}$sizeLabel",
+                        color = TextWhite,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Saved in Movies / ${lastDownloadedFolderName ?: VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}",
+                        color = CyanAccent,
+                        fontSize = 11.5.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                                .clickable(onClick = onPlayNow)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .testTag("yt_play_now_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Play Now", color = TextWhite, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CardDark)
+                                .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                .clickable(onClick = onOpenFolder)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .testTag("yt_open_folder_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Open Folder", color = CyanAccent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
 
             Row(
