@@ -55,7 +55,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
@@ -117,6 +117,7 @@ import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
 import com.example.model.VideoItem
 import com.example.model.formatDurationClock
+import com.example.ui.ActiveDownloadItem
 import com.example.ui.FolderGroup
 import com.example.ui.UpdateDownloadState
 import com.example.ui.ZingUiState
@@ -171,6 +172,9 @@ fun HomeScreen(
     onOpenYouTube: () -> Unit = {},
     onOpenDownloader: () -> Unit,
     onCloseDownloader: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
+    onCloseDownloads: () -> Unit = {},
+    onCancelDownload: (String) -> Unit = {},
     onStartVideoDownload: (String, String) -> Unit,
     onPlayLastDownloaded: () -> Unit = {},
     onOpenLastDownloadedFolder: () -> Unit = {},
@@ -231,6 +235,7 @@ fun HomeScreen(
     BackHandler(
         enabled = uiState.resumePromptVideo != null ||
             uiState.showDeleteSelectedDialog ||
+            uiState.showDownloadsDialog ||
             uiState.showDownloaderDialog ||
             uiState.showSettingsDialog ||
             uiState.showDeletedVideosScreen ||
@@ -243,6 +248,7 @@ fun HomeScreen(
         when {
             uiState.resumePromptVideo != null -> onDismissResumePrompt()
             uiState.showDeleteSelectedDialog -> onCancelDeleteSelected()
+            uiState.showDownloadsDialog -> onCloseDownloads()
             uiState.showDownloaderDialog -> onCloseDownloader()
             uiState.showSettingsDialog -> onCloseSettings()
             uiState.showDeletedVideosScreen -> {
@@ -319,11 +325,13 @@ fun HomeScreen(
             HomeTopBar(
                 selectedCount = uiState.selectedVideoIds.size,
                 deletedCount = uiState.deletedVideos.size,
+                activeDownloadsCount = uiState.activeDownloads.size,
                 onClearSelection = onClearVideoSelection,
                 onRequestDeleteSelected = onRequestDeleteSelected,
                 onToggleSearch = onToggleSearch,
                 onRefreshVideos = onRefreshVideos,
                 onOpenYouTube = onOpenYouTube,
+                onOpenDownloads = onOpenDownloads,
                 onOpenDownloader = onOpenDownloader,
                 onOpenDeletedVideos = onOpenDeletedVideos,
                 onOpenSettings = onOpenSettings,
@@ -508,7 +516,21 @@ fun HomeScreen(
             )
         }
 
-        // Top 3-dot "Video Downloader" modal
+        // Active Downloads manager modal (accessible via top three-line menu)
+        AnimatedVisibility(
+            visible = uiState.showDownloadsDialog,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            DownloadsManagerOverlay(
+                activeDownloads = uiState.activeDownloads,
+                onCancelDownload = onCancelDownload,
+                onClose = onCloseDownloads
+            )
+        }
+
+        // Top 3-line "Video Downloader" modal
         AnimatedVisibility(
             visible = uiState.showDownloaderDialog,
             enter = fadeIn(),
@@ -782,11 +804,13 @@ private fun AppUpdatePopupCard(
 private fun HomeTopBar(
     selectedCount: Int,
     deletedCount: Int,
+    activeDownloadsCount: Int,
     onClearSelection: () -> Unit,
     onRequestDeleteSelected: () -> Unit,
     onToggleSearch: () -> Unit,
     onRefreshVideos: () -> Unit,
     onOpenYouTube: () -> Unit,
+    onOpenDownloads: () -> Unit,
     onOpenDownloader: () -> Unit,
     onOpenDeletedVideos: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -851,7 +875,7 @@ private fun HomeTopBar(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Delete,
-                        contentDescription = "Delete selected videos",
+                        contentDescription = "Move selected videos to Trash",
                         tint = Color(0xFFFCA5A5)
                     )
                 }
@@ -874,7 +898,7 @@ private fun HomeTopBar(
                     modifier = Modifier.testTag("home_menu_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.MoreVert,
+                        imageVector = Icons.Filled.Menu,
                         contentDescription = stringResource(R.string.cd_menu),
                         tint = TextWhite
                     )
@@ -904,8 +928,24 @@ private fun HomeTopBar(
                             modifier = Modifier.testTag("menu_youtube")
                         )
                         DropdownMenuItem(
-                            text = { Text("Video Downloader", color = TextWhite) },
+                            text = {
+                                val label = if (activeDownloadsCount > 0) {
+                                    "Downloads ($activeDownloadsCount)"
+                                } else {
+                                    "Downloads"
+                                }
+                                Text(label, color = TextWhite)
+                            },
                             leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null, tint = CyanAccent) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenDownloads()
+                            },
+                            modifier = Modifier.testTag("menu_downloads")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Video Downloader", color = TextWhite) },
+                            leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null, tint = VioletBright) },
                             onClick = {
                                 menuExpanded = false
                                 onOpenDownloader()
@@ -2156,6 +2196,17 @@ private fun DeletedVideosOverlay(
                     )
                 }
             }
+            if (uiState.deletedVideos.isNotEmpty()) {
+                Text(
+                    text = "Files remain on device until cleared with Remove Video or Clear Data.",
+                    color = TextDim,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier
+                        .widthIn(max = 900.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                )
+            }
         }
 
         AnimatedVisibility(visible = uiState.isDeletedSearchOpen) {
@@ -2283,9 +2334,9 @@ private fun HomeDeleteConfirmDialog(
             }
             Text(
                 text = if (count == 1) {
-                    "Permanently delete 1 selected video from device storage?"
+                    "Move 1 selected video to Trash / Recovery? It stays recoverable until cleared from Trash."
                 } else {
-                    "Permanently delete $count selected videos from device storage?"
+                    "Move $count selected videos to Trash / Recovery? They stay recoverable until cleared from Trash."
                 },
                 color = TextSlate,
                 fontSize = 13.sp,
@@ -2731,3 +2782,210 @@ private fun ResumePlaybackDialog(
         }
     }
 }
+
+@Composable
+fun DownloadsManagerOverlay(
+    activeDownloads: List<ActiveDownloadItem>,
+    onCancelDownload: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("downloads_screen"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color(0xB805060D))
+                .clickable(onClick = onClose)
+        )
+        Column(
+            modifier = Modifier
+                .padding(14.dp)
+                .widthIn(max = 440.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xFF12152B))
+                .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Download,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = if (activeDownloads.isNotEmpty()) {
+                                "Downloads (${activeDownloads.size} active)"
+                            } else {
+                                "Downloads"
+                            },
+                            color = TextWhite,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Completed downloads save directly to your device folder",
+                            color = TextSlate,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("downloads_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close Downloads",
+                        tint = TextWhite
+                    )
+                }
+            }
+
+            if (activeDownloads.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(CardDark)
+                        .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 16.dp, vertical = 18.dp)
+                        .testTag("downloads_empty_state"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "No Active Downloads",
+                        color = TextWhite,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Any ongoing YouTube or Video Downloader transfer appears here and clears automatically once saved.",
+                        color = TextSlate,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .testTag("downloads_active_list"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(
+                        items = activeDownloads,
+                        key = { it.id }
+                    ) { item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CardDark)
+                                .border(1.dp, IndigoCore.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                .padding(12.dp)
+                                .testTag("active_download_item_${item.id}"),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.title,
+                                    color = TextWhite,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(IndigoDeep)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = item.qualityLabel,
+                                        color = CyanAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Movies / ${item.targetFolderName}",
+                                color = TextDim,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LinearProgressIndicator(
+                                progress = { (item.percent / 100f).coerceIn(0f, 1f) },
+                                color = CyanAccent,
+                                trackColor = Color(0x33FFFFFF),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.statusText,
+                                    color = CyanAccent,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0x2AEF4444))
+                                        .border(1.dp, Color(0x66FCA5A5), RoundedCornerShape(8.dp))
+                                        .clickable { onCancelDownload(item.id) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        .testTag("download_cancel_${item.id}")
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        color = Color(0xFFFCA5A5),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

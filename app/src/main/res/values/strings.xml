@@ -36,10 +36,11 @@
     <string name="clear_data">Clear Data</string>
     <string name="recovery">Recovery</string>
     <string name="remove_video">Remove Video</string>
-    <string name="delete_short_title">Delete Video?</string>
-    <string name="delete_short_message">Permanently delete this video from your device storage?</string>
-    <string name="delete_videos_title">Delete Selected Videos?</string>
+    <string name="delete_short_title">Move to Trash?</string>
+    <string name="delete_short_message">Move this video to Trash / Recovery? Device storage is cleared only when you remove or clear Trash.</string>
+    <string name="delete_videos_title">Move to Trash?</string>
     <string name="menu_youtube">YouTube</string>
+    <string name="menu_downloads">Downloads</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
 </resources>

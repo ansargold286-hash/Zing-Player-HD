@@ -47,6 +47,7 @@ import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.data.VideoDownloadManager
 import com.example.data.VideoDownloadOutcome
+import com.example.data.YouTubeQualityOption
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
@@ -97,6 +98,20 @@ data class PendingSystemDeleteRequest(
 )
 
 @Immutable
+data class ActiveDownloadItem(
+    val id: String,
+    val title: String,
+    val url: String,
+    val qualityLabel: String,
+    val targetFolderName: String,
+    val percent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val speedBytesPerSec: Long = 0L,
+    val statusText: String = "Starting..."
+)
+
+@Immutable
 data class ZingUiState(
     val videos: List<VideoItem> = emptyList(),
     val filteredVideos: List<VideoItem> = emptyList(),
@@ -109,11 +124,19 @@ data class ZingUiState(
     val selectedHomeCategory: HomeVideoCategory? = null,
     val showSettingsDialog: Boolean = false,
     val showDownloaderDialog: Boolean = false,
+    val showDownloadsDialog: Boolean = false,
     val downloaderPrefillUrl: String? = null,
     val youtubeInitialUrl: String = "https://m.youtube.com",
     val downloaderProgress: Int? = null,
     val downloaderStatusMessage: String? = null,
     val downloaderErrorMessage: String? = null,
+    val activeDownloads: List<ActiveDownloadItem> = emptyList(),
+    val youtubeInspectedQualities: List<YouTubeQualityOption> = emptyList(),
+    val isInspectingYoutubeQualities: Boolean = false,
+    val youtubeQualitiesInspectError: String? = null,
+    val youtubeInspectedPlayerJson: String? = null,
+    val youtubeInspectedVideoId: String? = null,
+    val youtubeInspectedTitle: String? = null,
     val lastDownloadedTitle: String? = null,
     val lastDownloadedFolderName: String? = null,
     val lastDownloadedMediaUri: String? = null,
@@ -225,7 +248,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var scanJob: Job? = null
     private var filterJob: Job? = null
     private var seekDebounceJob: Job? = null
-    private var downloadJob: Job? = null
+    private var inspectQualitiesJob: Job? = null
+    private val activeDownloadJobs = LinkedHashMap<String, Job>()
+    private val activeDownloadKeysById = LinkedHashMap<String, String>()
+    private var lastDialogDownloadId: String? = null
 
     private var isScrubbing: Boolean = false
     private var pendingSeekTargetMs: Long? = null
@@ -1170,6 +1196,102 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun openDownloadsDialog() {
+        _uiState.update { it.copy(showDownloadsDialog = true) }
+    }
+
+    fun closeDownloadsDialog() {
+        _uiState.update { it.copy(showDownloadsDialog = false) }
+    }
+
+    fun cancelActiveDownload(downloadId: String) {
+        activeDownloadJobs[downloadId]?.cancel()
+        removeActiveDownload(downloadId)
+        if (lastDialogDownloadId == downloadId) {
+            _uiState.update {
+                it.copy(
+                    downloaderProgress = null,
+                    downloaderStatusMessage = null,
+                    downloaderErrorMessage = null
+                )
+            }
+        }
+        showToast("Download cancelled")
+    }
+
+    fun inspectYouTubeQualities(
+        url: String,
+        titleHint: String? = null,
+        capturedPlayerJson: String? = null,
+        capturedStreams: List<CapturedYouTubeStream> = emptyList(),
+        forceRefresh: Boolean = false
+    ) {
+        val normalizedUrl = VideoDownloadManager.extractFirstUrl(url)
+            ?.let { VideoDownloadManager.normalizeYouTubeUrl(it) }
+            .orEmpty()
+        val videoId = VideoDownloadManager.extractYouTubeVideoId(normalizedUrl)
+        val state = _uiState.value
+        if (!forceRefresh &&
+            !videoId.isNullOrBlank() &&
+            state.youtubeInspectedVideoId == videoId &&
+            state.youtubeInspectedQualities.isNotEmpty()
+        ) {
+            _uiState.update {
+                it.copy(
+                    isInspectingYoutubeQualities = false,
+                    youtubeQualitiesInspectError = null,
+                    youtubeInspectedTitle = titleHint?.takeIf { t -> t.isNotBlank() } ?: it.youtubeInspectedTitle
+                )
+            }
+            return
+        }
+
+        inspectQualitiesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isInspectingYoutubeQualities = true,
+                youtubeInspectedQualities = emptyList(),
+                youtubeQualitiesInspectError = null,
+                youtubeInspectedVideoId = videoId,
+                youtubeInspectedPlayerJson = capturedPlayerJson,
+                youtubeInspectedTitle = titleHint
+            )
+        }
+        inspectQualitiesJob = viewModelScope.launch {
+            val result = VideoDownloadManager.inspectAvailableYouTubeMp4Qualities(
+                context = appContext,
+                rawUrl = normalizedUrl.ifBlank { url },
+                titleHint = titleHint,
+                capturedPlayerJson = capturedPlayerJson,
+                capturedStreams = capturedStreams
+            )
+            _uiState.update { cur ->
+                cur.copy(
+                    isInspectingYoutubeQualities = false,
+                    youtubeInspectedQualities = result.qualities,
+                    youtubeQualitiesInspectError = result.errorMessage
+                        ?: if (result.qualities.isEmpty()) "No downloadable MP4 qualities detected for this video." else null,
+                    youtubeInspectedPlayerJson = result.resolvedPlayerJson ?: cur.youtubeInspectedPlayerJson,
+                    youtubeInspectedTitle = result.videoTitle ?: titleHint ?: cur.youtubeInspectedTitle
+                )
+            }
+        }
+    }
+
+    fun clearYouTubeQualityInspection() {
+        inspectQualitiesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isInspectingYoutubeQualities = false,
+                youtubeInspectedQualities = emptyList(),
+                youtubeQualitiesInspectError = null,
+                youtubeInspectedPlayerJson = null,
+                youtubeInspectedVideoId = null,
+                youtubeInspectedTitle = null
+            )
+        }
+    }
+
     // --- Long-press multi-selection & Deleted Videos recovery ---
 
     fun toggleVideoSelection(videoId: String) {
@@ -1209,7 +1331,69 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         if (targetVideos.isEmpty()) return
-        executeRealDeviceDelete(targetVideos, fromShorts = false)
+        moveVideosToTrash(targetVideos, fromShorts = false)
+    }
+
+    private fun moveVideosToTrash(targets: List<VideoItem>, fromShorts: Boolean) {
+        if (targets.isEmpty()) return
+        val ids = targets.map { it.id }.toSet()
+        targets.forEach { knownVideosById[it.id] = it }
+        val previousShortsIndex = _uiState.value.shortsCurrentIndex
+        applyDeletedIdsImmediately(ids)
+        viewModelScope.launch {
+            prefsRepo.moveVideosToDeleted(ids.toList())
+        }
+        if (fromShorts && _uiState.value.isShortsActive) {
+            advanceShortsAfterRemoval(ids, previousShortsIndex)
+        }
+        showToast(
+            if (ids.size == 1) "Moved to Trash / Recovery"
+            else "Moved ${ids.size} videos to Trash / Recovery"
+        )
+    }
+
+    private fun advanceShortsAfterRemoval(removedIds: Set<String>, previousIndex: Int) {
+        if (lastExitedShortId in removedIds) {
+            lastExitedShortId = null
+            lastExitedShortPositionMs = 0L
+        }
+        if (pendingRestoreShortId in removedIds) {
+            pendingRestoreShortId = null
+            pendingRestoreShortPositionMs = 0L
+        }
+        val remainingShorts = _uiState.value.shortVideos
+        val nextIdx = if (remainingShorts.isEmpty()) 0 else previousIndex.coerceIn(0, remainingShorts.lastIndex)
+        val nextShort = remainingShorts.getOrNull(nextIdx)
+        val updatedPlayed = (_uiState.value.shortsPlayedInCycleIds - removedIds).let { set ->
+            if (nextShort != null) set + nextShort.id else set
+        }
+        _uiState.update { state ->
+            state.copy(
+                shortsCurrentIndex = nextIdx,
+                shortsTargetPage = nextIdx,
+                shortsScrollTrigger = if (remainingShorts.isNotEmpty()) state.shortsScrollTrigger + 1 else state.shortsScrollTrigger,
+                shortsPlayedInCycleIds = updatedPlayed,
+                currentVideo = nextShort,
+                isPreviewFallbackMode = false,
+                playbackErrorMessage = null,
+                isBuffering = nextShort != null
+            )
+        }
+        viewModelScope.launch {
+            prefsRepo.setShortsSession(
+                active = true,
+                videoId = nextShort?.id,
+                positionMs = 0L
+            )
+        }
+        if (nextShort != null) {
+            loadShortInPlayer(nextShort, startPositionMs = 0L)
+        } else {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            _playbackProgress.value = PlaybackProgress()
+        }
     }
 
     fun onSystemDeleteConfirmationResult(granted: Boolean) {
@@ -1218,15 +1402,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (granted) {
             finalizePermanentDeletion(req.targetVideoIds, fromShorts = req.fromShorts)
             showToast(
-                if (req.targetVideoIds.size == 1) "Video deleted from device"
-                else "Deleted ${req.targetVideoIds.size} videos from device"
+                if (req.targetVideoIds.size == 1) "Video permanently deleted from device"
+                else "Permanently deleted ${req.targetVideoIds.size} videos from device"
             )
         } else {
             if (req.fromShorts && _uiState.value.isShortsActive && _uiState.value.currentVideo != null) {
                 exoPlayer.play()
                 _uiState.update { it.copy(isPlaying = true) }
             }
-            showToast("Delete cancelled")
+            showToast("Permanent delete cancelled")
         }
     }
 
@@ -1239,11 +1423,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     when {
                         result.deletedIds.isNotEmpty() && result.failedIds.isEmpty() -> showToast(
-                            if (result.deletedIds.size == 1) "Video deleted from device"
-                            else "Deleted ${result.deletedIds.size} videos from device"
+                            if (result.deletedIds.size == 1) "Video permanently deleted from device"
+                            else "Permanently deleted ${result.deletedIds.size} videos from device"
                         )
                         result.deletedIds.isNotEmpty() -> showToast(
-                            "Deleted ${result.deletedIds.size} video(s); ${result.failedIds.size} could not be removed"
+                            "Permanently deleted ${result.deletedIds.size} video(s); ${result.failedIds.size} could not be removed"
                         )
                         else -> showToast("Unable to delete video file from device storage")
                     }
@@ -1287,39 +1471,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         if (fromShorts && _uiState.value.isShortsActive) {
-            val remainingShorts = _uiState.value.shortVideos
-            val nextIdx = if (remainingShorts.isEmpty()) 0 else currentIdx.coerceIn(0, remainingShorts.lastIndex)
-            val nextShort = remainingShorts.getOrNull(nextIdx)
-            val updatedPlayed = (_uiState.value.shortsPlayedInCycleIds - deletedIds).let { set ->
-                if (nextShort != null) set + nextShort.id else set
-            }
-            _uiState.update { state ->
-                state.copy(
-                    shortsCurrentIndex = nextIdx,
-                    shortsTargetPage = nextIdx,
-                    shortsScrollTrigger = if (remainingShorts.isNotEmpty()) state.shortsScrollTrigger + 1 else state.shortsScrollTrigger,
-                    shortsPlayedInCycleIds = updatedPlayed,
-                    currentVideo = nextShort,
-                    isPreviewFallbackMode = false,
-                    playbackErrorMessage = null,
-                    isBuffering = nextShort != null
-                )
-            }
-            viewModelScope.launch {
-                prefsRepo.setShortsSession(
-                    active = true,
-                    videoId = nextShort?.id,
-                    positionMs = 0L
-                )
-            }
-            if (nextShort != null) {
-                loadShortInPlayer(nextShort, startPositionMs = 0L)
-            } else {
-                exoPlayer.playWhenReady = false
-                exoPlayer.stop()
-                exoPlayer.clearMediaItems()
-                _playbackProgress.value = PlaybackProgress()
-            }
+            advanceShortsAfterRemoval(deletedIds, currentIdx)
         }
     }
 
@@ -1393,17 +1545,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun permanentlyRemoveSingleDeletedVideo(videoId: String) {
-        applyPermanentRemovalImmediately(setOf(videoId))
-        viewModelScope.launch { prefsRepo.permanentlyRemoveDeletedVideos(listOf(videoId)) }
-        showToast("Video permanently removed")
+        val targets = _uiState.value.deletedVideos.filter { it.id == videoId }
+        if (targets.isEmpty()) return
+        executeRealDeviceDelete(targets, fromShorts = false)
     }
 
     fun clearAllDeletedVideos() {
-        val ids = _uiState.value.deletedVideos.map { it.id }.toSet()
-        if (ids.isEmpty()) return
-        applyPermanentRemovalImmediately(ids)
-        viewModelScope.launch { prefsRepo.clearAllDeletedVideos() }
-        showToast("Deleted Videos cleared")
+        val targets = _uiState.value.deletedVideos
+        if (targets.isEmpty()) return
+        executeRealDeviceDelete(targets, fromShorts = false)
     }
 
     private fun applyDeletedIdsImmediately(ids: Set<String>) {
@@ -1487,8 +1637,32 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    private fun upsertActiveDownload(item: ActiveDownloadItem) {
+        _uiState.update { state ->
+            val current = state.activeDownloads
+            val idx = current.indexOfFirst { it.id == item.id }
+            val updated = if (idx >= 0) {
+                current.toMutableList().apply { set(idx, item) }
+            } else {
+                current + item
+            }
+            state.copy(activeDownloads = updated)
+        }
+    }
+
+    private fun removeActiveDownload(downloadId: String) {
+        activeDownloadJobs.remove(downloadId)
+        activeDownloadKeysById.remove(downloadId)
+        _uiState.update { state ->
+            if (state.activeDownloads.none { it.id == downloadId }) {
+                state
+            } else {
+                state.copy(activeDownloads = state.activeDownloads.filterNot { it.id == downloadId })
+            }
+        }
+    }
+
     fun startVideoDownload(url: String, qualityLabel: String) {
-        if (downloadJob?.isActive == true) return
         val trimmed = url.trim()
         if (!VideoDownloadManager.isValidHttpUrl(trimmed)) {
             _uiState.update {
@@ -1505,73 +1679,122 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     downloaderProgress = null,
                     downloaderStatusMessage = null,
-                    downloaderErrorMessage = "Please download YouTube videos inside ⋮ → YouTube (saved to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME})."
+                    downloaderErrorMessage = "Please download YouTube videos inside the menu → YouTube (saved to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME})."
                 )
             }
             return
         }
-        downloadJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    downloaderProgress = 0,
-                    downloaderErrorMessage = null,
-                    downloaderStatusMessage = "Connecting...",
-                    lastDownloadedTitle = null,
-                    lastDownloadedFolderName = null,
-                    lastDownloadedMediaUri = null,
-                    lastDownloadedSizeBytes = 0L
-                )
-            }
-            when (val outcome = VideoDownloadManager.downloadVideo(
-                context = appContext,
-                rawUrl = trimmed,
+        val key = "$trimmed|$qualityLabel"
+        if (activeDownloadKeysById.containsValue(key)) {
+            showToast("Download already in progress — view in Downloads")
+            return
+        }
+
+        val downloadId = "dl_${System.nanoTime()}"
+        lastDialogDownloadId = downloadId
+        activeDownloadKeysById[downloadId] = key
+        val initialTitle = Uri.parse(trimmed).lastPathSegment?.takeIf { it.isNotBlank() } ?: "Video"
+        upsertActiveDownload(
+            ActiveDownloadItem(
+                id = downloadId,
+                title = initialTitle,
+                url = trimmed,
                 qualityLabel = qualityLabel,
-                onProgress = { info ->
-                    val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = info.percent,
-                            downloaderStatusMessage = statusText
+                targetFolderName = VideoDownloadManager.PUBLIC_FOLDER_NAME,
+                percent = 0,
+                statusText = "Connecting..."
+            )
+        )
+
+        val job = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        downloaderProgress = 0,
+                        downloaderErrorMessage = null,
+                        downloaderStatusMessage = "Connecting...",
+                        lastDownloadedTitle = null,
+                        lastDownloadedFolderName = null,
+                        lastDownloadedMediaUri = null,
+                        lastDownloadedSizeBytes = 0L
+                    )
+                }
+                when (val outcome = VideoDownloadManager.downloadVideo(
+                    context = appContext,
+                    rawUrl = trimmed,
+                    qualityLabel = qualityLabel,
+                    onProgress = { info ->
+                        val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
+                        upsertActiveDownload(
+                            ActiveDownloadItem(
+                                id = downloadId,
+                                title = initialTitle,
+                                url = trimmed,
+                                qualityLabel = qualityLabel,
+                                targetFolderName = VideoDownloadManager.PUBLIC_FOLDER_NAME,
+                                percent = info.percent,
+                                downloadedBytes = info.downloadedBytes,
+                                totalBytes = info.totalBytes,
+                                speedBytesPerSec = info.speedBytesPerSec,
+                                statusText = statusText
+                            )
                         )
+                        if (lastDialogDownloadId == downloadId) {
+                            _uiState.update {
+                                it.copy(
+                                    downloaderProgress = info.percent,
+                                    downloaderStatusMessage = statusText
+                                )
+                            }
+                        }
+                    }
+                )) {
+                    is VideoDownloadOutcome.Success -> {
+                        removeActiveDownload(downloadId)
+                        val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
+                            " (${VideoDownloadManager.formatBytes(it)})"
+                        }.orEmpty()
+                        val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
+                        _uiState.update {
+                            it.copy(
+                                downloaderProgress = if (lastDialogDownloadId == downloadId) null else it.downloaderProgress,
+                                downloaderErrorMessage = if (lastDialogDownloadId == downloadId) null else it.downloaderErrorMessage,
+                                downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
+                                lastDownloadedTitle = outcome.savedDisplayName,
+                                lastDownloadedFolderName = outcome.folderName,
+                                lastDownloadedMediaUri = fallbackUri,
+                                lastDownloadedSizeBytes = outcome.totalBytes
+                            )
+                        }
+                        showToast("Downloaded to ${outcome.folderName}: ${outcome.savedDisplayName}")
+                        if (hasMediaPermission()) {
+                            refreshDeviceVideosInBackground(
+                                showSpinner = false,
+                                showFeedbackToast = false,
+                                forceScan = true
+                            )
+                        }
+                    }
+                    is VideoDownloadOutcome.Error -> {
+                        removeActiveDownload(downloadId)
+                        if (lastDialogDownloadId == downloadId) {
+                            _uiState.update {
+                                it.copy(
+                                    downloaderProgress = null,
+                                    downloaderStatusMessage = null,
+                                    downloaderErrorMessage = outcome.message
+                                )
+                            }
+                        } else {
+                            showToast(outcome.message)
+                        }
                     }
                 }
-            )) {
-                is VideoDownloadOutcome.Success -> {
-                    val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
-                        " (${VideoDownloadManager.formatBytes(it)})"
-                    }.orEmpty()
-                    val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = null,
-                            downloaderErrorMessage = null,
-                            downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
-                            lastDownloadedTitle = outcome.savedDisplayName,
-                            lastDownloadedFolderName = outcome.folderName,
-                            lastDownloadedMediaUri = fallbackUri,
-                            lastDownloadedSizeBytes = outcome.totalBytes
-                        )
-                    }
-                    showToast("Downloaded to ${outcome.folderName}: ${outcome.savedDisplayName}")
-                    if (hasMediaPermission()) {
-                        refreshDeviceVideosInBackground(
-                            showSpinner = false,
-                            showFeedbackToast = false,
-                            forceScan = true
-                        )
-                    }
-                }
-                is VideoDownloadOutcome.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = null,
-                            downloaderStatusMessage = null,
-                            downloaderErrorMessage = outcome.message
-                        )
-                    }
-                }
+            } finally {
+                removeActiveDownload(downloadId)
             }
         }
+        activeDownloadJobs[downloadId] = job
     }
 
     fun startYouTubeVideoDownload(
@@ -1581,9 +1804,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         capturedPlayerJson: String? = null,
         capturedStreams: List<CapturedYouTubeStream> = emptyList()
     ) {
-        if (downloadJob?.isActive == true) return
-        val trimmed = url.trim()
-        if (!VideoDownloadManager.isValidHttpUrl(trimmed)) {
+        val normalizedUrl = VideoDownloadManager.extractFirstUrl(url)
+            ?.let { VideoDownloadManager.normalizeYouTubeUrl(it) }
+            ?: url.trim()
+        if (!VideoDownloadManager.isValidHttpUrl(normalizedUrl)) {
             _uiState.update {
                 it.copy(
                     downloaderProgress = null,
@@ -1593,71 +1817,121 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             }
             return
         }
-        downloadJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    downloaderProgress = 0,
-                    downloaderErrorMessage = null,
-                    downloaderStatusMessage = "Extracting YouTube stream ($qualityLabel)...",
-                    lastDownloadedTitle = null,
-                    lastDownloadedFolderName = null,
-                    lastDownloadedMediaUri = null,
-                    lastDownloadedSizeBytes = 0L
-                )
-            }
-            when (val outcome = VideoDownloadManager.downloadYouTubeVideo(
-                context = appContext,
-                rawUrl = trimmed,
+        val key = "$normalizedUrl|$qualityLabel"
+        if (activeDownloadKeysById.containsValue(key)) {
+            showToast("Already downloading ($qualityLabel) — check Downloads")
+            return
+        }
+
+        val downloadId = "ytdl_${System.nanoTime()}"
+        lastDialogDownloadId = downloadId
+        activeDownloadKeysById[downloadId] = key
+        val displayTitle = titleHint?.takeIf { it.isNotBlank() } ?: "YouTube Video"
+        val effectivePlayerJson = capturedPlayerJson ?: _uiState.value.youtubeInspectedPlayerJson
+        upsertActiveDownload(
+            ActiveDownloadItem(
+                id = downloadId,
+                title = displayTitle,
+                url = normalizedUrl,
                 qualityLabel = qualityLabel,
-                titleHint = titleHint,
-                capturedPlayerJson = capturedPlayerJson,
-                capturedStreams = capturedStreams,
-                onProgress = { info ->
-                    val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = info.percent,
-                            downloaderStatusMessage = statusText
+                targetFolderName = VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME,
+                percent = 0,
+                statusText = "Extracting YouTube stream ($qualityLabel)..."
+            )
+        )
+
+        val job = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        downloaderProgress = 0,
+                        downloaderErrorMessage = null,
+                        downloaderStatusMessage = "Extracting YouTube stream ($qualityLabel)...",
+                        lastDownloadedTitle = null,
+                        lastDownloadedFolderName = null,
+                        lastDownloadedMediaUri = null,
+                        lastDownloadedSizeBytes = 0L
+                    )
+                }
+                when (val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = appContext,
+                    rawUrl = normalizedUrl,
+                    qualityLabel = qualityLabel,
+                    titleHint = titleHint,
+                    capturedPlayerJson = effectivePlayerJson,
+                    capturedStreams = capturedStreams,
+                    onProgress = { info ->
+                        val statusText = VideoDownloadManager.formatProgressSummary(qualityLabel, info)
+                        upsertActiveDownload(
+                            ActiveDownloadItem(
+                                id = downloadId,
+                                title = displayTitle,
+                                url = normalizedUrl,
+                                qualityLabel = qualityLabel,
+                                targetFolderName = VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME,
+                                percent = info.percent,
+                                downloadedBytes = info.downloadedBytes,
+                                totalBytes = info.totalBytes,
+                                speedBytesPerSec = info.speedBytesPerSec,
+                                statusText = statusText
+                            )
                         )
+                        if (lastDialogDownloadId == downloadId) {
+                            _uiState.update {
+                                it.copy(
+                                    downloaderProgress = info.percent,
+                                    downloaderStatusMessage = statusText
+                                )
+                            }
+                        }
+                    }
+                )) {
+                    is VideoDownloadOutcome.Success -> {
+                        removeActiveDownload(downloadId)
+                        val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
+                            " (${VideoDownloadManager.formatBytes(it)})"
+                        }.orEmpty()
+                        val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
+                        _uiState.update {
+                            it.copy(
+                                downloaderProgress = if (lastDialogDownloadId == downloadId) null else it.downloaderProgress,
+                                downloaderErrorMessage = if (lastDialogDownloadId == downloadId) null else it.downloaderErrorMessage,
+                                downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
+                                lastDownloadedTitle = outcome.savedDisplayName,
+                                lastDownloadedFolderName = outcome.folderName,
+                                lastDownloadedMediaUri = fallbackUri,
+                                lastDownloadedSizeBytes = outcome.totalBytes
+                            )
+                        }
+                        showToast("Saved to ${outcome.folderName}: ${outcome.savedDisplayName}")
+                        if (hasMediaPermission()) {
+                            refreshDeviceVideosInBackground(
+                                showSpinner = false,
+                                showFeedbackToast = false,
+                                forceScan = true
+                            )
+                        }
+                    }
+                    is VideoDownloadOutcome.Error -> {
+                        removeActiveDownload(downloadId)
+                        if (lastDialogDownloadId == downloadId) {
+                            _uiState.update {
+                                it.copy(
+                                    downloaderProgress = null,
+                                    downloaderStatusMessage = null,
+                                    downloaderErrorMessage = outcome.message
+                                )
+                            }
+                        } else {
+                            showToast(outcome.message)
+                        }
                     }
                 }
-            )) {
-                is VideoDownloadOutcome.Success -> {
-                    val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
-                        " (${VideoDownloadManager.formatBytes(it)})"
-                    }.orEmpty()
-                    val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = null,
-                            downloaderErrorMessage = null,
-                            downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
-                            lastDownloadedTitle = outcome.savedDisplayName,
-                            lastDownloadedFolderName = outcome.folderName,
-                            lastDownloadedMediaUri = fallbackUri,
-                            lastDownloadedSizeBytes = outcome.totalBytes
-                        )
-                    }
-                    showToast("Saved to ${outcome.folderName}: ${outcome.savedDisplayName}")
-                    if (hasMediaPermission()) {
-                        refreshDeviceVideosInBackground(
-                            showSpinner = false,
-                            showFeedbackToast = false,
-                            forceScan = true
-                        )
-                    }
-                }
-                is VideoDownloadOutcome.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = null,
-                            downloaderStatusMessage = null,
-                            downloaderErrorMessage = outcome.message
-                        )
-                    }
-                }
+            } finally {
+                removeActiveDownload(downloadId)
             }
         }
+        activeDownloadJobs[downloadId] = job
     }
 
     fun playLastDownloadedVideo(): Boolean {
@@ -1688,7 +1962,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         } else {
             return false
         }
-        _uiState.update { it.copy(showDownloaderDialog = false) }
+        _uiState.update { it.copy(showDownloaderDialog = false, showDownloadsDialog = false) }
         openVideo(targetVideo, startFromBeginning = true, startPositionSec = 0L)
         return true
     }
@@ -1698,6 +1972,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 showDownloaderDialog = false,
+                showDownloadsDialog = false,
                 activeBottomTab = BottomNavTab.FOLDERS,
                 selectedFolderName = folderName,
                 selectedHomeCategory = null,
@@ -2045,7 +2320,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val target = _uiState.value.shortsDeleteConfirmVideo ?: return
         shortsWasPlayingBeforeDeleteDialog = false
         _uiState.update { it.copy(shortsDeleteConfirmVideo = null) }
-        executeRealDeviceDelete(listOf(target), fromShorts = true)
+        moveVideosToTrash(listOf(target), fromShorts = true)
     }
 
     fun closeShortsPlayer() {
@@ -2571,7 +2846,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         scanJob?.cancel()
         filterJob?.cancel()
         seekDebounceJob?.cancel()
-        downloadJob?.cancel()
+        inspectQualitiesJob?.cancel()
+        activeDownloadJobs.values.forEach { it.cancel() }
+        activeDownloadJobs.clear()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

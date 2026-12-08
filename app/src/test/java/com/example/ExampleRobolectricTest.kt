@@ -137,6 +137,9 @@ class ExampleRobolectricTest {
                     onOpenYouTube = onOpenYouTubeClicked,
                     onOpenDownloader = viewModel::openDownloaderDialog,
                     onCloseDownloader = viewModel::closeDownloaderDialog,
+                    onOpenDownloads = viewModel::openDownloadsDialog,
+                    onCloseDownloads = viewModel::closeDownloadsDialog,
+                    onCancelDownload = viewModel::cancelActiveDownload,
                     onStartVideoDownload = viewModel::startVideoDownload,
                     onConfirmResumePlayback = { viewModel.confirmResumePlayback() },
                     onCancelResumePlayback = { viewModel.cancelResumePlayback() },
@@ -581,7 +584,7 @@ class ExampleRobolectricTest {
             viewModel.handleShortVideoEnded()
             assertEquals(0, viewModel.uiState.value.shortsTargetPage)
 
-            // Tap Delete -> OK on real short1 file while ShortsPlayerScreen is mounted -> deletes file from disk
+            // Tap Delete -> OK on real short1 file -> moves to Trash (keeps disk file until Trash cleared)
             assertTrue(tempShortFile.exists())
             viewModel.selectShortPage(0)
             composeTestRule.waitForIdle()
@@ -589,17 +592,24 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("shorts_delete_confirm_dialog").assertIsDisplayed()
             composeTestRule.onNodeWithTag("shorts_delete_ok_button").performClick()
+            composeTestRule.waitForIdle()
+
+            assertFalse(viewModel.uiState.value.shortVideos.any { it.id == "short1" })
+            assertTrue(viewModel.uiState.value.deletedVideos.any { it.id == "short1" })
+            assertTrue("Initial Trash move must keep file on disk for recovery", tempShortFile.exists())
+
+            // Clearing Trash physically deletes tempShortFile from disk
+            viewModel.clearAllDeletedVideos()
             val deleteDeadlineNs = System.nanoTime() + 8_000_000_000L
             while (System.nanoTime() < deleteDeadlineNs) {
                 composeTestRule.waitForIdle()
-                if (!tempShortFile.exists() && !viewModel.uiState.value.shortVideos.any { it.id == "short1" }) {
+                if (!tempShortFile.exists() && viewModel.uiState.value.deletedVideos.isEmpty()) {
                     break
                 }
                 composeTestRule.mainClock.advanceTimeBy(50L)
             }
             composeTestRule.waitForIdle()
             assertFalse(tempShortFile.exists())
-            assertFalse(viewModel.uiState.value.shortVideos.any { it.id == "short1" })
 
             viewModel.closeShortsPlayer()
         } finally {
@@ -609,7 +619,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `real file deletion permanently deletes video files on OK and preserves on Cancel`() {
+    fun `two-stage Trash keeps files recoverable until Clear Data permanently deletes them`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val cacheDir = app.cacheDir
         val tempShortFile = File(cacheDir, "real_short_delete_test.mp4").apply {
@@ -673,7 +683,7 @@ class ExampleRobolectricTest {
             mountHomeScreen(viewModel)
             composeTestRule.waitForIdle()
 
-            // Select real_m1 and click Cancel -> file remains intact on disk
+            // Stage 0: Cancel preserves real_m1 in active library and on disk
             viewModel.toggleVideoSelection("real_m1")
             viewModel.requestDeleteSelectedVideos()
             composeTestRule.waitForIdle()
@@ -682,21 +692,49 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             assertTrue(tempMovieFile.exists())
 
-            // real_m1 is still selected; request Delete and click OK -> genuinely deletes file from disk
+            // Stage 1: Confirming delete moves real_m1 into Trash Recovery (hidden from main list, file still on disk)
             assertTrue(viewModel.uiState.value.selectedVideoIds.contains("real_m1"))
             viewModel.requestDeleteSelectedVideos()
             composeTestRule.waitForIdle()
-            assertTrue(viewModel.uiState.value.showDeleteSelectedDialog)
             composeTestRule.onNodeWithTag("home_delete_ok_button").performClick()
             composeTestRule.waitForIdle()
-            assertFalse(
-                "Expected dialog to close after clicking OK, pending=${viewModel.uiState.value.pendingSystemDeleteRequest}, toast=${viewModel.uiState.value.toastMessage}",
-                viewModel.uiState.value.showDeleteSelectedDialog
-            )
+            assertFalse(viewModel.uiState.value.showDeleteSelectedDialog)
+            assertFalse(viewModel.uiState.value.videos.any { it.id == "real_m1" })
+            assertTrue(viewModel.uiState.value.deletedVideos.any { it.id == "real_m1" })
+            assertTrue("Trash move must NOT delete file from disk yet", tempMovieFile.exists())
+
+            // Open Trash from menu -> confirm item is displayed & Recover brings it back
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("deleted_videos_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("deleted_video_card_real_m1").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("deleted_recovery_all_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.videos.any { it.id == "real_m1" })
+            assertTrue(viewModel.uiState.value.deletedVideos.isEmpty())
+            assertTrue(tempMovieFile.exists())
+            viewModel.closeDeletedVideosScreen()
+
+            // Move real_m1 to Trash again -> Stage 2: Clear Data physically deletes file from disk
+            viewModel.toggleVideoSelection("real_m1")
+            viewModel.requestDeleteSelectedVideos()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("home_delete_ok_button").performClick()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("deleted_clear_data_button").performClick()
+
             val movieDeleteDeadlineNs = System.nanoTime() + 8_000_000_000L
             while (System.nanoTime() < movieDeleteDeadlineNs) {
                 composeTestRule.waitForIdle()
-                if (!tempMovieFile.exists() && !viewModel.uiState.value.videos.any { it.id == "real_m1" }) {
+                if (!tempMovieFile.exists() && viewModel.uiState.value.deletedVideos.isEmpty()) {
                     break
                 }
                 composeTestRule.mainClock.advanceTimeBy(50L)
@@ -737,11 +775,45 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `in-app YouTube shows floating Download on playing video targets dedicated folder and keeps screen awake`() {
+    fun `in-app YouTube keeps Search Menu Floating Download always visible and shows only inspected MP4 qualities`() {
         var capturedUrl: String? = null
         var capturedQuality: String? = null
         var capturedStreams: List<CapturedYouTubeStream>? = null
         var hostActivity: Activity? = null
+
+        val realPlayerJsonOnly360And1080 = """
+            {
+              "videoDetails": { "videoId": "LWMMdSk6_s0", "title": "Full 4 Hour Documentary" },
+              "streamingData": {
+                "formats": [
+                  {
+                    "itag": 18,
+                    "url": "https://cdn.example.com/prog360.mp4",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "height": 360,
+                    "qualityLabel": "360p",
+                    "contentLength": "310000000"
+                  }
+                ],
+                "adaptiveFormats": [
+                  {
+                    "itag": 137,
+                    "url": "https://cdn.example.com/avc1080.mp4",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "qualityLabel": "1080p",
+                    "contentLength": "900000000"
+                  },
+                  {
+                    "itag": 140,
+                    "url": "https://cdn.example.com/audio140.m4a",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "contentLength": "120000000"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
 
         fun findAct(ctx: Context): Activity? = when (ctx) {
             is Activity -> ctx
@@ -761,8 +833,9 @@ class ExampleRobolectricTest {
                         capturedQuality = q
                         capturedStreams = streams
                     },
-                    initialPageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
-                    initialVideoPlaying = true
+                    initialPageUrl = "https://m.youtube.com/watch?v=LWMMdSk6_s0",
+                    initialVideoPlaying = true,
+                    initialCapturedPlayerJson = realPlayerJsonOnly360And1080
                 )
             }
         }
@@ -774,25 +847,72 @@ class ExampleRobolectricTest {
             (flagsWhilePlaying and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
         )
 
+        // Permanent top Search button, Three-Line Menu button, and Floating Download button are displayed
         composeTestRule.onNodeWithTag("youtube_browser_root").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_search_button").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("youtube_search_input").assertIsDisplayed().performTextInput("coding music")
+        composeTestRule.onNodeWithTag("youtube_search_button").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_menu_button").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("youtube_menu_downloads").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_menu_trash").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_menu_refresh").performClick()
+        composeTestRule.waitForIdle()
+
+        // Tap Floating Download button -> displays ONLY genuinely detected MP4 qualities (360p & 1080p, NOT fake 480p)
         composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("youtube_quality_dialog").assertIsDisplayed()
         composeTestRule.onNodeWithText("Saves directly to Movies / Zinc Player HD YouTube Video").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("yt_quality_1080p").performClick()
+        composeTestRule.onNodeWithTag("yt_quality_360p").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("yt_quality_1080p").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("yt_quality_480p").assertDoesNotExist()
         composeTestRule.onNodeWithTag("yt_confirm_download_button").performClick()
         composeTestRule.waitForIdle()
 
-        assertEquals("https://m.youtube.com/watch?v=dQw4w9WgXcQ", capturedUrl)
+        assertEquals("https://m.youtube.com/results?search_query=coding+music", capturedUrl)
         assertEquals("1080p", capturedQuality)
         assertNotNull(capturedStreams)
+    }
+
+    @Test
+    fun `in-app YouTube keeps floating Download visible even when paused or before video starts`() {
+        composeTestRule.setContent {
+            ZingPlayerTheme {
+                YouTubeBrowserScreen(
+                    uiState = ZingUiState(),
+                    onClose = {},
+                    initialPageUrl = "https://m.youtube.com",
+                    initialVideoPlaying = false
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_search_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_menu_button").assertIsDisplayed()
     }
 
     @Test
     fun `completed downloads display Play Now and Open Folder buttons in YouTube and Downloader dialogs`() {
         var ytPlayNowClicked = false
         var ytOpenFolderClicked = false
+
+        val sampleJson = """
+            {
+              "videoDetails": { "videoId": "dQw4w9WgXcQ", "title": "Sample YT Clip" },
+              "streamingData": {
+                "formats": [
+                  { "itag": 22, "url": "https://cdn.example.com/prog720.mp4", "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", "height": 720, "qualityLabel": "720p" }
+                ]
+              }
+            }
+        """.trimIndent()
 
         composeTestRule.setContent {
             ZingPlayerTheme {
@@ -807,7 +927,8 @@ class ExampleRobolectricTest {
                     onPlayLastDownloaded = { ytPlayNowClicked = true },
                     onOpenLastDownloadedFolder = { ytOpenFolderClicked = true },
                     initialPageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
-                    initialVideoPlaying = true
+                    initialVideoPlaying = true,
+                    initialCapturedPlayerJson = sampleJson
                 )
             }
         }
@@ -828,7 +949,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `top 3-dot Trash Recovery menu opens deleted videos screen and downloader rejects YouTube URLs`() {
+    fun `top 3-line Downloads and Trash Recovery menus work and downloader rejects YouTube URLs`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
@@ -836,7 +957,19 @@ class ExampleRobolectricTest {
             mountHomeScreen(viewModel)
             composeTestRule.waitForIdle()
 
-            // Top 3-dot Trash / Recovery opens deleted_videos_screen
+            // Top 3-line Downloads menu opens downloads_screen (empty auto-remove state)
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_downloads").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("downloads_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("downloads_empty_state").assertIsDisplayed()
+            assertTrue(viewModel.uiState.value.showDownloadsDialog)
+            composeTestRule.onNodeWithTag("downloads_close_button").performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.showDownloadsDialog)
+
+            // Top 3-line Trash / Recovery opens deleted_videos_screen
             composeTestRule.onNodeWithTag("home_menu_button").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("menu_deleted_videos").assertIsDisplayed().performClick()
@@ -875,7 +1008,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `player screen keeps screen awake while playing applies 200 percent boost and clears wake lock on pause`() {
+    fun `player screen enables immersive fullscreen hides booster button clutter and clears wake lock on pause`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         var hostActivity: Activity? = null
@@ -950,20 +1083,15 @@ class ExampleRobolectricTest {
                 "Expected FLAG_KEEP_SCREEN_ON during active video playback",
                 (playingFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
             )
+            assertTrue(
+                "Expected FLAG_FULLSCREEN to hide top status/notification bar during playback",
+                (playingFlags and WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0
+            )
 
-            // Open 3-dot player menu -> Volume Boost -> select 200% Max & verify boost indicator badge
-            composeTestRule.onNodeWithTag("player_more_menu").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("menu_volume_boost").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("volume_boost_overlay").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("volume_preset_200").performClick()
-            composeTestRule.waitForIdle()
-            assertEquals(200, viewModel.uiState.value.volumePercent)
-            composeTestRule.onNodeWithTag("volume_boost_close_button").performClick()
-            composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("player_boost_indicator").assertIsDisplayed()
-            composeTestRule.onNodeWithText("200% BOOST").assertIsDisplayed()
+            // Playback screen must remain clean without on-screen volume booster buttons or indicators
+            composeTestRule.onNodeWithTag("player_boost_indicator").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("quick_headphone").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("quick_volume_boost").assertDoesNotExist()
 
             // Toggle Screen Rotation Lock & quick_expand in quick-action row
             composeTestRule.onNodeWithTag("quick_rotation_lock").performScrollTo().assertIsDisplayed().performClick()
@@ -972,11 +1100,13 @@ class ExampleRobolectricTest {
 
             composeTestRule.onNodeWithTag("quick_expand").performScrollTo().performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("quick_volume_boost").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("quick_brightness").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("quick_volume_boost").assertDoesNotExist()
 
-            // Toggle Background / PiP Play from 3-dot menu
+            // Toggle Background / PiP Play from 3-dot menu and verify menu_volume_boost is absent
             composeTestRule.onNodeWithTag("player_more_menu").performClick()
             composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_volume_boost").assertDoesNotExist()
             composeTestRule.onNodeWithTag("menu_background_play").assertIsDisplayed().performClick()
             composeTestRule.waitForIdle()
             assertFalse(viewModel.uiState.value.isBackgroundPlayEnabled)
@@ -1036,5 +1166,28 @@ class ExampleRobolectricTest {
 
         val tikSd = VideoDownloadManager.parseTikWmJsonResponse(tikwmJson, "360p")!!
         assertEquals("https://www.tikwm.com/video/media/sd.mp4", tikSd.primaryVideoUrl)
+
+        val longVideoJson = """
+            {
+              "videoDetails": { "videoId": "LWMMdSk6_s0", "title": "Long 4 Hour Lecture" },
+              "streamingData": {
+                "formats": [
+                  { "itag": 18, "url": "https://cdn.example.com/prog360.mp4", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "qualityLabel": "360p", "contentLength": "200000000" }
+                ],
+                "adaptiveFormats": [
+                  { "itag": 399, "url": "https://cdn.example.com/av01_1080.mp4", "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"", "height": 1080, "qualityLabel": "1080p", "contentLength": "500000000" },
+                  { "itag": 137, "url": "https://cdn.example.com/avc_1080.mp4", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "qualityLabel": "1080p", "contentLength": "750000000" },
+                  { "itag": 136, "url": "https://cdn.example.com/avc_720.mp4", "mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "height": 720, "qualityLabel": "720p", "contentLength": "400000000" },
+                  { "itag": 244, "url": "https://cdn.example.com/vp9_480.webm", "mimeType": "video/webm; codecs=\"vp9\"", "height": 480, "qualityLabel": "480p", "contentLength": "250000000" },
+                  { "itag": 140, "url": "https://cdn.example.com/audio.m4a", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "100000000" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val qualities = VideoDownloadManager.parseAvailableYouTubeMp4Qualities(longVideoJson)
+        assertEquals(listOf("360p", "720p", "1080p"), qualities.map { it.qualityLabel })
+        assertEquals(200_000_000L, qualities[0].estimatedSizeBytes)
+        assertEquals(500_000_000L, qualities[1].estimatedSizeBytes)
+        assertEquals(850_000_000L, qualities[2].estimatedSizeBytes)
     }
 }

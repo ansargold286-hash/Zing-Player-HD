@@ -382,5 +382,16 @@ class ExampleUnitTest {
         assertTrue(summary.contains("6.2 MB / 14.8 MB"))
         assertTrue(summary.contains("2.1 MB/s"))
     }
-}
 
+    @Test
+    fun normalizeHttpYouTubeUrlAndExtractIdWork() {
+        assertEquals(
+            "https://www.youtube.com/watch?v=LWMMdSk6_s0",
+            VideoDownloadManager.normalizeYouTubeUrl("http://www.youtube.com/watch?v=LWMMdSk6_s0")
+        )
+        assertEquals(
+            "LWMMdSk6_s0",
+            VideoDownloadManager.extractYouTubeVideoId("http://www.youtube.com/watch?v=LWMMdSk6_s0")
+        )
+    }
+}

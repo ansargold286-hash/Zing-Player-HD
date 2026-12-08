@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.VerticalPager
@@ -89,6 +88,7 @@ import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
+import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
 import com.example.ui.components.VideoThumbnailView
@@ -136,6 +136,7 @@ fun ShortsPlayerScreen(
         keepAwake = uiState.isPlaying ||
             (uiState.isPlayWhenReady && !uiState.isPreviewFallbackMode && uiState.playbackErrorMessage == null)
     )
+    ImmersivePlaybackEffect(enabled = true)
 
     val context = LocalContext.current
     val shortVideos = uiState.shortVideos
@@ -411,7 +412,6 @@ fun ShortsPlayerScreen(
                         colors = listOf(Color(0xA6000000), Color.Transparent)
                     )
                 )
-                .statusBarsPadding()
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -451,27 +451,6 @@ fun ShortsPlayerScreen(
             }
         }
 
-        if (uiState.volumePercent > 100) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 58.dp, end = 14.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xB8090C1C))
-                    .border(1.dp, GoldHdLight.copy(alpha = 0.78f), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                    .testTag("shorts_boost_indicator")
-            ) {
-                Text(
-                    text = "${uiState.volumePercent}% BOOST",
-                    color = GoldHdLight,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
-        }
-
         // Delete Short Confirmation Popup ("Cancel" / "OK")
         val deleteCandidate = uiState.shortsDeleteConfirmVideo
         if (deleteCandidate != null) {
@@ -504,8 +483,7 @@ fun ShortsPlayerScreen(
             message = uiState.toastMessage,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 64.dp)
+                .padding(top = 56.dp)
         )
     }
 }
@@ -558,7 +536,7 @@ private fun ShortsDeleteConfirmDialog(
                 )
             }
             Text(
-                text = "Permanently delete \"${video.title}\" from device storage?",
+                text = "Move \"${video.title}\" to Trash / Recovery? It stays recoverable until cleared from Trash.",
                 color = TextSlate,
                 fontSize = 13.sp,
                 lineHeight = 18.sp

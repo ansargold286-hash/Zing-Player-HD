@@ -41,7 +41,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -52,10 +51,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
-import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
@@ -134,6 +131,7 @@ import com.example.model.AspectMode
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
+import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
 import com.example.ui.theme.CardElevated
@@ -254,6 +252,7 @@ fun PlayerScreen(
     } else {
         false
     }
+    ImmersivePlaybackEffect(enabled = !isInPipMode)
 
     val handleBack = {
         resetWindowBrightness(activity)
@@ -334,7 +333,6 @@ fun PlayerScreen(
     var videoPan by remember(currentVideo.id) { mutableStateOf(Offset.Zero) }
     var activeGestureHud by remember { mutableStateOf<GestureHudState?>(null) }
     var hudHideTrigger by remember { mutableIntStateOf(0) }
-    var showVolumeBoostSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(hudHideTrigger) {
         if (hudHideTrigger > 0) {
@@ -672,8 +670,7 @@ fun PlayerScreen(
                             colors = listOf(Color(0x9E000000), Color(0x47000000), Color.Transparent)
                         )
                     )
-                    .statusBarsPadding()
-                    .padding(bottom = 16.dp)
+                    .padding(top = 8.dp, bottom = 16.dp)
             ) {
                 ReferenceTopBar(
                     title = currentVideo.title,
@@ -684,7 +681,6 @@ fun PlayerScreen(
                     hwEnabled = uiState.preferences.hardwareDecoderEnabled,
                     isFavorite = isFavorite,
                     aspectMode = uiState.aspectMode,
-                    volumePercent = uiState.volumePercent,
                     onBack = handleBack,
                     onToggleAudio = onToggleAudioOnlyMode,
                     onToggleBackgroundPlay = onToggleBackgroundPlay,
@@ -705,24 +701,20 @@ fun PlayerScreen(
                     },
                     onToggleFavorite = onToggleFavorite,
                     onCycleAspect = onCycleAspectMode,
-                    onCycleBrightness = handleCycleBrightness,
-                    onOpenVolumeBoost = { showVolumeBoostSheet = true }
+                    onCycleBrightness = handleCycleBrightness
                 )
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // Circular Quick-Action Row: 1X | Screenshot | Headphone (200% Boost) | Rotate | Rotation Lock | Repeat | >
+                // Circular Quick-Action Row: 1X | Screenshot | Rotate | Rotation Lock | Repeat | >
                 ReferenceQuickActionRow(
                     playbackSpeed = uiState.playbackSpeed,
-                    isHeadphoneMode = uiState.isHeadphoneMode || uiState.volumePercent > 100,
-                    volumePercent = uiState.volumePercent,
                     isRotationLocked = uiState.isRotationLocked,
                     repeatMode = uiState.repeatMode,
                     isExpanded = uiState.isQuickRowExpanded,
                     brightnessPercent = uiState.brightnessPercent,
                     onCycleSpeed = onCycleSpeed,
                     onCaptureFrame = onCaptureFrame,
-                    onToggleHeadphone = onToggleHeadphoneMode,
                     onToggleOrientation = {
                         if (activity != null) {
                             val currentlyLandscape =
@@ -749,39 +741,7 @@ fun PlayerScreen(
                     },
                     onCycleRepeat = onCycleRepeatMode,
                     onToggleExpand = onToggleQuickRowExpanded,
-                    onCycleBrightness = handleCycleBrightness,
-                    onOpenVolumeBoost = { showVolumeBoostSheet = true }
-                )
-            }
-        }
-
-        // Always-visible compact boost badge when volume > 100% (so user clearly sees 150% / 200% boost)
-        if (uiState.volumePercent > 100 && !isInPipMode) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = if (uiState.showPlayerControls && !uiState.controlsLocked) 104.dp else 14.dp, end = 14.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xD91E1605))
-                    .border(1.dp, GoldHdLight, RoundedCornerShape(999.dp))
-                    .clickable { showVolumeBoostSheet = true }
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                    .testTag("player_boost_indicator"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Headphones,
-                    contentDescription = "Volume Boost Active",
-                    tint = GoldHdLight,
-                    modifier = Modifier.size(13.dp)
-                )
-                Text(
-                    text = "${uiState.volumePercent}% BOOST",
-                    color = GoldHdLight,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    onCycleBrightness = handleCycleBrightness
                 )
             }
         }
@@ -843,20 +803,11 @@ fun PlayerScreen(
             }
         }
 
-        if (showVolumeBoostSheet && !isInPipMode) {
-            VolumeBoostOverlay(
-                volumePercent = uiState.volumePercent,
-                onVolumeChange = onVolumeChange,
-                onDismiss = { showVolumeBoostSheet = false }
-            )
-        }
-
         ToastPill(
             message = uiState.toastMessage,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 96.dp)
+                .padding(top = 72.dp)
         )
     }
 }
@@ -871,7 +822,6 @@ private fun ReferenceTopBar(
     hwEnabled: Boolean,
     isFavorite: Boolean,
     aspectMode: AspectMode,
-    volumePercent: Int,
     onBack: () -> Unit,
     onToggleAudio: () -> Unit,
     onToggleBackgroundPlay: () -> Unit,
@@ -880,8 +830,7 @@ private fun ReferenceTopBar(
     onHwClick: () -> Unit,
     onToggleFavorite: () -> Unit,
     onCycleAspect: () -> Unit,
-    onCycleBrightness: () -> Unit,
-    onOpenVolumeBoost: () -> Unit
+    onCycleBrightness: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -996,21 +945,6 @@ private fun ReferenceTopBar(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Volume Boost ($volumePercent%)", color = TextWhite) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Filled.Headphones,
-                                contentDescription = null,
-                                tint = if (volumePercent > 100) GoldHdLight else SkyBlueThumb
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenVolumeBoost()
-                        },
-                        modifier = Modifier.testTag("menu_volume_boost")
-                    )
-                    DropdownMenuItem(
                         text = {
                             Text(
                                 if (isRotationLocked) "Rotation Lock: ON" else "Rotation Lock: OFF",
@@ -1078,21 +1012,17 @@ private fun ReferenceTopBar(
 @Composable
 private fun ReferenceQuickActionRow(
     playbackSpeed: Float,
-    isHeadphoneMode: Boolean,
-    volumePercent: Int,
     isRotationLocked: Boolean,
     repeatMode: Int,
     isExpanded: Boolean,
     brightnessPercent: Int,
     onCycleSpeed: () -> Unit,
     onCaptureFrame: () -> Unit,
-    onToggleHeadphone: () -> Unit,
     onToggleOrientation: () -> Unit,
     onToggleRotationLock: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleExpand: () -> Unit,
-    onCycleBrightness: () -> Unit,
-    onOpenVolumeBoost: () -> Unit
+    onCycleBrightness: () -> Unit
 ) {
     val speedLabel = if (playbackSpeed % 1f == 0f) {
         "${playbackSpeed.toInt()}X"
@@ -1140,25 +1070,7 @@ private fun ReferenceQuickActionRow(
             CaptureCameraIcon(modifier = Modifier.size(19.dp))
         }
 
-        // 3. Headphone / 200% Boost Circle
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(if (isHeadphoneMode) PeriwinkleActive else CircleOverlayBg)
-                .clickable(onClick = onToggleHeadphone)
-                .testTag("quick_headphone"),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Headphones,
-                contentDescription = "Headphone audio mode",
-                tint = TextWhite,
-                modifier = Modifier.size(19.dp)
-            )
-        }
-
-        // 4. Screen Rotate Circle
+        // 3. Screen Rotate Circle
         Box(
             modifier = Modifier
                 .size(38.dp)
@@ -1176,7 +1088,7 @@ private fun ReferenceQuickActionRow(
             )
         }
 
-        // 5. Screen Rotation Lock Circle (locks orientation to prevent accidental tilting flips)
+        // 4. Screen Rotation Lock Circle (locks orientation to prevent accidental tilting flips)
         Box(
             modifier = Modifier
                 .size(38.dp)
@@ -1194,7 +1106,7 @@ private fun ReferenceQuickActionRow(
             )
         }
 
-        // 6. Repeat / Loop Circle (highlighted periwinkle blue when active like screenshot)
+        // 5. Repeat / Loop Circle
         Box(
             modifier = Modifier
                 .size(38.dp)
@@ -1216,7 +1128,7 @@ private fun ReferenceQuickActionRow(
             )
         }
 
-        // Optional inline extra quick chips revealed only when ">" is tapped
+        // Optional inline extra quick chip revealed only when ">" is tapped
         if (isExpanded) {
             Box(
                 modifier = Modifier
@@ -1231,28 +1143,6 @@ private fun ReferenceQuickActionRow(
                 Text(
                     text = "$brightnessPercent%",
                     color = TextWhite,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (volumePercent > 100) Color(0xCC2A1F0A) else CircleOverlayBg)
-                    .border(
-                        width = 1.dp,
-                        color = if (volumePercent > 100) GoldHdLight else Color.Transparent,
-                        shape = RoundedCornerShape(999.dp)
-                    )
-                    .clickable(onClick = onOpenVolumeBoost)
-                    .padding(horizontal = 10.dp)
-                    .testTag("quick_volume_boost"),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (volumePercent > 100) "${volumePercent}% BOOST" else "${volumePercent}%",
-                    color = if (volumePercent > 100) GoldHdLight else TextWhite,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -1531,8 +1421,7 @@ private fun GestureHudOverlay(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 64.dp)
+                .padding(top = 56.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -1709,129 +1598,6 @@ private fun VerticalLevelMeterPill(
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.ExtraBold
             )
-        }
-    }
-}
-
-@Composable
-private fun VolumeBoostOverlay(
-    volumePercent: Int,
-    onVolumeChange: (Int) -> Unit,
-    onDismiss: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0x88000000))
-            .clickable(onClick = onDismiss)
-            .testTag("volume_boost_overlay"),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 24.dp)
-                .width(340.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xF012152B))
-                .border(1.dp, if (volumePercent > 100) GoldHdLight else CyanAccent, RoundedCornerShape(18.dp))
-                .clickable(enabled = false) {}
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Headphones,
-                        contentDescription = null,
-                        tint = if (volumePercent > 100) GoldHdLight else SkyBlueThumb,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Volume & Boost",
-                        color = TextWhite,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = if (volumePercent > 100) "${volumePercent}% BOOST" else "${volumePercent}%",
-                        color = if (volumePercent > 100) GoldHdLight else SkyBlueThumb,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.testTag("volume_boost_percent_label")
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .testTag("volume_boost_close_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Close",
-                            tint = TextSlate,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-
-            Slider(
-                value = volumePercent.toFloat().coerceIn(0f, 200f),
-                onValueChange = { onVolumeChange(it.roundToInt()) },
-                valueRange = 0f..200f,
-                colors = SliderDefaults.colors(
-                    thumbColor = if (volumePercent > 100) GoldHdLight else SkyBlueThumb,
-                    activeTrackColor = if (volumePercent > 100) GoldHdLight else SkyBlueThumb,
-                    inactiveTrackColor = Color(0x55FFFFFF)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("volume_boost_slider")
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(100, 150, 200).forEach { preset ->
-                    val active = volumePercent == preset
-                    val accent = if (preset > 100) GoldHdLight else SkyBlueThumb
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) accent.copy(alpha = 0.22f) else Color(0xFF1A1F3C))
-                            .border(
-                                width = 1.dp,
-                                color = if (active) accent else Color(0x33FFFFFF),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onVolumeChange(preset) }
-                            .padding(vertical = 8.dp)
-                            .testTag("volume_preset_$preset"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (preset == 200) "200% Max" else "$preset%",
-                            color = if (active) accent else TextWhite,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
         }
     }
 }

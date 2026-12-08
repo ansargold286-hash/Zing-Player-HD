@@ -165,6 +165,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenDownloader = viewModel::openDownloaderDialog,
                             onCloseDownloader = viewModel::closeDownloaderDialog,
+                            onOpenDownloads = viewModel::openDownloadsDialog,
+                            onCloseDownloads = viewModel::closeDownloadsDialog,
+                            onCancelDownload = viewModel::cancelActiveDownload,
                             onStartVideoDownload = viewModel::startVideoDownload,
                             onPlayLastDownloaded = {
                                 if (viewModel.playLastDownloadedVideo()) {
@@ -231,6 +234,7 @@ class MainActivity : ComponentActivity() {
                         YouTubeBrowserScreen(
                             uiState = uiState,
                             onClose = { navController.popBackStack() },
+                            onInspectYouTubeQualities = viewModel::inspectYouTubeQualities,
                             onStartYouTubeDownload = viewModel::startYouTubeVideoDownload,
                             onPlayLastDownloaded = {
                                 if (viewModel.playLastDownloadedVideo()) {
@@ -242,6 +246,21 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenLastDownloadedFolder = {
                                 viewModel.openLastDownloadedFolder()
+                                navController.popBackStack()
+                            },
+                            onOpenDownloads = viewModel::openDownloadsDialog,
+                            onCloseDownloads = viewModel::closeDownloadsDialog,
+                            onCancelDownload = viewModel::cancelActiveDownload,
+                            onOpenDownloader = {
+                                viewModel.openDownloaderDialog()
+                                navController.popBackStack()
+                            },
+                            onOpenTrash = {
+                                viewModel.openDeletedVideosScreen()
+                                navController.popBackStack()
+                            },
+                            onOpenSettings = {
+                                viewModel.openSettingsDialog()
                                 navController.popBackStack()
                             },
                             initialPageUrl = uiState.youtubeInitialUrl
