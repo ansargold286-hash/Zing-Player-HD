@@ -194,10 +194,15 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
                     window.__zingCapturePlayerJson(false);
                 } catch (e) {}
             };
-            var events = ['play', 'playing', 'pause', 'ended', 'loadeddata', 'timeupdate'];
+            var events = ['play', 'playing', 'pause', 'ended', 'loadeddata', 'timeupdate', 'yt-navigate-finish', 'yt-page-data-updated'];
             for (var j = 0; j < events.length; j++) {
                 document.addEventListener(events[j], window.__zingReportState, true);
             }
+            window.addEventListener('yt-navigate-finish', function() {
+                window.__zingLastPlayerKey = '';
+                window.__zingCapturePlayerJson(true);
+                window.__zingReportState();
+            }, true);
             setInterval(window.__zingReportState, 700);
         }
         if (window.__zingReportState) {
@@ -295,13 +300,9 @@ fun YouTubeBrowserScreen(
     }
 
     val triggerQualityInspect: (Boolean) -> Unit = { forceRefresh ->
-        webViewHolder[0]?.evaluateJavascript(
-            "if (window.__zingCapturePlayerJson) window.__zingCapturePlayerJson(true);",
-            null
-        )
         val vid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
         val playerJson = synchronized(capturedPlayerJsonByVideoId) {
-            vid?.let { capturedPlayerJsonByVideoId[it] } ?: latestCapturedJson
+            if (vid != null) capturedPlayerJsonByVideoId[vid] else latestCapturedJson
         }
         val streams = synchronized(capturedStreamsByVideoId) {
             val keyList = vid?.let { capturedStreamsByVideoId[it] }
@@ -315,6 +316,40 @@ fun YouTubeBrowserScreen(
             playerJson,
             streams,
             forceRefresh
+        )
+        webViewHolder[0]?.evaluateJavascript(
+            """(function(){
+                if (window.__zingCapturePlayerJson) window.__zingCapturePlayerJson(true);
+                var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                var pr = (mp && typeof mp.getPlayerResponse === 'function') ? mp.getPlayerResponse() : window.ytInitialPlayerResponse;
+                return pr && pr.streamingData ? JSON.stringify(pr) : '';
+            })();""",
+            { rawResult ->
+                val unquoted = rawResult?.takeIf { it.length > 10 && it != "null" && it != "\"\"" }?.let { raw ->
+                    runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull() ?: raw
+                }
+                if (!unquoted.isNullOrBlank() && unquoted.contains("streamingData")) {
+                    val jsonVid = Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{6,})"""").find(unquoted)?.groupValues?.getOrNull(1)
+                    val targetVid = jsonVid ?: vid
+                    if (!targetVid.isNullOrBlank()) {
+                        synchronized(capturedPlayerJsonByVideoId) {
+                            capturedPlayerJsonByVideoId[targetVid] = unquoted
+                        }
+                    }
+                    latestCapturedJson = unquoted
+                    if (forceRefresh || playerJson.isNullOrBlank()) {
+                        if (vid == null || jsonVid == null || jsonVid == vid) {
+                            onInspectYouTubeQualities(
+                                currentUrl,
+                                currentTitle.takeIf { it.isNotBlank() && it != "YouTube" },
+                                unquoted,
+                                streams,
+                                false
+                            )
+                        }
+                    }
+                }
+            }
         )
     }
 
@@ -372,7 +407,8 @@ fun YouTubeBrowserScreen(
             @JavascriptInterface
             fun onPlayerResponseJson(url: String, json: String) {
                 if (json.isBlank()) return
-                val vid = VideoDownloadManager.extractYouTubeVideoId(url) ?: "active"
+                val jsonVid = Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{6,})"""").find(json)?.groupValues?.getOrNull(1)
+                val vid = jsonVid ?: VideoDownloadManager.extractYouTubeVideoId(url) ?: "active"
                 synchronized(capturedPlayerJsonByVideoId) {
                     capturedPlayerJsonByVideoId[vid] = json
                 }
@@ -385,14 +421,19 @@ fun YouTubeBrowserScreen(
         uiState.youtubeInspectedQualities,
         uiState.isInspectingYoutubeQualities,
         uiState.youtubeQualitiesInspectError,
-        latestCapturedJson
+        latestCapturedJson,
+        currentUrl
     ) {
+        val currentVid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
+        val matchingCaptured = synchronized(capturedPlayerJsonByVideoId) {
+            if (currentVid != null) capturedPlayerJsonByVideoId[currentVid] else latestCapturedJson
+        }
         when {
             uiState.youtubeInspectedQualities.isNotEmpty() -> uiState.youtubeInspectedQualities
             !uiState.isInspectingYoutubeQualities &&
                 uiState.youtubeQualitiesInspectError == null &&
-                !latestCapturedJson.isNullOrBlank() ->
-                VideoDownloadManager.parseAvailableYouTubeMp4Qualities(latestCapturedJson.orEmpty())
+                !matchingCaptured.isNullOrBlank() ->
+                VideoDownloadManager.parseAvailableYouTubeMp4Qualities(matchingCaptured)
             else -> emptyList()
         }
     }
@@ -895,10 +936,12 @@ fun YouTubeBrowserScreen(
                 onRetryInspect = { triggerQualityInspect(true) },
                 onStartDownload = { quality ->
                     val vid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
-                    val playerJson = uiState.youtubeInspectedPlayerJson
-                        ?: synchronized(capturedPlayerJsonByVideoId) {
-                            vid?.let { capturedPlayerJsonByVideoId[it] } ?: latestCapturedJson
-                        }
+                    val matchingCaptured = synchronized(capturedPlayerJsonByVideoId) {
+                        if (vid != null) capturedPlayerJsonByVideoId[vid] else latestCapturedJson
+                    }
+                    val playerJson = uiState.youtubeInspectedPlayerJson?.takeIf {
+                        vid == null || uiState.youtubeInspectedVideoId == null || uiState.youtubeInspectedVideoId == vid
+                    } ?: matchingCaptured
                     val streams = synchronized(capturedStreamsByVideoId) {
                         val keyList = vid?.let { capturedStreamsByVideoId[it] }
                             ?: capturedStreamsByVideoId["active"]

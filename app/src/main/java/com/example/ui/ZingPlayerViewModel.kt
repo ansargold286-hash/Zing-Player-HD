@@ -1827,7 +1827,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         lastDialogDownloadId = downloadId
         activeDownloadKeysById[downloadId] = key
         val displayTitle = titleHint?.takeIf { it.isNotBlank() } ?: "YouTube Video"
-        val effectivePlayerJson = capturedPlayerJson ?: _uiState.value.youtubeInspectedPlayerJson
+        val requestedVideoId = VideoDownloadManager.extractYouTubeVideoId(normalizedUrl)
+        val inspectedMatches = requestedVideoId == null ||
+            _uiState.value.youtubeInspectedVideoId == null ||
+            _uiState.value.youtubeInspectedVideoId == requestedVideoId
+        val effectivePlayerJson = capturedPlayerJson
+            ?: if (inspectedMatches) _uiState.value.youtubeInspectedPlayerJson else null
         upsertActiveDownload(
             ActiveDownloadItem(
                 id = downloadId,

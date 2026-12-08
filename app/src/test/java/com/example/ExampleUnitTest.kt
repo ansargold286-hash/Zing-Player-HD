@@ -394,4 +394,29 @@ class ExampleUnitTest {
             VideoDownloadManager.extractYouTubeVideoId("http://www.youtube.com/watch?v=LWMMdSk6_s0")
         )
     }
+
+    @Test
+    fun buildInterleavedTrackScheduleMaintainsChronologicalOrderAcrossMultiHourCounts() {
+        VideoDownloadManager.clearInternalCachesForTest()
+        // Simulate ~4-hour stream cadence: 3000 video samples (~33.3ms step) + 4700 audio samples (~21.3ms step)
+        val videoPts = (0 until 3000).map { it * 33_333L }
+        val audioPts = (0 until 4700).map { it * 21_333L }
+
+        val schedule = VideoDownloadManager.buildInterleavedTrackSchedule(videoPts, audioPts)
+        assertEquals(videoPts.size + audioPts.size, schedule.size)
+
+        var prevPts = -1L
+        var videoSwitches = 0
+        var prevIsVideo: Boolean? = null
+        for ((isVideo, pts) in schedule) {
+            assertTrue("Timestamps must remain chronologically non-decreasing ($prevPts -> $pts)", pts >= prevPts)
+            if (prevIsVideo != null && prevIsVideo != isVideo) {
+                videoSwitches++
+            }
+            prevPts = pts
+            prevIsVideo = isVideo
+        }
+        // Chronological interleaving must continually alternate between video and audio tracks
+        assertTrue("Expected frequent track interleaving, got $videoSwitches switches", videoSwitches > 2500)
+    }
 }

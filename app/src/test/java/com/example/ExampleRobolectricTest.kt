@@ -39,9 +39,19 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import java.io.File
+import java.net.InetSocketAddress
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1189,5 +1199,378 @@ class ExampleRobolectricTest {
         assertEquals(200_000_000L, qualities[0].estimatedSizeBytes)
         assertEquals(500_000_000L, qualities[1].estimatedSizeBytes)
         assertEquals(850_000_000L, qualities[2].estimatedSizeBytes)
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `long-form multi-chunk download recovers from chunk errors and verifies exact byte integrity`() {
+        runBlocking {
+        VideoDownloadManager.clearInternalCachesForTest()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val totalSize = 16 * 1024 * 1024 // 16 MB -> triggers chunked 5MB downloads (4 chunks + probe)
+        val sourceBytes = ByteArray(totalSize) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val chunkRequests = AtomicInteger(0)
+        val injectedFailures = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/videoplayback") { exchange ->
+            val rangeHeader = exchange.requestHeaders.getFirst("Range")
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                val rangeSpec = rangeHeader.removePrefix("bytes=").split("-")
+                val start = rangeSpec[0].toLong()
+                val reqEnd = rangeSpec.getOrNull(1)?.toLongOrNull() ?: (totalSize - 1L)
+                val end = minOf(reqEnd, totalSize - 1L)
+                val sliceLen = (end - start + 1L).toInt()
+
+                if (start >= 5L * 1024L * 1024L && injectedFailures.get() < 2) {
+                    injectedFailures.incrementAndGet()
+                    val err = "transient error".toByteArray()
+                    exchange.sendResponseHeaders(503, err.size.toLong())
+                    exchange.responseBody.use { it.write(err) }
+                    return@createContext
+                }
+
+                chunkRequests.incrementAndGet()
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/$totalSize")
+                exchange.sendResponseHeaders(206, sliceLen.toLong())
+                exchange.responseBody.use { out ->
+                    out.write(sourceBytes, start.toInt(), sliceLen)
+                }
+            } else {
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, totalSize.toLong())
+                exchange.responseBody.use { out -> out.write(sourceBytes) }
+            }
+        }
+        server.start()
+
+        try {
+            val port = server.address.port
+            val streamUrl = "http://127.0.0.1:$port/videoplayback?itag=18&clen=$totalSize"
+            val playerJson = """
+                {
+                  "videoDetails": { "videoId": "LongMov1234", "title": "Two Hour Epic" },
+                  "streamingData": {
+                    "formats": [
+                      {
+                        "itag": 18,
+                        "url": "$streamUrl",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "qualityLabel": "360p",
+                        "contentLength": "$totalSize"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+
+            val progressEvents = mutableListOf<Int>()
+            val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                context = app,
+                rawUrl = "https://www.youtube.com/watch?v=LongMov1234",
+                qualityLabel = "360p",
+                titleHint = "Two Hour Epic",
+                capturedPlayerJson = playerJson,
+                onProgress = { info -> progressEvents.add(info.percent) }
+            )
+
+            assertTrue("Expected Success outcome, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+            val success = outcome as com.example.data.VideoDownloadOutcome.Success
+            assertEquals(VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME, success.folderName)
+            assertEquals(totalSize.toLong(), success.totalBytes)
+            assertTrue("Expected multi-chunk requests + probe (>=4), got ${chunkRequests.get()}", chunkRequests.get() >= 4)
+            assertEquals(2, injectedFailures.get())
+            assertTrue("Expected 100% progress reported", progressEvents.contains(100))
+
+            val savedFile = File(success.savedFilePath!!)
+            assertTrue(savedFile.exists())
+            assertEquals(totalSize.toLong(), savedFile.length())
+            assertArrayEquals(sourceBytes, savedFile.readBytes())
+            savedFile.delete()
+        } finally {
+            server.stop(0)
+        }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `long-form candidate failover automatically switches to progressive fallback on 403`() {
+        runBlocking {
+        VideoDownloadManager.clearInternalCachesForTest()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fallbackSize = 11 * 1024 * 1024 // 11 MB progressive video (3 Range chunks)
+        val fallbackBytes = ByteArray(fallbackSize) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+        val adaptive403Hits = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/adaptive1080") { exchange ->
+            adaptive403Hits.incrementAndGet()
+            val body = "Forbidden".toByteArray()
+            exchange.sendResponseHeaders(403, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.createContext("/prog360") { exchange ->
+            val rangeHeader = exchange.requestHeaders.getFirst("Range")
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                val rangeSpec = rangeHeader.removePrefix("bytes=").split("-")
+                val start = rangeSpec[0].toLong()
+                val reqEnd = rangeSpec.getOrNull(1)?.toLongOrNull() ?: (fallbackSize - 1L)
+                val end = minOf(reqEnd, fallbackSize - 1L)
+                val sliceLen = (end - start + 1L).toInt()
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/$fallbackSize")
+                exchange.sendResponseHeaders(206, sliceLen.toLong())
+                exchange.responseBody.use { out -> out.write(fallbackBytes, start.toInt(), sliceLen) }
+            } else {
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, fallbackSize.toLong())
+                exchange.responseBody.use { out -> out.write(fallbackBytes) }
+            }
+        }
+        server.start()
+
+        try {
+            val port = server.address.port
+            val playerJson = """
+                {
+                  "videoDetails": { "videoId": "Failover123", "title": "Failover Movie" },
+                  "streamingData": {
+                    "formats": [
+                      {
+                        "itag": 18,
+                        "url": "http://127.0.0.1:$port/prog360?clen=$fallbackSize",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "qualityLabel": "360p",
+                        "contentLength": "$fallbackSize"
+                      }
+                    ],
+                    "adaptiveFormats": [
+                      {
+                        "itag": 137,
+                        "url": "http://127.0.0.1:$port/adaptive1080?clen=50000000",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "height": 1080,
+                        "qualityLabel": "1080p",
+                        "contentLength": "50000000"
+                      },
+                      {
+                        "itag": 140,
+                        "url": "http://127.0.0.1:$port/adaptive1080?clen=5000000",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "contentLength": "5000000"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+
+            val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                context = app,
+                rawUrl = "https://www.youtube.com/watch?v=Failover123",
+                qualityLabel = "1080p",
+                titleHint = "Failover Movie",
+                capturedPlayerJson = playerJson,
+                onProgress = { }
+            )
+
+            assertTrue("Expected failover Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+            val success = outcome as com.example.data.VideoDownloadOutcome.Success
+            assertTrue("Expected primary adaptive attempt first", adaptive403Hits.get() >= 1)
+            val savedFile = File(success.savedFilePath!!)
+            assertEquals(fallbackSize.toLong(), savedFile.length())
+            assertArrayEquals(fallbackBytes, savedFile.readBytes())
+            savedFile.delete()
+        } finally {
+            server.stop(0)
+        }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `hls manifest download retries transient segment failure and saves full video`() {
+        runBlocking {
+        VideoDownloadManager.clearInternalCachesForTest()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val seg1 = ByteArray(188 * 20) { 0x47 }
+        val seg2 = ByteArray(188 * 25) { 0x48 }
+        val seg3 = ByteArray(188 * 15) { 0x49 }
+        val expected = seg1 + seg2 + seg3
+        val seg2Attempts = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/master.m3u8") { exchange ->
+            val m3u = """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+                media720.m3u8
+            """.trimIndent().toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            exchange.sendResponseHeaders(200, m3u.size.toLong())
+            exchange.responseBody.use { it.write(m3u) }
+        }
+        server.createContext("/media720.m3u8") { exchange ->
+            val m3u = """
+                #EXTM3U
+                #EXTINF:5.0,
+                seg1.ts
+                #EXTINF:5.0,
+                seg2.ts
+                #EXTINF:5.0,
+                seg3.ts
+                #EXT-X-ENDLIST
+            """.trimIndent().toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            exchange.sendResponseHeaders(200, m3u.size.toLong())
+            exchange.responseBody.use { it.write(m3u) }
+        }
+        server.createContext("/seg1.ts") { exchange ->
+            exchange.sendResponseHeaders(200, seg1.size.toLong())
+            exchange.responseBody.use { it.write(seg1) }
+        }
+        server.createContext("/seg2.ts") { exchange ->
+            if (seg2Attempts.getAndIncrement() == 0) {
+                exchange.sendResponseHeaders(500, 0L)
+                exchange.responseBody.close()
+            } else {
+                exchange.sendResponseHeaders(200, seg2.size.toLong())
+                exchange.responseBody.use { it.write(seg2) }
+            }
+        }
+        server.createContext("/seg3.ts") { exchange ->
+            exchange.sendResponseHeaders(200, seg3.size.toLong())
+            exchange.responseBody.use { it.write(seg3) }
+        }
+        server.start()
+
+        try {
+            val port = server.address.port
+            val playerJson = """
+                {
+                  "videoDetails": { "videoId": "HlsRetry123", "title": "HLS Hour Stream" },
+                  "streamingData": {
+                    "hlsManifestUrl": "http://127.0.0.1:$port/master.m3u8"
+                  }
+                }
+            """.trimIndent()
+
+            val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                context = app,
+                rawUrl = "https://www.youtube.com/watch?v=HlsRetry123",
+                qualityLabel = "720p",
+                titleHint = "HLS Hour Stream",
+                capturedPlayerJson = playerJson,
+                onProgress = { }
+            )
+
+            assertTrue("Expected HLS Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+            val success = outcome as com.example.data.VideoDownloadOutcome.Success
+            assertEquals(2, seg2Attempts.get())
+            val savedFile = File(success.savedFilePath!!)
+            assertArrayEquals(expected, savedFile.readBytes())
+            savedFile.delete()
+        } finally {
+            server.stop(0)
+        }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `cancelling active download interrupts cleanly without orphan temp files`() {
+        runBlocking {
+        VideoDownloadManager.clearInternalCachesForTest()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val totalSize = 12 * 1024 * 1024
+        val firstChunk = ByteArray(5 * 1024 * 1024) { 0x2A }
+        val firstChunkServed = AtomicBoolean(false)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/slow") { exchange ->
+            val rangeHeader = exchange.requestHeaders.getFirst("Range")
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=0-")) {
+                val end = if (rangeHeader == "bytes=0-1") 1L else (firstChunk.size - 1L)
+                val len = (end + 1L).toInt()
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.responseHeaders.add("Content-Range", "bytes 0-$end/$totalSize")
+                exchange.sendResponseHeaders(206, len.toLong())
+                exchange.responseBody.use { it.write(firstChunk, 0, len) }
+                if (len > 2) firstChunkServed.set(true)
+            } else {
+                // Slow trickle on chunk 2 so cancellation occurs cleanly during active transfer
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.responseHeaders.add("Content-Range", "bytes 5242880-${totalSize - 1}/$totalSize")
+                exchange.sendResponseHeaders(206, (totalSize - firstChunk.size).toLong())
+                runCatching {
+                    exchange.responseBody.use { out ->
+                        repeat(30) {
+                            Thread.sleep(200)
+                            out.write(ByteArray(1024))
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val port = server.address.port
+            val playerJson = """
+                {
+                  "videoDetails": { "videoId": "Cancel12345", "title": "Cancel Test" },
+                  "streamingData": {
+                    "formats": [
+                      {
+                        "itag": 18,
+                        "url": "http://127.0.0.1:$port/slow?clen=$totalSize",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "qualityLabel": "360p",
+                        "contentLength": "$totalSize"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+
+            var outcome: com.example.data.VideoDownloadOutcome? = null
+            val job = launch(Dispatchers.IO) {
+                outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=Cancel12345",
+                    qualityLabel = "360p",
+                    titleHint = "Cancel Test",
+                    capturedPlayerJson = playerJson,
+                    onProgress = { }
+                )
+            }
+
+            val waitStart = System.currentTimeMillis()
+            while (!firstChunkServed.get() && System.currentTimeMillis() - waitStart < 4000L) {
+                delay(25)
+            }
+            assertTrue("First chunk should have started before cancel", firstChunkServed.get())
+            delay(50)
+            job.cancel()
+            val cancelStart = System.currentTimeMillis()
+            job.join()
+            val cancelElapsed = System.currentTimeMillis() - cancelStart
+            assertTrue("Cancel should stop cleanly without hanging (took ${cancelElapsed}ms)", cancelElapsed < 4000L)
+            assertNull("Cancelled download must throw CancellationException rather than returning Success", outcome)
+            val tmpFiles = File(app.cacheDir, "zing_dl_tmp").listFiles().orEmpty()
+            assertEquals(0, tmpFiles.size)
+        } finally {
+            server.stop(0)
+        }
+        }
     }
 }
