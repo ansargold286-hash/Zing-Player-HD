@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
@@ -57,7 +58,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
@@ -101,6 +104,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.data.CapturedYouTubeStream
 import com.example.data.VideoDownloadManager
+import com.example.data.YouTubePlaylistEntry
 import com.example.data.YouTubeQualityOption
 import com.example.ui.ZingUiState
 import com.example.ui.components.KeepScreenAwakeEffect
@@ -194,6 +198,45 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
                     window.__zingCapturePlayerJson(false);
                 } catch (e) {}
             };
+            window.__zingCollectPlaylistEntries = function() {
+                try {
+                    if (!window.ZingYouTubeBridge || !window.ZingYouTubeBridge.onPlaylistEntriesJson) return '[]';
+                    var results = [];
+                    var seen = {};
+                    function addEntry(vid, title, dur) {
+                        if (!vid || !/^[A-Za-z0-9_-]{11}$/.test(vid) || seen[vid]) return;
+                        seen[vid] = true;
+                        var cleanTitle = (title || '').replace(/\s+/g, ' ').trim();
+                        if (!cleanTitle) cleanTitle = 'YouTube Video (' + vid + ')';
+                        results.push({
+                            videoId: vid,
+                            title: cleanTitle,
+                            watchUrl: 'https://www.youtube.com/watch?v=' + vid,
+                            durationText: (dur || '').trim()
+                        });
+                    }
+                    var links = document.querySelectorAll('a[href*="watch?v="]');
+                    for (var k = 0; k < links.length; k++) {
+                        var a = links[k];
+                        var hrefAttr = a.getAttribute('href') || '';
+                        var mVid = hrefAttr.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+                        if (!mVid) continue;
+                        var hasList = hrefAttr.indexOf('list=') !== -1 || (window.location.href || '').indexOf('list=') !== -1;
+                        if (!hasList) continue;
+                        var container = a.closest('ytm-playlist-video-renderer, ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, ytm-playlist-panel-video-renderer, li, div');
+                        var titleNode = container ? container.querySelector('#video-title, h3, h4, .media-item-headline, span[role="heading"]') : null;
+                        var durNode = container ? container.querySelector('.badge-shape-wiz__text, ytd-thumbnail-overlay-time-status-renderer, .ytm-thumbnail-overlay-time-status-renderer') : null;
+                        var t = (titleNode && titleNode.innerText) || a.getAttribute('title') || a.innerText || '';
+                        var d = (durNode && durNode.innerText) || '';
+                        addEntry(mVid[1], t, d);
+                    }
+                    var payload = JSON.stringify(results);
+                    window.ZingYouTubeBridge.onPlaylistEntriesJson(window.location.href || '', payload);
+                    return payload;
+                } catch (e) {
+                    return '[]';
+                }
+            };
             var events = ['play', 'playing', 'pause', 'ended', 'loadeddata', 'timeupdate', 'yt-navigate-finish', 'yt-page-data-updated'];
             for (var j = 0; j < events.length; j++) {
                 document.addEventListener(events[j], window.__zingReportState, true);
@@ -201,6 +244,7 @@ private const val YOUTUBE_VIDEO_STATE_OBSERVER_JS = """
             window.addEventListener('yt-navigate-finish', function() {
                 window.__zingLastPlayerKey = '';
                 window.__zingCapturePlayerJson(true);
+                window.__zingCollectPlaylistEntries();
                 window.__zingReportState();
             }, true);
             setInterval(window.__zingReportState, 700);
@@ -236,9 +280,22 @@ fun YouTubeBrowserScreen(
     onOpenDownloads: () -> Unit = {},
     onCloseDownloads: () -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
+    onToggleDownloadSettings: () -> Unit = {},
+    onSelectCustomDownloadFolder: (Uri?) -> Unit = {},
+    onClearCustomDownloadFolder: () -> Unit = {},
+    onSetAllowWifiDownload: (Boolean) -> Unit = {},
+    onSetAllowMobileDataDownload: (Boolean) -> Unit = {},
+    onSetMaxConcurrentDownloads: (Int) -> Unit = {},
     onOpenDownloader: () -> Unit = {},
+    onOpenTikTok: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    resolvedPlaylistEntries: List<YouTubePlaylistEntry> = emptyList(),
+    isResolvingPlaylist: Boolean = false,
+    playlistErrorMessage: String? = null,
+    onInspectPlaylist: (String, List<YouTubePlaylistEntry>) -> Unit = { _, _ -> },
+    onDownloadPlaylist: (List<YouTubePlaylistEntry>, String) -> Unit = { _, _ -> },
+    onClearPlaylistState: () -> Unit = {},
     initialPageUrl: String = YOUTUBE_MOBILE_URL,
     initialVideoPlaying: Boolean = false,
     initialCapturedPlayerJson: String? = null
@@ -249,11 +306,13 @@ fun YouTubeBrowserScreen(
     var isVideoPlaying by remember { mutableStateOf(initialVideoPlaying) }
     var pageLoadProgress by remember { mutableIntStateOf(0) }
     var showQualityDialog by remember { mutableStateOf(false) }
+    var showPlaylistDialog by remember { mutableStateOf(false) }
     var isSearchActive by remember { mutableStateOf(false) }
     var searchQueryText by remember { mutableStateOf("") }
     var menuExpanded by remember { mutableStateOf(false) }
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+    var capturedPlaylistEntries by remember { mutableStateOf<List<YouTubePlaylistEntry>>(emptyList()) }
 
     val capturedPlayerJsonByVideoId = remember {
         java.util.Collections.synchronizedMap(LinkedHashMap<String, String>())
@@ -353,10 +412,45 @@ fun YouTubeBrowserScreen(
         )
     }
 
+    val currentPlaylistId = remember(currentUrl) {
+        VideoDownloadManager.extractYouTubePlaylistId(currentUrl)
+    }
+
+    LaunchedEffect(currentPlaylistId) {
+        capturedPlaylistEntries = emptyList()
+        if (currentPlaylistId == null) {
+            showPlaylistDialog = false
+            onClearPlaylistState()
+        }
+    }
+
+    val triggerPlaylistInspect: () -> Unit = {
+        val snapshot = capturedPlaylistEntries
+        onInspectPlaylist(currentUrl, snapshot)
+        webViewHolder[0]?.evaluateJavascript(
+            "(function(){ return window.__zingCollectPlaylistEntries ? window.__zingCollectPlaylistEntries() : '[]'; })();"
+        ) { rawResult ->
+            val unquoted = rawResult?.takeIf { it.length > 4 && it != "null" && it != "\"[]\"" }?.let { raw ->
+                runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull() ?: raw
+            }
+            if (!unquoted.isNullOrBlank()) {
+                val parsed = parseCapturedPlaylistJson(unquoted)
+                if (parsed.isNotEmpty()) {
+                    capturedPlaylistEntries = parsed
+                    onInspectPlaylist(currentUrl, parsed)
+                }
+            }
+        }
+    }
+
     val handleBackNavigation: () -> Unit = {
         val wv = webViewHolder[0]
         when {
             uiState.showDownloadsDialog -> onCloseDownloads()
+            showPlaylistDialog -> {
+                showPlaylistDialog = false
+                onClearPlaylistState()
+            }
             showQualityDialog -> showQualityDialog = false
             isSearchActive -> isSearchActive = false
             customFullscreenView != null -> {
@@ -413,6 +507,16 @@ fun YouTubeBrowserScreen(
                     capturedPlayerJsonByVideoId[vid] = json
                 }
                 latestCapturedJson = json
+            }
+
+            @JavascriptInterface
+            fun onPlaylistEntriesJson(url: String, json: String) {
+                val parsed = parseCapturedPlaylistJson(json)
+                if (parsed.isNotEmpty()) {
+                    webViewHolder[0]?.post {
+                        capturedPlaylistEntries = parsed
+                    }
+                }
             }
         }
     }
@@ -475,112 +579,39 @@ fun YouTubeBrowserScreen(
                         )
                     }
 
-                    if (isSearchActive) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 42.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(CardDark)
-                                .border(1.dp, CyanAccent, RoundedCornerShape(20.dp))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = null,
-                                tint = CyanAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            BasicTextField(
-                                value = searchQueryText,
-                                onValueChange = { searchQueryText = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
-                                cursorBrush = SolidColor(CyanAccent),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { submitSearchOrUrl() }),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("youtube_search_input"),
-                                decorationBox = { inner ->
-                                    Box {
-                                        if (searchQueryText.isEmpty()) {
-                                            Text(
-                                                text = "Search YouTube or paste link...",
-                                                color = TextDim,
-                                                fontSize = 12.5.sp,
-                                                maxLines = 1
-                                            )
-                                        }
-                                        inner()
-                                    }
-                                }
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(IndigoCore)
-                                    .clickable(onClick = submitSearchOrUrl)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .testTag("youtube_search_submit")
-                            ) {
-                                Text("Go", color = TextWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                            IconButton(
-                                onClick = {
-                                    if (searchQueryText.isNotEmpty()) {
-                                        searchQueryText = ""
-                                    } else {
-                                        isSearchActive = false
-                                    }
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Clear search",
-                                    tint = TextSlate,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(CardDark)
-                                .border(1.dp, SubtleStroke, RoundedCornerShape(20.dp))
-                                .clickable { isSearchActive = true }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .testTag("youtube_url_pill"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Lock,
-                                contentDescription = null,
-                                tint = Color(0xFF4ADE80),
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Icon(
-                                imageVector = Icons.Filled.PlayCircle,
-                                contentDescription = null,
-                                tint = Color(0xFFFF4D4D),
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = currentTitle.ifBlank { "YouTube" },
-                                color = TextWhite,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(CardDark)
+                            .border(1.dp, SubtleStroke, RoundedCornerShape(20.dp))
+                            .clickable { isSearchActive = !isSearchActive }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("youtube_url_pill"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = Color(0xFF4ADE80),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.PlayCircle,
+                            contentDescription = null,
+                            tint = Color(0xFFFF4D4D),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = currentTitle.ifBlank { "YouTube" },
+                            color = TextWhite,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
 
@@ -602,6 +633,38 @@ fun YouTubeBrowserScreen(
                         )
                     }
 
+                    val activeCount = uiState.activeDownloads.size
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        IconButton(
+                            onClick = onOpenDownloads,
+                            modifier = Modifier.testTag("youtube_downloads_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = if (activeCount > 0) "Downloads ($activeCount)" else "Downloads",
+                                tint = if (activeCount > 0) CyanAccent else TextWhite
+                            )
+                        }
+                        if (activeCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 6.dp, end = 6.dp)
+                                    .clip(CircleShape)
+                                    .background(CyanAccent)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    .testTag("youtube_downloads_badge"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = activeCount.toString(),
+                                    color = Color(0xFF0A0D1C),
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
+
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
@@ -620,21 +683,6 @@ fun YouTubeBrowserScreen(
                                 onDismissRequest = { menuExpanded = false },
                                 containerColor = CardElevated
                             ) {
-                                DropdownMenuItem(
-                                    text = {
-                                        val count = uiState.activeDownloads.size
-                                        Text(
-                                            text = if (count > 0) "Downloads ($count)" else "Downloads",
-                                            color = TextWhite
-                                        )
-                                    },
-                                    leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null, tint = CyanAccent) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onOpenDownloads()
-                                    },
-                                    modifier = Modifier.testTag("youtube_menu_downloads")
-                                )
                                 DropdownMenuItem(
                                     text = { Text("Refresh Page", color = TextWhite) },
                                     leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = CyanAccent) },
@@ -658,6 +706,15 @@ fun YouTubeBrowserScreen(
                                         onOpenTrash()
                                     },
                                     modifier = Modifier.testTag("youtube_menu_trash")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("TikTok", color = TextWhite) },
+                                    leadingIcon = { Icon(Icons.Filled.MusicNote, contentDescription = null, tint = CyanAccent) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenTikTok()
+                                    },
+                                    modifier = Modifier.testTag("youtube_menu_tiktok")
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Video Downloader", color = TextWhite) },
@@ -690,6 +747,86 @@ fun YouTubeBrowserScreen(
                             contentDescription = "Close YouTube",
                             tint = TextWhite
                         )
+                    }
+                }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(visible = isSearchActive) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MidnightTop)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(CardDark)
+                            .border(1.dp, CyanAccent, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = CyanAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        BasicTextField(
+                            value = searchQueryText,
+                            onValueChange = { searchQueryText = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = TextWhite, fontSize = 13.sp),
+                            cursorBrush = SolidColor(CyanAccent),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { submitSearchOrUrl() }),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("youtube_search_input"),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (searchQueryText.isEmpty()) {
+                                        Text(
+                                            text = "Search YouTube or paste link...",
+                                            color = TextDim,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    inner()
+                                }
+                            }
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(IndigoCore)
+                                .clickable(onClick = submitSearchOrUrl)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("youtube_search_submit")
+                        ) {
+                            Text("Go", color = TextWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(
+                            onClick = {
+                                if (searchQueryText.isNotEmpty()) {
+                                    searchQueryText = ""
+                                } else {
+                                    isSearchActive = false
+                                }
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Clear search",
+                                tint = TextSlate,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -868,58 +1005,140 @@ fun YouTubeBrowserScreen(
                     )
                 }
 
-                // Permanent Floating Side Download Button always visible inside YouTube screen
+                // Permanent Floating Side Download Buttons inside YouTube screen
+                val isPlaylistPage = remember(currentUrl) {
+                    VideoDownloadManager.isYouTubePlaylistUrl(currentUrl)
+                }
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = !showQualityDialog && !uiState.showDownloadsDialog,
+                    visible = !showQualityDialog && !showPlaylistDialog && !uiState.showDownloadsDialog,
                     enter = fadeIn() + scaleIn(initialScale = 0.85f),
                     exit = fadeOut() + scaleOut(targetScale = 0.85f),
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .shadow(12.dp, RoundedCornerShape(24.dp))
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    colors = listOf(IndigoDeep, IndigoCore)
-                                )
-                            )
-                            .border(1.2.dp, CyanAccent.copy(alpha = 0.85f), RoundedCornerShape(24.dp))
-                            .clickable {
-                                triggerQualityInspect(false)
-                                showQualityDialog = true
-                            }
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .testTag("youtube_floating_download_button"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
+                        if (isPlaylistPage) {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .shadow(12.dp, RoundedCornerShape(24.dp))
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(Color(0xFF19244A), Color(0xFF283A75))
+                                        )
+                                    )
+                                    .border(1.2.dp, VioletBright.copy(alpha = 0.9f), RoundedCornerShape(24.dp))
+                                    .clickable {
+                                        triggerPlaylistInspect()
+                                        showPlaylistDialog = true
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("youtube_download_playlist_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(VioletBright.copy(alpha = 0.22f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlaylistPlay,
+                                        contentDescription = "Download playlist",
+                                        tint = CyanAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Download Playlist",
+                                    color = TextWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Row(
                             modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(CyanAccent.copy(alpha = 0.18f)),
-                            contentAlignment = Alignment.Center
+                                .heightIn(min = 48.dp)
+                                .shadow(12.dp, RoundedCornerShape(24.dp))
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        colors = listOf(IndigoDeep, IndigoCore)
+                                    )
+                                )
+                                .border(1.2.dp, CyanAccent.copy(alpha = 0.85f), RoundedCornerShape(24.dp))
+                                .clickable {
+                                    triggerQualityInspect(false)
+                                    showQualityDialog = true
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("youtube_floating_download_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Download,
-                                contentDescription = "Download playing video",
-                                tint = CyanAccent,
-                                modifier = Modifier.size(16.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(CyanAccent.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Download,
+                                    contentDescription = "Download playing video",
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = "Download",
+                                color = TextWhite,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                        Text(
-                            text = "Download",
-                            color = TextWhite,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
                     }
                 }
             }
+        }
+
+        if (showPlaylistDialog) {
+            val combinedEntries = remember(resolvedPlaylistEntries, capturedPlaylistEntries) {
+                val merged = LinkedHashMap<String, YouTubePlaylistEntry>()
+                resolvedPlaylistEntries.forEach { merged.putIfAbsent(it.videoId, it) }
+                capturedPlaylistEntries.forEach { entry ->
+                    val existing = merged[entry.videoId]
+                    if (existing == null || existing.title.startsWith("YouTube Video (")) {
+                        merged[entry.videoId] = entry
+                    }
+                }
+                merged.values.toList()
+            }
+            YouTubePlaylistDownloadDialog(
+                playlistEntries = combinedEntries,
+                isResolving = isResolvingPlaylist,
+                errorMessage = playlistErrorMessage,
+                customDownloadDisplayPath = uiState.preferences.customDownloadDisplayPath,
+                onRetry = triggerPlaylistInspect,
+                onDownloadAll = { entries, quality ->
+                    onDownloadPlaylist(entries, quality)
+                    showPlaylistDialog = false
+                    onClearPlaylistState()
+                },
+                onClose = {
+                    showPlaylistDialog = false
+                    onClearPlaylistState()
+                }
+            )
         }
 
         // Quality selection popup with genuine inspected MP4 qualities only
@@ -967,6 +1186,12 @@ fun YouTubeBrowserScreen(
                 lastDownloadedFolderName = uiState.lastDownloadedFolderName,
                 lastDownloadedMediaUri = uiState.lastDownloadedMediaUri,
                 lastDownloadedSizeBytes = uiState.lastDownloadedSizeBytes,
+                activeDownloadsCount = uiState.activeDownloads.size,
+                customDownloadDisplayPath = uiState.preferences.customDownloadDisplayPath,
+                onOpenDownloads = {
+                    showQualityDialog = false
+                    onOpenDownloads()
+                },
                 onPlayNow = {
                     showQualityDialog = false
                     onPlayLastDownloaded()
@@ -986,7 +1211,21 @@ fun YouTubeBrowserScreen(
         ) {
             DownloadsManagerOverlay(
                 activeDownloads = uiState.activeDownloads,
+                preferences = uiState.preferences,
+                showDownloadSettings = uiState.showDownloadSettings,
+                lastDownloadedTitle = uiState.lastDownloadedTitle,
+                lastDownloadedFolderName = uiState.lastDownloadedFolderName,
+                lastDownloadedMediaUri = uiState.lastDownloadedMediaUri,
+                lastDownloadedSizeBytes = uiState.lastDownloadedSizeBytes,
                 onCancelDownload = onCancelDownload,
+                onToggleDownloadSettings = onToggleDownloadSettings,
+                onSelectCustomFolder = onSelectCustomDownloadFolder,
+                onClearCustomFolder = onClearCustomDownloadFolder,
+                onSetAllowWifi = onSetAllowWifiDownload,
+                onSetAllowMobileData = onSetAllowMobileDataDownload,
+                onSetMaxConcurrent = onSetMaxConcurrentDownloads,
+                onPlayLastDownloaded = onPlayLastDownloaded,
+                onOpenLastDownloadedFolder = onOpenLastDownloadedFolder,
                 onClose = onCloseDownloads
             )
         }
@@ -1015,6 +1254,9 @@ private fun YouTubeQualityDownloadDialog(
     lastDownloadedFolderName: String? = null,
     lastDownloadedMediaUri: String? = null,
     lastDownloadedSizeBytes: Long = 0L,
+    activeDownloadsCount: Int = 0,
+    customDownloadDisplayPath: String? = null,
+    onOpenDownloads: () -> Unit = {},
     onRetryInspect: () -> Unit = {},
     onStartDownload: (String) -> Unit,
     onPlayNow: () -> Unit = {},
@@ -1136,7 +1378,11 @@ private fun YouTubeQualityDownloadDialog(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Saves directly to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}",
+                    text = if (!customDownloadDisplayPath.isNullOrBlank()) {
+                        "Saves directly to $customDownloadDisplayPath"
+                    } else {
+                        "Saves directly to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}"
+                    },
                     color = CyanAccent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
@@ -1357,7 +1603,339 @@ private fun YouTubeQualityDownloadDialog(
                 }
             }
 
-            val canStartDownload = progress == null && !isInspecting && selectedQuality.isNotBlank()
+            val canStartDownload = !isInspecting && selectedQuality.isNotBlank()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (activeDownloadsCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenDownloads)
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                            .testTag("yt_open_queue_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Downloads ($activeDownloadsCount)",
+                            color = CyanAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onClose)
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Cancel", color = TextSlate, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (canStartDownload) {
+                                    Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore))
+                                } else {
+                                    Brush.horizontalGradient(listOf(CardDark, CardDark))
+                                }
+                            )
+                            .clickable(enabled = canStartDownload, onClick = triggerDownload)
+                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                            .testTag("yt_confirm_download_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (progress != null || activeDownloadsCount > 0) "Add to Queue" else "Download",
+                            color = if (canStartDownload) TextWhite else TextDim,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun parseCapturedPlaylistJson(jsonText: String): List<YouTubePlaylistEntry> {
+    if (jsonText.isBlank()) return emptyList()
+    return runCatching {
+        val arr = org.json.JSONArray(jsonText)
+        val entries = ArrayList<YouTubePlaylistEntry>(arr.length())
+        val seen = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val vid = obj.optString("videoId").trim()
+            if (vid.length != 11 || !seen.add(vid)) continue
+            val title = obj.optString("title").trim().ifBlank { "YouTube Video ($vid)" }
+            val watchUrl = obj.optString("watchUrl").trim().ifBlank {
+                "https://www.youtube.com/watch?v=$vid"
+            }
+            val dur = obj.optString("durationText").trim().takeIf { it.isNotBlank() }
+            entries.add(
+                YouTubePlaylistEntry(
+                    videoId = vid,
+                    title = title,
+                    watchUrl = watchUrl,
+                    durationText = dur
+                )
+            )
+        }
+        entries
+    }.getOrDefault(emptyList())
+}
+
+@Composable
+private fun YouTubePlaylistDownloadDialog(
+    playlistEntries: List<YouTubePlaylistEntry>,
+    isResolving: Boolean,
+    errorMessage: String?,
+    customDownloadDisplayPath: String?,
+    onRetry: () -> Unit,
+    onDownloadAll: (List<YouTubePlaylistEntry>, String) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var selectedQuality by remember { mutableStateOf("720p") }
+    val qualityOptions = remember { listOf("360p", "480p", "720p", "1080p") }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    val triggerDownload: () -> Unit = {
+        if (playlistEntries.isNotEmpty()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                runCatching {
+                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            onDownloadAll(playlistEntries, selectedQuality)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("youtube_playlist_dialog"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color(0xA6000000))
+                .clickable(onClick = onClose)
+        )
+        Column(
+            modifier = Modifier
+                .padding(16.dp)
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF12152B))
+                .border(1.dp, VioletBright.copy(alpha = 0.6f), RoundedCornerShape(18.dp))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlaylistPlay,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = "Download Playlist",
+                        color = TextWhite,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close", tint = TextSlate)
+                }
+            }
+
+            Text(
+                text = if (!customDownloadDisplayPath.isNullOrBlank()) {
+                    "Saves to $customDownloadDisplayPath"
+                } else {
+                    "Saves to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}"
+                },
+                color = CyanAccent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+
+            when {
+                isResolving && playlistEntries.isEmpty() -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardDark)
+                            .border(1.dp, SubtleStroke, RoundedCornerShape(12.dp))
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = CyanAccent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Detecting playlist videos...",
+                            color = TextSlate,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+                playlistEntries.isNotEmpty() -> {
+                    Text(
+                        text = "Detected ${playlistEntries.size} video(s)",
+                        color = TextWhite,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("playlist_detected_count")
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardDark)
+                            .border(1.dp, SubtleStroke, RoundedCornerShape(12.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        playlistEntries.forEachIndexed { idx, entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${idx + 1}. ${entry.title}",
+                                    color = TextWhite,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!entry.durationText.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = entry.durationText,
+                                        color = CyanAccent,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardDark)
+                            .border(1.dp, Color(0x66FCA5A5), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = errorMessage ?: "No videos detected in playlist yet.",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(IndigoCore)
+                                .clickable(onClick = onRetry)
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text("Retry", color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "Playlist Video Quality",
+                color = TextWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                qualityOptions.forEach { q ->
+                    val selected = selectedQuality == q
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) IndigoCore else CardDark)
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) CyanAccent else SubtleStroke,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { selectedQuality = q }
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
+                            .testTag("playlist_quality_$q"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = q,
+                            color = TextWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            val canStart = playlistEntries.isNotEmpty()
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -1379,20 +1957,24 @@ private fun YouTubeQualityDownloadDialog(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (canStartDownload) {
+                            if (canStart) {
                                 Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore))
                             } else {
                                 Brush.horizontalGradient(listOf(CardDark, CardDark))
                             }
                         )
-                        .clickable(enabled = canStartDownload, onClick = triggerDownload)
-                        .padding(horizontal = 20.dp, vertical = 10.dp)
-                        .testTag("yt_confirm_download_button"),
+                        .clickable(enabled = canStart, onClick = triggerDownload)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("confirm_download_playlist_button"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (progress != null) "Downloading..." else "Download",
-                        color = if (canStartDownload) TextWhite else TextDim,
+                        text = if (playlistEntries.isNotEmpty()) {
+                            "Download Playlist (${playlistEntries.size})"
+                        } else {
+                            "Download Playlist"
+                        },
+                        color = if (canStart) TextWhite else TextDim,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )

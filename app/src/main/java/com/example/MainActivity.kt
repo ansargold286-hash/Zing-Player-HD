@@ -26,6 +26,7 @@ import com.example.ui.ZingPlayerViewModel
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
+import com.example.ui.screens.TikTokBrowserScreen
 import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
 
@@ -33,6 +34,7 @@ const val ROUTE_HOME = "home"
 const val ROUTE_PLAYER = "player"
 const val ROUTE_SHORTS = "shorts"
 const val ROUTE_YOUTUBE = "youtube"
+const val ROUTE_TIKTOK = "tiktok"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
@@ -163,11 +165,23 @@ class MainActivity : ComponentActivity() {
                                     launchSingleTop = true
                                 }
                             },
+                            onOpenTikTok = {
+                                viewModel.openTikTokWithUrl(null)
+                                navController.navigate(ROUTE_TIKTOK) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onOpenDownloader = viewModel::openDownloaderDialog,
                             onCloseDownloader = viewModel::closeDownloaderDialog,
-                            onOpenDownloads = viewModel::openDownloadsDialog,
+                            onOpenDownloads = { viewModel.openDownloadsDialog() },
                             onCloseDownloads = viewModel::closeDownloadsDialog,
                             onCancelDownload = viewModel::cancelActiveDownload,
+                            onToggleDownloadSettings = viewModel::toggleDownloadSettings,
+                            onSelectCustomDownloadFolder = viewModel::setCustomDownloadLocation,
+                            onClearCustomDownloadFolder = viewModel::clearCustomDownloadLocation,
+                            onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
+                            onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
+                            onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
                             onStartVideoDownload = viewModel::startVideoDownload,
                             onPlayLastDownloaded = {
                                 if (viewModel.playLastDownloadedVideo()) {
@@ -213,6 +227,10 @@ class MainActivity : ComponentActivity() {
                             onShowToast = viewModel::showToast,
                             onToggleVideoSelection = viewModel::toggleVideoSelection,
                             onClearVideoSelection = viewModel::clearVideoSelection,
+                            onCopySelectedVideos = viewModel::copySelectedVideos,
+                            onCutSelectedVideos = viewModel::cutSelectedVideos,
+                            onPasteClipboardVideos = { viewModel.pasteClipboardVideosToCurrentFolder() },
+                            onCancelClipboardOperation = viewModel::cancelClipboardOperation,
                             onRequestDeleteSelected = viewModel::requestDeleteSelectedVideos,
                             onConfirmDeleteSelected = viewModel::confirmDeleteSelectedVideos,
                             onCancelDeleteSelected = viewModel::cancelDeleteSelectedVideos,
@@ -248,9 +266,83 @@ class MainActivity : ComponentActivity() {
                                 viewModel.openLastDownloadedFolder()
                                 navController.popBackStack()
                             },
-                            onOpenDownloads = viewModel::openDownloadsDialog,
+                            onOpenDownloads = { viewModel.openDownloadsDialog() },
                             onCloseDownloads = viewModel::closeDownloadsDialog,
                             onCancelDownload = viewModel::cancelActiveDownload,
+                            onToggleDownloadSettings = viewModel::toggleDownloadSettings,
+                            onSelectCustomDownloadFolder = viewModel::setCustomDownloadLocation,
+                            onClearCustomDownloadFolder = viewModel::clearCustomDownloadLocation,
+                            onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
+                            onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
+                            onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
+                            onOpenDownloader = {
+                                viewModel.openDownloaderDialog()
+                                navController.popBackStack()
+                            },
+                            onOpenTikTok = {
+                                viewModel.openTikTokWithUrl(null)
+                                navController.navigate(ROUTE_TIKTOK) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onOpenTrash = {
+                                viewModel.openDeletedVideosScreen()
+                                navController.popBackStack()
+                            },
+                            onOpenSettings = {
+                                viewModel.openSettingsDialog()
+                                navController.popBackStack()
+                            },
+                            resolvedPlaylistEntries = uiState.youtubePlaylistEntries,
+                            isResolvingPlaylist = uiState.isResolvingPlaylist,
+                            playlistErrorMessage = uiState.youtubePlaylistError,
+                            onInspectPlaylist = viewModel::resolveYouTubePlaylist,
+                            onDownloadPlaylist = viewModel::startYouTubePlaylistDownload,
+                            onClearPlaylistState = viewModel::clearYouTubePlaylistState,
+                            initialPageUrl = uiState.youtubeInitialUrl
+                        )
+                    }
+
+                    composable(ROUTE_TIKTOK) {
+                        TikTokBrowserScreen(
+                            uiState = uiState,
+                            onClose = { navController.popBackStack() },
+                            onStartTikTokDownload = { pageUrl, quality, titleHint, capturedStreamUrl, capturedHeaders ->
+                                viewModel.startVideoDownload(
+                                    url = pageUrl,
+                                    qualityLabel = quality,
+                                    titleHint = titleHint,
+                                    capturedStreamUrl = capturedStreamUrl,
+                                    capturedHeaders = capturedHeaders
+                                )
+                            },
+                            onPlayLastDownloaded = {
+                                if (viewModel.playLastDownloadedVideo()) {
+                                    navController.popBackStack()
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onOpenLastDownloadedFolder = {
+                                viewModel.openLastDownloadedFolder()
+                                navController.popBackStack()
+                            },
+                            onOpenDownloads = { viewModel.openDownloadsDialog() },
+                            onCloseDownloads = viewModel::closeDownloadsDialog,
+                            onCancelDownload = viewModel::cancelActiveDownload,
+                            onToggleDownloadSettings = viewModel::toggleDownloadSettings,
+                            onSelectCustomDownloadFolder = viewModel::setCustomDownloadLocation,
+                            onClearCustomDownloadFolder = viewModel::clearCustomDownloadLocation,
+                            onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
+                            onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
+                            onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
+                            onOpenYouTube = {
+                                viewModel.openYouTubeWithUrl(null)
+                                navController.navigate(ROUTE_YOUTUBE) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onOpenDownloader = {
                                 viewModel.openDownloaderDialog()
                                 navController.popBackStack()
@@ -263,7 +355,7 @@ class MainActivity : ComponentActivity() {
                                 viewModel.openSettingsDialog()
                                 navController.popBackStack()
                             },
-                            initialPageUrl = uiState.youtubeInitialUrl
+                            initialPageUrl = uiState.tiktokInitialUrl
                         )
                     }
 

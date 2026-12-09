@@ -42,6 +42,11 @@ sealed interface ThumbnailSource {
     data class LocalVideoUri(val uri: Uri) : ThumbnailSource
 }
 
+enum class SelectionClipboardMode {
+    COPY,
+    CUT
+}
+
 data class VideoItem(
     val id: String,
     val title: String,
@@ -54,7 +59,8 @@ data class VideoItem(
     val thumbnail: ThumbnailSource,
     val fallbackCaption: String,
     val isDeviceVideo: Boolean = true,
-    val hasKnownDuration: Boolean = durationSec > 0L
+    val hasKnownDuration: Boolean = durationSec > 0L,
+    val relativePath: String? = null
 )
 
 /**

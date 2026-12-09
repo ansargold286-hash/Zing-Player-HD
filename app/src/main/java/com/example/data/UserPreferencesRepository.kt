@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -33,7 +34,12 @@ data class UserPreferences(
     val permanentlyRemovedIds: Set<String> = emptySet(),
     val lastActiveRouteIsShorts: Boolean = false,
     val lastShortVideoId: String? = null,
-    val lastShortPositionMs: Long = 0L
+    val lastShortPositionMs: Long = 0L,
+    val customDownloadTreeUri: String? = null,
+    val customDownloadDisplayPath: String? = null,
+    val allowWifiDownload: Boolean = true,
+    val allowMobileDataDownload: Boolean = true,
+    val maxConcurrentDownloads: Int = 3
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -55,6 +61,11 @@ class UserPreferencesRepository(private val context: Context) {
         val LAST_ACTIVE_ROUTE_IS_SHORTS = booleanPreferencesKey("last_active_route_is_shorts")
         val LAST_SHORT_VIDEO_ID = stringPreferencesKey("last_short_video_id")
         val LAST_SHORT_POSITION_MS = longPreferencesKey("last_short_position_ms")
+        val CUSTOM_DOWNLOAD_TREE_URI = stringPreferencesKey("custom_download_tree_uri")
+        val CUSTOM_DOWNLOAD_DISPLAY_PATH = stringPreferencesKey("custom_download_display_path")
+        val ALLOW_WIFI_DOWNLOAD = booleanPreferencesKey("allow_wifi_download")
+        val ALLOW_MOBILE_DATA_DOWNLOAD = booleanPreferencesKey("allow_mobile_data_download")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -77,6 +88,11 @@ class UserPreferencesRepository(private val context: Context) {
         val lastIsShorts = prefs[Keys.LAST_ACTIVE_ROUTE_IS_SHORTS] ?: false
         val lastShortId = prefs[Keys.LAST_SHORT_VIDEO_ID]?.takeIf { it.isNotBlank() }
         val lastShortPosMs = (prefs[Keys.LAST_SHORT_POSITION_MS] ?: 0L).coerceAtLeast(0L)
+        val customDownloadTreeUri = prefs[Keys.CUSTOM_DOWNLOAD_TREE_URI]?.takeIf { it.isNotBlank() }
+        val customDownloadDisplayPath = prefs[Keys.CUSTOM_DOWNLOAD_DISPLAY_PATH]?.takeIf { it.isNotBlank() }
+        val allowWifiDownload = prefs[Keys.ALLOW_WIFI_DOWNLOAD] ?: true
+        val allowMobileDataDownload = prefs[Keys.ALLOW_MOBILE_DATA_DOWNLOAD] ?: true
+        val maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 3).coerceIn(1, 6)
 
         UserPreferences(
             favoriteIds = favorites,
@@ -94,7 +110,12 @@ class UserPreferencesRepository(private val context: Context) {
             permanentlyRemovedIds = removedIds,
             lastActiveRouteIsShorts = lastIsShorts,
             lastShortVideoId = lastShortId,
-            lastShortPositionMs = lastShortPosMs
+            lastShortPositionMs = lastShortPosMs,
+            customDownloadTreeUri = customDownloadTreeUri,
+            customDownloadDisplayPath = customDownloadDisplayPath,
+            allowWifiDownload = allowWifiDownload,
+            allowMobileDataDownload = allowMobileDataDownload,
+            maxConcurrentDownloads = maxConcurrentDownloads
         )
     }
 
@@ -238,6 +259,40 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setSubtitlesDefault(enabled: Boolean) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.SUBTITLES_DEFAULT] = enabled
+        }
+    }
+
+    suspend fun setCustomDownloadLocation(treeUri: String?, displayPath: String?) {
+        context.zingDataStore.edit { prefs ->
+            if (treeUri.isNullOrBlank()) {
+                prefs.remove(Keys.CUSTOM_DOWNLOAD_TREE_URI)
+                prefs.remove(Keys.CUSTOM_DOWNLOAD_DISPLAY_PATH)
+            } else {
+                prefs[Keys.CUSTOM_DOWNLOAD_TREE_URI] = treeUri
+                if (!displayPath.isNullOrBlank()) {
+                    prefs[Keys.CUSTOM_DOWNLOAD_DISPLAY_PATH] = displayPath
+                } else {
+                    prefs.remove(Keys.CUSTOM_DOWNLOAD_DISPLAY_PATH)
+                }
+            }
+        }
+    }
+
+    suspend fun setAllowWifiDownload(enabled: Boolean) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.ALLOW_WIFI_DOWNLOAD] = enabled
+        }
+    }
+
+    suspend fun setAllowMobileDataDownload(enabled: Boolean) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.ALLOW_MOBILE_DATA_DOWNLOAD] = enabled
+        }
+    }
+
+    suspend fun setMaxConcurrentDownloads(limit: Int) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.MAX_CONCURRENT_DOWNLOADS] = limit.coerceIn(1, 6)
         }
     }
 

@@ -19,6 +19,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,15 +34,21 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -113,12 +120,14 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -240,6 +249,13 @@ fun PlayerScreen(
 
     val isActivelyPlaying = uiState.isPlaying ||
         (uiState.isPlayWhenReady && !uiState.isPreviewFallbackMode && uiState.playbackErrorMessage == null)
+    val watermarkProgress by playbackProgressFlow.collectAsStateWithLifecycle()
+    var hasStartedPlaying by remember(currentVideo.id) { mutableStateOf(isActivelyPlaying) }
+    LaunchedEffect(uiState.isPlaying, isActivelyPlaying, watermarkProgress.currentPositionSec) {
+        if (uiState.isPlaying || isActivelyPlaying || watermarkProgress.currentPositionSec > 0L) {
+            hasStartedPlaying = true
+        }
+    }
     KeepScreenAwakeEffect(keepAwake = isActivelyPlaying && !uiState.isAudioOnlyMode)
 
     val context = LocalContext.current
@@ -370,6 +386,7 @@ fun PlayerScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .zIndex(0f)
                 .clipToBounds()
                 .pointerInput(currentVideo.id) {
                     var lastTapTimeMs = 0L
@@ -591,11 +608,37 @@ fun PlayerScreen(
             }
         }
 
+        // Permanent top-left ZING Player HD watermark logo:
+        // Layered strictly ABOVE video stage (and any channel/studio logo inside the video)
+        // and strictly BELOW player top bar / controls when shown.
+        if (currentVideo.isDeviceVideo &&
+            !isInPipMode &&
+            uiState.playbackErrorMessage == null &&
+            (isActivelyPlaying || hasStartedPlaying)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.zing_player_watermark_logo),
+                contentDescription = "Zing Player HD watermark logo",
+                contentScale = ContentScale.Fit,
+                alpha = 0.92f,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(1f)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
+                    .padding(start = 14.dp, top = 12.dp)
+                    .width(124.dp)
+                    .wrapContentHeight()
+                    .testTag("player_brand_watermark")
+            )
+        }
+
         // MX-style Gesture Indicators (Brightness, Volume, Pinch Zoom, +/-10s Double-Tap, and 2X Long-Press)
         GestureHudOverlay(
             hudState = activeGestureHud,
             isSpeedBoostActive = uiState.isSpeedBoostActive,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(2f)
         )
 
         // Subtle offline retry pill only when stream failed
@@ -603,6 +646,7 @@ fun PlayerScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .zIndex(2f)
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0xB8000000))
                     .clickable(onClick = onRetryStream)
@@ -632,6 +676,7 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .zIndex(2f)
                 .navigationBarsPadding()
                 .padding(
                     start = 20.dp,
@@ -660,14 +705,16 @@ fun PlayerScreen(
             visible = uiState.showPlayerControls && !uiState.controlsLocked && !isInPipMode,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .zIndex(2f)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color(0x9E000000), Color(0x47000000), Color.Transparent)
+                            colors = listOf(Color(0xCC000000), Color(0x73000000), Color.Transparent)
                         )
                     )
                     .padding(top = 8.dp, bottom = 16.dp)
@@ -751,7 +798,9 @@ fun PlayerScreen(
             visible = uiState.showPlayerControls && !uiState.controlsLocked && !isInPipMode,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(2f)
         ) {
             ReferenceBottomControls(
                 uiState = uiState,
@@ -783,6 +832,7 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomStart)
+                .zIndex(2f)
                 .navigationBarsPadding()
                 .padding(16.dp)
         ) {
@@ -807,6 +857,7 @@ fun PlayerScreen(
             message = uiState.toastMessage,
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .zIndex(3f)
                 .padding(top = 72.dp)
         )
     }

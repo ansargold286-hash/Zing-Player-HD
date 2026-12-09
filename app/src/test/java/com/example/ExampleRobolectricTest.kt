@@ -7,6 +7,8 @@ import android.content.ContextWrapper
 import android.net.Uri
 import android.view.WindowManager
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
@@ -37,12 +39,14 @@ import com.example.ui.ZingUiState
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
+import com.example.ui.screens.TikTokBrowserScreen
 import com.example.ui.screens.YouTubeBrowserScreen
 import com.example.ui.theme.ZingPlayerTheme
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -118,7 +122,9 @@ class ExampleRobolectricTest {
     private fun mountHomeScreen(
         viewModel: ZingPlayerViewModel,
         onOpenShortsClicked: () -> Unit = {},
-        onOpenYouTubeClicked: () -> Unit = {}
+        onOpenYouTubeClicked: () -> Unit = {},
+        onOpenTikTokClicked: () -> Unit = {},
+        overlayContent: @androidx.compose.runtime.Composable () -> Unit = {}
     ) {
         composeTestRule.setContent {
             ZingPlayerTheme {
@@ -145,11 +151,18 @@ class ExampleRobolectricTest {
                     onOpenSettings = viewModel::openSettingsDialog,
                     onCloseSettings = viewModel::closeSettingsDialog,
                     onOpenYouTube = onOpenYouTubeClicked,
+                    onOpenTikTok = onOpenTikTokClicked,
                     onOpenDownloader = viewModel::openDownloaderDialog,
                     onCloseDownloader = viewModel::closeDownloaderDialog,
                     onOpenDownloads = viewModel::openDownloadsDialog,
                     onCloseDownloads = viewModel::closeDownloadsDialog,
                     onCancelDownload = viewModel::cancelActiveDownload,
+                    onToggleDownloadSettings = viewModel::toggleDownloadSettings,
+                    onSelectCustomDownloadFolder = viewModel::setCustomDownloadLocation,
+                    onClearCustomDownloadFolder = viewModel::clearCustomDownloadLocation,
+                    onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
+                    onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
+                    onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
                     onStartVideoDownload = viewModel::startVideoDownload,
                     onConfirmResumePlayback = { viewModel.confirmResumePlayback() },
                     onCancelResumePlayback = { viewModel.cancelResumePlayback() },
@@ -169,6 +182,10 @@ class ExampleRobolectricTest {
                     onShowToast = viewModel::showToast,
                     onToggleVideoSelection = viewModel::toggleVideoSelection,
                     onClearVideoSelection = viewModel::clearVideoSelection,
+                    onCopySelectedVideos = viewModel::copySelectedVideos,
+                    onCutSelectedVideos = viewModel::cutSelectedVideos,
+                    onPasteClipboardVideos = { viewModel.pasteClipboardVideosToCurrentFolder() },
+                    onCancelClipboardOperation = viewModel::cancelClipboardOperation,
                     onRequestDeleteSelected = viewModel::requestDeleteSelectedVideos,
                     onConfirmDeleteSelected = viewModel::confirmDeleteSelectedVideos,
                     onCancelDeleteSelected = viewModel::cancelDeleteSelectedVideos,
@@ -183,6 +200,7 @@ class ExampleRobolectricTest {
                     onPermanentlyRemoveSingleDeleted = viewModel::permanentlyRemoveSingleDeletedVideo,
                     onClearAllDeleted = viewModel::clearAllDeletedVideos
                 )
+                overlayContent()
             }
         }
     }
@@ -867,10 +885,13 @@ class ExampleRobolectricTest {
 
         composeTestRule.onNodeWithTag("youtube_menu_button").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("youtube_menu_downloads").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_menu_downloads").assertDoesNotExist()
         composeTestRule.onNodeWithTag("youtube_menu_trash").assertIsDisplayed()
         composeTestRule.onNodeWithTag("youtube_menu_refresh").performClick()
         composeTestRule.waitForIdle()
+
+        // Downloads button is now placed directly in the top bar beside Search
+        composeTestRule.onNodeWithTag("youtube_downloads_button").assertIsDisplayed()
 
         // Tap Floating Download button -> displays ONLY genuinely detected MP4 qualities (360p & 1080p, NOT fake 480p)
         composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed().performClick()
@@ -967,10 +988,16 @@ class ExampleRobolectricTest {
             mountHomeScreen(viewModel)
             composeTestRule.waitForIdle()
 
-            // Top 3-line Downloads menu opens downloads_screen (empty auto-remove state)
+            // Downloads button moved out of 3-line menu to top bar beside Search
             composeTestRule.onNodeWithTag("home_menu_button").performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("menu_downloads").assertIsDisplayed().performClick()
+            composeTestRule.onNodeWithTag("menu_downloads").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("menu_deleted_videos").assertIsDisplayed()
+            // Dismiss menu first by tapping Downloads icon directly in top bar
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("home_downloads_button").assertIsDisplayed().performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("downloads_screen").assertIsDisplayed()
             composeTestRule.onNodeWithTag("downloads_empty_state").assertIsDisplayed()
@@ -1573,4 +1600,704 @@ class ExampleRobolectricTest {
         }
         }
     }
+
+    @Test
+    @Config(sdk = [28])
+    fun `custom download folder persists across ViewModel recreation and saves video directly inside it`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customDir = File(app.cacheDir, "custom_usb_folder_test").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(180_000) { i -> ((i * 7) and 0xFF).toByte() }
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/clip.mp4") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.start()
+
+            try {
+                val customUri = Uri.fromFile(customDir)
+                val vm1 = ZingPlayerViewModel(app)
+                try {
+                    val waitPrefsStart = System.currentTimeMillis()
+                    while (!vm1.uiState.value.prefsLoaded && System.currentTimeMillis() - waitPrefsStart < 3000L) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(20)
+                    }
+                    vm1.setCustomDownloadLocation(customUri)
+                    val repo = com.example.data.UserPreferencesRepository(app)
+                    val waitPersist = System.currentTimeMillis()
+                    while (repo.preferencesFlow.first().customDownloadTreeUri != customUri.toString() &&
+                        System.currentTimeMillis() - waitPersist < 3000L
+                    ) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(20)
+                    }
+                } finally {
+                    vm1.closeVideo()
+                }
+
+                // Verify persistence across new ViewModel / DataStore instance
+                val vm2 = ZingPlayerViewModel(app)
+                try {
+                    val waitStart = System.currentTimeMillis()
+                    while (!vm2.uiState.value.prefsLoaded && System.currentTimeMillis() - waitStart < 3000L) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(20)
+                    }
+                    assertEquals(customUri.toString(), vm2.uiState.value.preferences.customDownloadTreeUri)
+                    assertTrue(
+                        "Expected custom display path, got ${vm2.uiState.value.preferences.customDownloadDisplayPath}",
+                        !vm2.uiState.value.preferences.customDownloadDisplayPath.isNullOrBlank()
+                    )
+                } finally {
+                    vm2.closeVideo()
+                }
+
+                val outcome = VideoDownloadManager.downloadVideo(
+                    context = app,
+                    rawUrl = "http://127.0.0.1:${server.address.port}/clip.mp4",
+                    qualityLabel = "720p",
+                    customTreeUri = customUri.toString(),
+                    onProgress = {}
+                )
+                assertTrue("Expected Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                val savedFile = File(success.savedFilePath!!)
+                assertEquals(customDir.canonicalPath, savedFile.parentFile?.canonicalPath)
+                assertArrayEquals(payload, savedFile.readBytes())
+            } finally {
+                server.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `download queue respects maxConcurrentDownloads limit and finishes all queued videos cleanly`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val cm = app.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+            @Suppress("DEPRECATION")
+            val wifiInfo = org.robolectric.shadows.ShadowNetworkInfo.newInstance(
+                android.net.NetworkInfo.DetailedState.CONNECTED,
+                android.net.ConnectivityManager.TYPE_WIFI,
+                0,
+                true,
+                true
+            )
+            @Suppress("DEPRECATION")
+            shadowCm.setActiveNetworkInfo(wifiInfo)
+            val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+            org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
+            val customDir = File(app.cacheDir, "queue_test_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val inFlight = AtomicInteger(0)
+            val maxObservedInFlight = AtomicInteger(0)
+            val completedRequests = AtomicInteger(0)
+            val chunk = ByteArray(128 * 1024) { 0x3C }
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/q/") { exchange ->
+                val cur = inFlight.incrementAndGet()
+                maxObservedInFlight.updateAndGet { prev -> maxOf(prev, cur) }
+                try {
+                    exchange.responseHeaders.add("Content-Type", "video/mp4")
+                    exchange.sendResponseHeaders(200, chunk.size.toLong())
+                    exchange.responseBody.use { out ->
+                        out.write(chunk, 0, chunk.size - 1)
+                        out.flush()
+                        Thread.sleep(160)
+                        completedRequests.incrementAndGet()
+                        inFlight.decrementAndGet()
+                        out.write(chunk, chunk.size - 1, 1)
+                    }
+                } catch (t: Throwable) {
+                    inFlight.decrementAndGet()
+                    throw t
+                }
+            }
+            server.start()
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                val waitPrefs = System.currentTimeMillis()
+                while (!viewModel.uiState.value.prefsLoaded && System.currentTimeMillis() - waitPrefs < 3000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+                val expectedUri = Uri.fromFile(customDir).toString()
+                viewModel.setCustomDownloadLocation(Uri.fromFile(customDir))
+                viewModel.setAllowWifiDownload(true)
+                viewModel.setAllowMobileDataDownload(true)
+                viewModel.setMaxConcurrentDownloads(2)
+                val settleStart = System.currentTimeMillis()
+                while (System.currentTimeMillis() - settleStart < 2000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    val p = viewModel.uiState.value.preferences
+                    if (p.maxConcurrentDownloads == 2 && p.customDownloadTreeUri == expectedUri) {
+                        delay(80)
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        if (viewModel.uiState.value.preferences.maxConcurrentDownloads == 2) break
+                    }
+                    delay(20)
+                }
+
+                val port = server.address.port
+                for (idx in 1..5) {
+                    viewModel.startVideoDownload("http://127.0.0.1:$port/q/video_$idx.mp4", "720p")
+                }
+
+                // All 5 must enter activeDownloads without blocking UI/queue
+                assertEquals(5, viewModel.uiState.value.activeDownloads.size)
+                val queuedItems = viewModel.uiState.value.activeDownloads.count { it.isQueued }
+                assertTrue(
+                    "Expected 3 queued items waiting behind slot limit of 2, got $queuedItems; states=${viewModel.uiState.value.activeDownloads.map { "${it.id}:q=${it.isQueued}:w=${it.isWaitingNetwork}:${it.statusText}" }}",
+                    queuedItems == 3
+                )
+
+                // Wait until all 5 complete and auto-remove from activeDownloads
+                val deadline = System.currentTimeMillis() + 12_000L
+                while (viewModel.uiState.value.activeDownloads.isNotEmpty() && System.currentTimeMillis() < deadline) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(40)
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                assertEquals(
+                    "Remaining activeDownloads=${viewModel.uiState.value.activeDownloads.map { "${it.title}:${it.isQueued}:${it.isWaitingNetwork}:${it.statusText}" }}; completed=${completedRequests.get()}; maxInFlight=${maxObservedInFlight.get()}",
+                    0,
+                    viewModel.uiState.value.activeDownloads.size
+                )
+                assertEquals(5, completedRequests.get())
+                assertTrue(
+                    "Concurrency exceeded configured limit of 2 (observed=${maxObservedInFlight.get()})",
+                    maxObservedInFlight.get() <= 2
+                )
+                assertEquals(5, customDir.listFiles()?.count { it.name.endsWith(".mp4") } ?: 0)
+            } finally {
+                server.stop(0)
+                viewModel.closeVideo()
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `endpoint alternate failover recovers when primary client endpoint refuses connection`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customDir = File(app.cacheDir, "failover_test_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(96 * 1024) { i -> ((i * 11) and 0xFF).toByte() }
+            val liveServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            liveServer.executor = Executors.newCachedThreadPool()
+            liveServer.createContext("/live.mp4") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            liveServer.start()
+
+            // Bind & immediately close a socket to get a guaranteed dead local port
+            val deadPort = java.net.ServerSocket(0).use { it.localPort }
+
+            try {
+                // Player JSON whose primary URL targets the dead port, plus a live progressive backup candidate
+                val playerJson = """
+                    {
+                      "videoDetails": { "videoId": "FailoverVid", "title": "Failover Stream" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$deadPort/dead.mp4",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "height": 360,
+                            "qualityLabel": "360p"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+                val backupCaptured = listOf(
+                    CapturedYouTubeStream(
+                        url = "http://127.0.0.1:${liveServer.address.port}/live.mp4",
+                        itag = 22,
+                        height = 720,
+                        mimeType = "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
+                        isAudio = false
+                    )
+                )
+
+                val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=FailoverVid",
+                    qualityLabel = "720p",
+                    titleHint = "Failover Stream",
+                    capturedPlayerJson = playerJson,
+                    capturedStreams = backupCaptured,
+                    customTreeUri = Uri.fromFile(customDir).toString(),
+                    onProgress = {}
+                )
+                assertTrue("Expected failover recovery Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                assertArrayEquals(payload, File(success.savedFilePath!!).readBytes())
+            } finally {
+                liveServer.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `top bar Downloads button opens Download Settings controls for Wi-Fi, Mobile Data, Folder, and Concurrency`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            // Tap top-bar Downloads icon next to Search
+            composeTestRule.onNodeWithTag("home_downloads_button").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("downloads_screen").assertIsDisplayed()
+
+            // Toggle Download Settings gear icon
+            composeTestRule.onNodeWithTag("download_settings_toggle_button").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("download_settings_panel").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("choose_download_folder_button").assertIsDisplayed()
+
+            // Toggle Wi-Fi & Mobile Data switches
+            composeTestRule.onNodeWithTag("download_wifi_switch").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.preferences.allowWifiDownload)
+
+            composeTestRule.onNodeWithTag("download_mobile_data_switch").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.preferences.allowMobileDataDownload)
+
+            // Select concurrent limit 6 and then 1
+            composeTestRule.onNodeWithTag("concurrent_limit_6").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(6, viewModel.uiState.value.preferences.maxConcurrentDownloads)
+
+            composeTestRule.onNodeWithTag("concurrent_limit_1").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(1, viewModel.uiState.value.preferences.maxConcurrentDownloads)
+        } finally {
+            viewModel.closeVideo()
+        }
+    }
+
+    @Test
+    fun `selection copy and cut buttons paste real files across folders and cancel clears clipboard cleanly`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val rootDir = File(app.cacheDir, "clipboard_transfer_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val sourceDir = File(rootDir, "SourceFolder").apply { mkdirs() }
+        val destDir = File(rootDir, "TargetFolder").apply { mkdirs() }
+        val sourcePayload = ByteArray(24 * 1024) { i -> (i % 127).toByte() }
+        val sourceFile = File(sourceDir, "clip_one.mp4").apply { writeBytes(sourcePayload) }
+        val destExisting = File(destDir, "dest_seed.mp4").apply { writeBytes(ByteArray(1024) { 0x11 }) }
+
+        val srcItem = VideoItem(
+            id = "file_src_1",
+            title = "clip_one.mp4",
+            folderName = "SourceFolder",
+            isRecent = true,
+            durationSec = 40L,
+            durationText = "00:40",
+            aspectHintPortrait = false,
+            mediaUrl = Uri.fromFile(sourceFile).toString(),
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = "clip_one.mp4",
+            isDeviceVideo = true,
+            hasKnownDuration = true,
+            relativePath = sourceFile.absolutePath
+        )
+        val dstSeedItem = VideoItem(
+            id = "file_dst_seed",
+            title = "dest_seed.mp4",
+            folderName = "TargetFolder",
+            isRecent = false,
+            durationSec = 25L,
+            durationText = "00:25",
+            aspectHintPortrait = false,
+            mediaUrl = Uri.fromFile(destExisting).toString(),
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = "dest_seed.mp4",
+            isDeviceVideo = true,
+            hasKnownDuration = true,
+            relativePath = destExisting.absolutePath
+        )
+
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(listOf(srcItem, dstSeedItem))
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            // Switch to Folders tab -> open SourceFolder
+            composeTestRule.onNodeWithTag("bottom_nav_folders").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("folder_card_SourceFolder").performClick()
+            composeTestRule.waitForIdle()
+
+            // Long-press clip_one to select -> Copy & Cut buttons appear above bottom bar
+            composeTestRule.onNodeWithTag("video_card_${srcItem.id}").performTouchInput { longClick() }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("selection_clipboard_action_bar").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("selection_copy_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("selection_cut_button").assertIsDisplayed()
+
+            // Tap Copy -> Persistent Paste & Cancel bar stays visible while switching to TargetFolder
+            composeTestRule.onNodeWithTag("selection_copy_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("persistent_clipboard_bar").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("clipboard_paste_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("clipboard_cancel_button").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("folder_back_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("persistent_clipboard_bar").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("folder_card_TargetFolder").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_paste_button").performClick()
+
+            val copyDeadline = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < copyDeadline &&
+                (viewModel.uiState.value.clipboardMode != null || viewModel.uiState.value.isTransferringVideos)
+            ) {
+                composeTestRule.waitForIdle()
+                Thread.sleep(30)
+            }
+            assertTrue("Source file must still exist after Copy", sourceFile.exists())
+            val copiedDestFile = File(destDir, "clip_one.mp4")
+            assertTrue("Copied file must exist in TargetFolder", copiedDestFile.exists())
+            assertArrayEquals(sourcePayload, copiedDestFile.readBytes())
+
+            // Test Cancel button clears active Cut clipboard without altering files
+            val copiedItem = viewModel.uiState.value.videos.firstOrNull {
+                it.folderName == "TargetFolder" && it.title.startsWith("clip_one")
+            } ?: srcItem
+            composeTestRule.onNodeWithTag("video_card_${copiedItem.id}").performTouchInput { longClick() }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("selection_cut_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_cancel_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNull(viewModel.uiState.value.clipboardMode)
+            assertTrue(copiedDestFile.exists())
+
+            // Now select dest_seed.mp4 -> Cut -> move to SourceFolder
+            composeTestRule.onNodeWithTag("video_card_${dstSeedItem.id}").performTouchInput { longClick() }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("selection_cut_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("folder_back_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("folder_card_SourceFolder").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clipboard_paste_button").performClick()
+
+            val cutDeadline = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < cutDeadline &&
+                (viewModel.uiState.value.clipboardMode != null || viewModel.uiState.value.isTransferringVideos)
+            ) {
+                composeTestRule.waitForIdle()
+                Thread.sleep(30)
+            }
+            assertFalse("Original file must be removed after Cut (Move)", destExisting.exists())
+            assertTrue("Moved file must exist in SourceFolder", File(sourceDir, "dest_seed.mp4").exists())
+        } finally {
+            rootDir.deleteRecursively()
+            viewModel.closeVideo()
+        }
+    }
+
+    @Test
+    fun `player shows top-left brand watermark during device video playback and hides on error`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        val sample = sampleVideos().first()
+        val currentErrorState = androidx.compose.runtime.mutableStateOf<String?>(null)
+        try {
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    PlayerScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = ZingUiState(
+                            currentVideo = sample,
+                            isPlaying = true,
+                            isPlayWhenReady = true,
+                            showPlayerControls = true,
+                            playbackErrorMessage = currentErrorState.value
+                        ),
+                        playbackProgressFlow = kotlinx.coroutines.flow.MutableStateFlow(
+                            com.example.ui.PlaybackProgress(12L, 42L)
+                        ),
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        onToggleControlsVisibility = {},
+                        onTogglePlayPause = {},
+                        onStepVideo = {},
+                        onSeekStart = {},
+                        onSeekPreview = {},
+                        onSeekFinish = {},
+                        onSeekBySeconds = {},
+                        onToggleLock = {},
+                        onCycleBrightness = {},
+                        onBrightnessPercentChanged = {},
+                        onToggleSubtitles = {},
+                        onCycleSpeed = {},
+                        onLongPressSpeedBoost = {},
+                        onCaptureFrame = {},
+                        onToggleHeadphoneMode = {},
+                        onToggleAudioOnlyMode = {},
+                        onToggleBackgroundPlay = {},
+                        onToggleRotationLock = { false },
+                        onCycleRepeatMode = {},
+                        onToggleQuickRowExpanded = {},
+                        onCycleAspectMode = {},
+                        onVolumeChange = {},
+                        onReadSystemVolumeFraction = { 0.7f },
+                        onSetSystemVolumeFraction = {},
+                        onToggleFavorite = {},
+                        onRetryStream = {},
+                        onShowToast = {}
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("player_brand_watermark").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_back_button").assertIsDisplayed()
+
+            composeTestRule.runOnUiThread {
+                currentErrorState.value = "Playback failed"
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("player_brand_watermark").assertDoesNotExist()
+        } finally {
+            viewModel.closeVideo()
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `http 403 on primary stream headers or URL recovers automatically to download video`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customDir = File(app.cacheDir, "http403_recovery_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(160 * 1024) { i -> ((i * 19) and 0xFF).toByte() }
+            val blocked403Calls = AtomicInteger(0)
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/videoplayback") { exchange ->
+                val referer = exchange.requestHeaders.getFirst("Referer")
+                // Simulate 403 whenever Origin/Referer web headers are sent; succeed on stripped clean profile
+                if (!referer.isNullOrBlank()) {
+                    blocked403Calls.incrementAndGet()
+                    exchange.sendResponseHeaders(403, -1)
+                    exchange.close()
+                    return@createContext
+                }
+                val rangeHeader = exchange.requestHeaders.getFirst("Range")
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    val spec = rangeHeader.removePrefix("bytes=")
+                    val start = spec.substringBefore('-').toIntOrNull() ?: 0
+                    val endRaw = spec.substringAfter('-').toIntOrNull()
+                    val end = (endRaw ?: (payload.size - 1)).coerceAtMost(payload.size - 1)
+                    val slice = payload.copyOfRange(start, end + 1)
+                    exchange.responseHeaders.add("Content-Type", "video/mp4")
+                    exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                    exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${payload.size}")
+                    exchange.sendResponseHeaders(206, slice.size.toLong())
+                    exchange.responseBody.use { it.write(slice) }
+                } else {
+                    exchange.responseHeaders.add("Content-Type", "video/mp4")
+                    exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                    exchange.sendResponseHeaders(200, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+                val playerJson = """
+                    {
+                      "videoDetails": { "videoId": "Recover403Id", "title": "HTTP 403 Recovered" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/videoplayback?itag=18",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "height": 360,
+                            "qualityLabel": "360p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+
+                val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=Recover403Id",
+                    qualityLabel = "360p",
+                    titleHint = "HTTP 403 Recovered",
+                    capturedPlayerJson = playerJson,
+                    customTreeUri = Uri.fromFile(customDir).toString(),
+                    onProgress = {}
+                )
+                assertTrue("Expected HTTP 403 recovery to succeed, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                assertTrue("Expected 403 header rejection before fallback succeeded", blocked403Calls.get() >= 1)
+                assertArrayEquals(payload, File(success.savedFilePath!!).readBytes())
+            } finally {
+                server.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `youtube playlist button shows on playlist url and queues all detected playlist entries`() {
+        val samplePlaylistEntries = listOf(
+            com.example.data.YouTubePlaylistEntry(
+                videoId = "vidAAAAAAAA",
+                title = "Playlist Track One",
+                watchUrl = "https://www.youtube.com/watch?v=vidAAAAAAAA",
+                durationText = "04:12"
+            ),
+            com.example.data.YouTubePlaylistEntry(
+                videoId = "vidBBBBBBBB",
+                title = "Playlist Track Two",
+                watchUrl = "https://www.youtube.com/watch?v=vidBBBBBBBB",
+                durationText = "09:45"
+            )
+        )
+
+        var inspectTriggeredUrl: String? = null
+        var queuedEntries: List<com.example.data.YouTubePlaylistEntry> = emptyList()
+        var queuedQuality: String? = null
+
+        composeTestRule.setContent {
+            ZingPlayerTheme {
+                YouTubeBrowserScreen(
+                    uiState = ZingUiState(),
+                    onClose = {},
+                    resolvedPlaylistEntries = samplePlaylistEntries,
+                    isResolvingPlaylist = false,
+                    onInspectPlaylist = { url, _ -> inspectTriggeredUrl = url },
+                    onDownloadPlaylist = { entries, quality ->
+                        queuedEntries = entries
+                        queuedQuality = quality
+                    },
+                    initialPageUrl = "https://m.youtube.com/watch?v=vidAAAAAAAA&list=PLTestPlaylist123"
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("youtube_download_playlist_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("youtube_floating_download_button").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("youtube_download_playlist_button").performClick()
+        composeTestRule.waitForIdle()
+        assertNotNull(inspectTriggeredUrl)
+
+        composeTestRule.onNodeWithTag("youtube_playlist_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Playlist Track One", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Playlist Track Two", substring = true).assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("playlist_quality_1080p").performClick()
+        composeTestRule.onNodeWithTag("confirm_download_playlist_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(2, queuedEntries.size)
+        assertEquals("1080p", queuedQuality)
+    }
+
+    @Test
+    fun `top 3-line menu has TikTok button and TikTok browser triggers download cleanly`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        var openedTikTok by mutableStateOf(false)
+        var capturedUrl: String? = null
+        var capturedQuality: String? = null
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            mountHomeScreen(
+                viewModel = viewModel,
+                onOpenTikTokClicked = { openedTikTok = true },
+                overlayContent = {
+                    if (openedTikTok) {
+                        TikTokBrowserScreen(
+                            uiState = ZingUiState(),
+                            onClose = { openedTikTok = false },
+                            onStartTikTokDownload = { pageUrl, quality, _, _, _ ->
+                                capturedUrl = pageUrl
+                                capturedQuality = quality
+                            },
+                            initialPageUrl = "https://www.tiktok.com/@creator/video/7400000000000000000"
+                        )
+                    }
+                }
+            )
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("home_menu_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("menu_tiktok").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            assertTrue("Clicking TikTok in 3-line menu should navigate to TikTok browser", openedTikTok)
+
+            composeTestRule.onNodeWithTag("tiktok_browser_root").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("tiktok_downloads_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("tiktok_floating_download_button").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("tiktok_quality_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("tiktok_quality_1080p").performClick()
+            composeTestRule.onNodeWithTag("tiktok_confirm_download_button").performClick()
+            composeTestRule.waitForIdle()
+
+            assertEquals("https://www.tiktok.com/@creator/video/7400000000000000000", capturedUrl)
+            assertEquals("1080p", capturedQuality)
+        } finally {
+            viewModel.closeVideo()
+        }
+    }
 }
+

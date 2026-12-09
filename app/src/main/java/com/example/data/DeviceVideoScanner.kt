@@ -22,14 +22,19 @@ object DeviceVideoScanner {
         onInitialBatch: (suspend (List<VideoItem>) -> Unit)? = null
     ): List<VideoItem> = withContext(Dispatchers.IO) {
         val list = ArrayList<VideoItem>(128)
-        val projection = arrayOf(
-            MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.DISPLAY_NAME,
-            MediaStore.Video.Media.DURATION,
-            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Video.Media.WIDTH,
-            MediaStore.Video.Media.HEIGHT
-        )
+        val projection = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.Video.Media.WIDTH)
+            add(MediaStore.Video.Media.HEIGHT)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                add(MediaStore.Video.Media.RELATIVE_PATH)
+            }
+            @Suppress("DEPRECATION")
+            add(MediaStore.Video.Media.DATA)
+        }.toTypedArray()
         var initialEmitted = false
         runCatching {
             context.contentResolver.query(
@@ -45,6 +50,13 @@ object DeviceVideoScanner {
                 val bucketIdx = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
                 val wIdx = cursor.getColumnIndex(MediaStore.Video.Media.WIDTH)
                 val hIdx = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+                val relPathIdx = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+                } else {
+                    -1
+                }
+                @Suppress("DEPRECATION")
+                val dataIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
 
                 var index = 0
                 while (cursor.moveToNext() && list.size < maxVideos) {
@@ -57,6 +69,10 @@ object DeviceVideoScanner {
                     val bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx) else null
                     val w = if (wIdx >= 0) cursor.getInt(wIdx) else 0
                     val h = if (hIdx >= 0) cursor.getInt(hIdx) else 0
+                    val rawRelPath = if (relPathIdx >= 0) cursor.getString(relPathIdx) else null
+                    val rawDataPath = if (dataIdx >= 0) cursor.getString(dataIdx) else null
+                    val resolvedRelPath = rawRelPath?.takeIf { it.isNotBlank() }
+                        ?: rawDataPath?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() }
 
                     val durMs = if (rawDurMs > 0L) rawDurMs else 0L
                     val hasKnownDuration = durMs > 0L
@@ -76,7 +92,8 @@ object DeviceVideoScanner {
                             thumbnail = ThumbnailSource.LocalVideoUri(uri),
                             fallbackCaption = title,
                             isDeviceVideo = true,
-                            hasKnownDuration = hasKnownDuration
+                            hasKnownDuration = hasKnownDuration,
+                            relativePath = resolvedRelPath
                         )
                     )
                     index++
