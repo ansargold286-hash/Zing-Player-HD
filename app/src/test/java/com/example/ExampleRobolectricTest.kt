@@ -136,6 +136,7 @@ class ExampleRobolectricTest {
                     onMediaPermissionResult = viewModel::onMediaPermissionResult,
                     onSyncDeviceVideos = viewModel::syncDeviceVideosIfPermitted,
                     onRefreshVideos = {},
+                    onPullToRefresh = viewModel::refreshHomeContent,
                     onCheckUpdatesIfDue = {},
                     onToggleSearch = viewModel::toggleSearch,
                     onSearchQueryChange = viewModel::updateSearchQuery,
@@ -157,6 +158,9 @@ class ExampleRobolectricTest {
                     onOpenDownloads = viewModel::openDownloadsDialog,
                     onCloseDownloads = viewModel::closeDownloadsDialog,
                     onCancelDownload = viewModel::cancelActiveDownload,
+                    onPauseDownload = viewModel::pauseDownload,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onRetryDownload = viewModel::retryDownload,
                     onToggleDownloadSettings = viewModel::toggleDownloadSettings,
                     onSelectCustomDownloadFolder = viewModel::setCustomDownloadLocation,
                     onClearCustomDownloadFolder = viewModel::clearCustomDownloadLocation,
@@ -206,12 +210,13 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `read string from context and verify version 1_2`() {
+    fun `read string from context and verify version 1_3`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
         assertEquals("Zing Player", appName)
-        assertEquals("1.2", BuildConfig.VERSION_NAME)
-        assertEquals(3, BuildConfig.VERSION_CODE)
+        assertEquals("com.aistudio.zingplayer.vxkmqr", BuildConfig.APPLICATION_ID)
+        assertEquals("1.3", BuildConfig.VERSION_NAME)
+        assertEquals(4, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -2299,5 +2304,458 @@ class ExampleRobolectricTest {
             viewModel.closeVideo()
         }
     }
+
+    private class TestSdCardDocumentsProvider(
+        private val sdRootDir: File,
+        private val treeRootDocId: String = "1A2B-3C4D:Movies"
+    ) : android.provider.DocumentsProvider() {
+        override fun onCreate(): Boolean {
+            sdRootDir.mkdirs()
+            return true
+        }
+
+        private fun resolveFileForDocId(docId: String): File {
+            if (docId == treeRootDocId) return sdRootDir
+            val rel = docId.removePrefix("$treeRootDocId/").removePrefix("/")
+            return File(sdRootDir, rel)
+        }
+
+        override fun queryRoots(projection: Array<out String>?): android.database.Cursor {
+            val cols = projection ?: arrayOf(
+                android.provider.DocumentsContract.Root.COLUMN_ROOT_ID,
+                android.provider.DocumentsContract.Root.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Root.COLUMN_TITLE,
+                android.provider.DocumentsContract.Root.COLUMN_FLAGS
+            )
+            val c = android.database.MatrixCursor(cols)
+            c.newRow().apply {
+                add(android.provider.DocumentsContract.Root.COLUMN_ROOT_ID, "1A2B-3C4D")
+                add(android.provider.DocumentsContract.Root.COLUMN_DOCUMENT_ID, treeRootDocId)
+                add(android.provider.DocumentsContract.Root.COLUMN_TITLE, "SD Card")
+                add(
+                    android.provider.DocumentsContract.Root.COLUMN_FLAGS,
+                    android.provider.DocumentsContract.Root.FLAG_SUPPORTS_CREATE
+                )
+            }
+            return c
+        }
+
+        override fun queryDocument(documentId: String, projection: Array<out String>?): android.database.Cursor {
+            val cols = projection ?: arrayOf(
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                android.provider.DocumentsContract.Document.COLUMN_FLAGS
+            )
+            val file = resolveFileForDocId(documentId)
+            val c = android.database.MatrixCursor(cols)
+            if (file.exists()) {
+                val mime = if (file.isDirectory) {
+                    android.provider.DocumentsContract.Document.MIME_TYPE_DIR
+                } else {
+                    "video/mp4"
+                }
+                c.newRow().apply {
+                    for (col in cols) {
+                        when (col) {
+                            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID -> add(documentId)
+                            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME -> add(file.name)
+                            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE -> add(mime)
+                            android.provider.DocumentsContract.Document.COLUMN_SIZE -> add(file.length())
+                            android.provider.DocumentsContract.Document.COLUMN_FLAGS -> add(
+                                if (file.isDirectory) android.provider.DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
+                                else android.provider.DocumentsContract.Document.FLAG_SUPPORTS_WRITE or
+                                    android.provider.DocumentsContract.Document.FLAG_SUPPORTS_DELETE
+                            )
+                            else -> add(null)
+                        }
+                    }
+                }
+            }
+            return c
+        }
+
+        override fun queryChildDocuments(
+            parentDocumentId: String,
+            projection: Array<out String>?,
+            sortOrder: String?
+        ): android.database.Cursor {
+            val cols = projection ?: arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val c = android.database.MatrixCursor(cols)
+            resolveFileForDocId(parentDocumentId).listFiles()?.forEach { child ->
+                c.newRow().apply {
+                    for (col in cols) {
+                        when (col) {
+                            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID -> add("$treeRootDocId/${child.name}")
+                            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME -> add(child.name)
+                            android.provider.DocumentsContract.Document.COLUMN_SIZE -> add(child.length())
+                            else -> add(null)
+                        }
+                    }
+                }
+            }
+            return c
+        }
+
+        override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+            val parent = resolveFileForDocId(parentDocumentId).apply { mkdirs() }
+            val safeName = displayName.substringAfterLast('/')
+            val target = File(parent, safeName).apply { createNewFile() }
+            return "$treeRootDocId/${target.name}"
+        }
+
+        override fun deleteDocument(documentId: String) {
+            resolveFileForDocId(documentId).delete()
+        }
+
+        override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+            return documentId == parentDocumentId || documentId.startsWith("$parentDocumentId/")
+        }
+
+        override fun openDocument(
+            documentId: String,
+            mode: String,
+            signal: android.os.CancellationSignal?
+        ): android.os.ParcelFileDescriptor {
+            val file = resolveFileForDocId(documentId)
+            val accessMode = android.os.ParcelFileDescriptor.parseMode(mode)
+            return android.os.ParcelFileDescriptor.open(file, accessMode)
+        }
+    }
+
+    @Test
+    fun `home pull-to-refresh renders PullToRefreshBox and refreshes Home feed cleanly`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            mountHomeScreen(viewModel)
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("home_pull_to_refresh").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_lazy_column").assertIsDisplayed()
+
+            // Trigger swipe down at top of Home feed to invoke PullToRefreshBox onRefresh -> refreshHomeContent()
+            composeTestRule.onNodeWithTag("home_lazy_column").performTouchInput {
+                swipeDown(startY = top + 40f, endY = bottom * 0.85f)
+            }
+            composeTestRule.waitForIdle()
+
+            val deadline = System.currentTimeMillis() + 3000L
+            while (
+                (viewModel.uiState.value.isRefreshingHome || viewModel.uiState.value.toastMessage != "Home refreshed") &&
+                System.currentTimeMillis() < deadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(25)
+            }
+            assertFalse("Home refresh should complete cleanly without getting stuck", viewModel.uiState.value.isRefreshingHome)
+            assertEquals("Home refreshed", viewModel.uiState.value.toastMessage)
+            assertEquals(sampleVideos().size, viewModel.uiState.value.videos.size)
+        } finally {
+            viewModel.closeVideo()
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `youtube extraction races fast client without hanging on stalled endpoints and completes download`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customDir = File(app.cacheDir, "yt_race_test_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(128 * 1024) { i -> ((i * 7) and 0xFF).toByte() }
+            val stalledCalls = AtomicInteger(0)
+            val progressPhases = java.util.Collections.synchronizedList(ArrayList<String>())
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/videoplayback") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.createContext("/youtubei/v1/player") { exchange ->
+                val clientId = exchange.requestHeaders.getFirst("X-YouTube-Client-Name").orEmpty()
+                val port = server.address.port
+                // Client 28 = ANDROID_VR responds fast; Clients 3 & 5 simulate stalled/hung sockets (9s)
+                if (clientId != "28") {
+                    stalledCalls.incrementAndGet()
+                    runCatching { Thread.sleep(9_000L) }
+                    runCatching {
+                        exchange.sendResponseHeaders(504, -1)
+                        exchange.close()
+                    }
+                    return@createContext
+                }
+                val json = """
+                    {
+                      "videoDetails": { "videoId": "FastRaceId1", "title": "Fast Race Video" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/videoplayback?itag=18&clen=${payload.size}",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "height": 360,
+                            "qualityLabel": "360p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, json.size.toLong())
+                exchange.responseBody.use { it.write(json) }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+                VideoDownloadManager.youtubeApiBaseUrlOverrideForTest = "http://127.0.0.1:$port"
+
+                val startMs = System.currentTimeMillis()
+                val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=FastRaceId1",
+                    qualityLabel = "360p",
+                    titleHint = "Fast Race Video",
+                    customTreeUri = Uri.fromFile(customDir).toString(),
+                    onProgress = { info ->
+                        info.phaseLabel?.let { progressPhases.add(it) }
+                    }
+                )
+                val elapsedMs = System.currentTimeMillis() - startMs
+
+                assertTrue("Expected fast race YouTube download Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                assertTrue("Stalled sibling sockets should not block extraction (took ${elapsedMs}ms)", elapsedMs < 4_500L)
+                assertTrue("Expected stalled clients to have been raced in parallel", stalledCalls.get() >= 1)
+                assertTrue(
+                    "Expected progress to advance out of Extracting to Connecting to stream",
+                    progressPhases.any { it.contains("Connecting to stream", ignoreCase = true) }
+                )
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                assertArrayEquals(payload, File(success.savedFilePath!!).readBytes())
+            } finally {
+                VideoDownloadManager.clearInternalCachesForTest()
+                server.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `sd card SAF content tree download writes real video file via DocumentsProvider`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val sdBackingDir = File(app.cacheDir, "sd_card_saf_backing").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val authority = "com.example.test.sdcard.documents"
+            val provider = TestSdCardDocumentsProvider(sdBackingDir)
+            val info = android.content.pm.ProviderInfo().apply {
+                this.authority = authority
+                this.packageName = app.packageName
+                this.name = TestSdCardDocumentsProvider::class.java.name
+                this.exported = true
+                this.grantUriPermissions = true
+                this.readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+                this.writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            }
+            provider.attachInfo(app, info)
+            org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider)
+
+            val sdTreeUri = Uri.parse("content://$authority/tree/1A2B-3C4D%3AMovies")
+            val payload = ByteArray(96 * 1024) { i -> ((i * 13) and 0xFF).toByte() }
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/sdcard_vid.mp4") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+                val playerJson = """
+                    {
+                      "videoDetails": { "videoId": "SdCardVid01", "title": "SD Card Saved Clip" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 22,
+                            "url": "http://127.0.0.1:$port/sdcard_vid.mp4",
+                            "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
+                            "height": 720,
+                            "qualityLabel": "720p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+
+                val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=SdCardVid01",
+                    qualityLabel = "720p",
+                    titleHint = "SD Card Saved Clip",
+                    capturedPlayerJson = playerJson,
+                    customTreeUri = sdTreeUri.toString(),
+                    onProgress = {}
+                )
+
+                assertTrue("Expected SD card SAF download Success, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                assertTrue("Saved URI should point to SD card content:// provider", success.savedMediaUri?.startsWith("content://$authority") == true)
+                val savedFiles = sdBackingDir.listFiles()?.filter { it.isFile && it.name.endsWith(".mp4") }.orEmpty()
+                assertEquals(1, savedFiles.size)
+                assertArrayEquals(payload, savedFiles.first().readBytes())
+            } finally {
+                server.stop(0)
+                sdBackingDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `downloads manager supports Pause, Resume, and Retry controls cleanly`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+            @Suppress("DEPRECATION")
+            shadowCm.setActiveNetworkInfo(
+                org.robolectric.shadows.ShadowNetworkInfo.newInstance(
+                    android.net.NetworkInfo.DetailedState.CONNECTED,
+                    android.net.ConnectivityManager.TYPE_WIFI,
+                    0,
+                    true,
+                    true
+                )
+            )
+            val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+            org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
+
+            val customDir = File(app.cacheDir, "pause_resume_retry_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(64 * 1024) { 0x5A }
+            val holdFirstTransfer = AtomicBoolean(true)
+            val failNextAttempt = AtomicBoolean(false)
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/ctrl.mp4") { exchange ->
+                if (failNextAttempt.get()) {
+                    exchange.sendResponseHeaders(500, -1)
+                    exchange.close()
+                    return@createContext
+                }
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { out ->
+                    out.write(payload, 0, 1024)
+                    out.flush()
+                    val holdStart = System.currentTimeMillis()
+                    while (holdFirstTransfer.get() && System.currentTimeMillis() - holdStart < 5_000L) {
+                        Thread.sleep(25)
+                    }
+                    out.write(payload, 1024, payload.size - 1024)
+                }
+            }
+            server.start()
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                val waitPrefs = System.currentTimeMillis()
+                while (!viewModel.uiState.value.prefsLoaded && System.currentTimeMillis() - waitPrefs < 3000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+                viewModel.setCustomDownloadLocation(Uri.fromFile(customDir))
+                viewModel.setAllowWifiDownload(true)
+                viewModel.setAllowMobileDataDownload(true)
+                delay(100)
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+                viewModel.applyScannedVideosForTest(sampleVideos())
+                mountHomeScreen(viewModel)
+                composeTestRule.waitForIdle()
+
+                val port = server.address.port
+                viewModel.startVideoDownload("http://127.0.0.1:$port/ctrl.mp4", "720p", titleHint = "Control Test")
+                composeTestRule.waitForIdle()
+
+                val itemId = viewModel.uiState.value.activeDownloads.first().id
+                viewModel.openDownloadsDialog()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("downloads_screen").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("download_pause_resume_$itemId").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+
+                val pausedItem = viewModel.uiState.value.activeDownloads.first { it.id == itemId }
+                assertTrue("Download item must be marked paused", pausedItem.isPaused)
+                assertEquals("Paused", pausedItem.statusText)
+
+                // Resume -> configure HTTP 500 first to test Retry button after failure
+                holdFirstTransfer.set(false)
+                failNextAttempt.set(true)
+                composeTestRule.onNodeWithTag("download_pause_resume_$itemId").performClick()
+                composeTestRule.waitForIdle()
+
+                val failDeadline = System.currentTimeMillis() + 5_000L
+                while (viewModel.uiState.value.activeDownloads.firstOrNull { it.id == itemId }?.isFailed != true &&
+                    System.currentTimeMillis() < failDeadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(30)
+                }
+                assertTrue(
+                    "Failed download should stay visible with Retry button",
+                    viewModel.uiState.value.activeDownloads.first { it.id == itemId }.isFailed
+                )
+                composeTestRule.waitForIdle()
+
+                // Now let Retry succeed cleanly
+                failNextAttempt.set(false)
+                composeTestRule.onNodeWithTag("download_retry_$itemId").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+
+                val finishDeadline = System.currentTimeMillis() + 6_000L
+                while (viewModel.uiState.value.activeDownloads.isNotEmpty() && System.currentTimeMillis() < finishDeadline) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(30)
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                assertEquals(0, viewModel.uiState.value.activeDownloads.size)
+                val savedFiles = customDir.listFiles()?.filter { it.isFile && it.name.endsWith(".mp4") }.orEmpty()
+                assertEquals(1, savedFiles.size)
+                assertArrayEquals(payload, savedFiles.first().readBytes())
+            } finally {
+                holdFirstTransfer.set(false)
+                server.stop(0)
+                viewModel.closeVideo()
+                customDir.deleteRecursively()
+            }
+        }
+    }
 }
+
 

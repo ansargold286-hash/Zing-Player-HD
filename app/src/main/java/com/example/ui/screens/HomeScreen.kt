@@ -72,6 +72,7 @@ import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -80,6 +81,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -156,6 +160,7 @@ import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletStroke
 import java.io.File
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     uiState: ZingUiState,
@@ -164,6 +169,7 @@ fun HomeScreen(
     onMediaPermissionResult: (Boolean) -> Unit,
     onSyncDeviceVideos: () -> Unit,
     onRefreshVideos: () -> Unit,
+    onPullToRefresh: () -> Unit = onRefreshVideos,
     onCheckUpdatesIfDue: () -> Unit,
     onToggleSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
@@ -182,6 +188,9 @@ fun HomeScreen(
     onOpenDownloads: () -> Unit = {},
     onCloseDownloads: () -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
+    onPauseDownload: (String) -> Unit = {},
+    onResumeDownload: (String) -> Unit = {},
+    onRetryDownload: (String) -> Unit = {},
     onToggleDownloadSettings: () -> Unit = {},
     onSelectCustomDownloadFolder: (Uri?) -> Unit = {},
     onClearCustomDownloadFolder: () -> Unit = {},
@@ -422,26 +431,45 @@ fun HomeScreen(
 
                     when (uiState.activeBottomTab) {
                         BottomNavTab.HOME, BottomNavTab.SHORTS -> {
-                            HomeTabContent(
-                                listState = homeListState,
-                                filteredVideos = uiState.filteredVideos,
-                                shortVideos = uiState.shortVideos,
-                                tvShowVideos = uiState.tvShowVideos,
-                                movieVideos = uiState.movieVideos,
-                                selectedCategory = uiState.selectedHomeCategory,
-                                selectedVideoIds = uiState.selectedVideoIds,
-                                sliderCardWidth = sliderCardWidth,
-                                sliderThumbHeight = sliderThumbHeight,
-                                feedCardWidth = feedCardWidth,
-                                feedThumbHeight = feedThumbHeight,
-                                isScanning = uiState.isScanningDeviceMedia,
-                                isSearching = isSearching,
-                                onOpenCategory = onOpenHomeCategory,
-                                onCloseCategory = onCloseHomeCategory,
-                                onOpenVideo = handleCardTap,
-                                onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
-                                modifier = contentWidthMod
-                            )
+                            val pullRefreshState = rememberPullToRefreshState()
+                            PullToRefreshBox(
+                                isRefreshing = uiState.isRefreshingHome,
+                                onRefresh = onPullToRefresh,
+                                state = pullRefreshState,
+                                modifier = contentWidthMod.testTag("home_pull_to_refresh"),
+                                indicator = {
+                                    PullToRefreshDefaults.Indicator(
+                                        state = pullRefreshState,
+                                        isRefreshing = uiState.isRefreshingHome,
+                                        containerColor = CardElevated,
+                                        color = CyanAccent,
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .testTag("home_refresh_indicator")
+                                    )
+                                }
+                            ) {
+                                HomeTabContent(
+                                    listState = homeListState,
+                                    filteredVideos = uiState.filteredVideos,
+                                    shortVideos = uiState.shortVideos,
+                                    tvShowVideos = uiState.tvShowVideos,
+                                    movieVideos = uiState.movieVideos,
+                                    selectedCategory = uiState.selectedHomeCategory,
+                                    selectedVideoIds = uiState.selectedVideoIds,
+                                    sliderCardWidth = sliderCardWidth,
+                                    sliderThumbHeight = sliderThumbHeight,
+                                    feedCardWidth = feedCardWidth,
+                                    feedThumbHeight = feedThumbHeight,
+                                    isScanning = uiState.isScanningDeviceMedia,
+                                    isSearching = isSearching,
+                                    onOpenCategory = onOpenHomeCategory,
+                                    onCloseCategory = onCloseHomeCategory,
+                                    onOpenVideo = handleCardTap,
+                                    onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
                         BottomNavTab.VIDEOS -> {
                             VideosTabContent(
@@ -587,6 +615,9 @@ fun HomeScreen(
                 lastDownloadedMediaUri = uiState.lastDownloadedMediaUri,
                 lastDownloadedSizeBytes = uiState.lastDownloadedSizeBytes,
                 onCancelDownload = onCancelDownload,
+                onPauseDownload = onPauseDownload,
+                onResumeDownload = onResumeDownload,
+                onRetryDownload = onRetryDownload,
                 onToggleDownloadSettings = onToggleDownloadSettings,
                 onSelectCustomFolder = onSelectCustomDownloadFolder,
                 onClearCustomFolder = onClearCustomDownloadFolder,
@@ -3371,6 +3402,9 @@ fun DownloadsManagerOverlay(
     lastDownloadedMediaUri: String? = null,
     lastDownloadedSizeBytes: Long = 0L,
     onCancelDownload: (String) -> Unit,
+    onPauseDownload: (String) -> Unit = {},
+    onResumeDownload: (String) -> Unit = {},
+    onRetryDownload: (String) -> Unit = {},
     onToggleDownloadSettings: () -> Unit = {},
     onSelectCustomFolder: (Uri?) -> Unit = {},
     onClearCustomFolder: () -> Unit = {},
@@ -3546,7 +3580,37 @@ fun DownloadsManagerOverlay(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    if (item.isQueued) {
+                                    if (item.isFailed) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0x33EF4444))
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Failed",
+                                                color = Color(0xFFFCA5A5),
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    } else if (item.isPaused) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0x33F59E0B))
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Paused",
+                                                color = Color(0xFFFCD34D),
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    } else if (item.isQueued) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
@@ -3587,27 +3651,75 @@ fun DownloadsManagerOverlay(
                                 )
                                 LinearProgressIndicator(
                                     progress = { (item.percent / 100f).coerceIn(0f, 1f) },
-                                    color = CyanAccent,
+                                    color = when {
+                                        item.isFailed -> Color(0xFFFCA5A5)
+                                        item.isPaused -> Color(0xFFFCD34D)
+                                        else -> CyanAccent
+                                    },
                                     trackColor = Color(0x33FFFFFF),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(6.dp)
                                         .clip(RoundedCornerShape(999.dp))
                                 )
+                                Text(
+                                    text = item.statusText,
+                                    color = when {
+                                        item.isFailed -> Color(0xFFFCA5A5)
+                                        item.isPaused || item.isWaitingNetwork -> Color(0xFFFCD34D)
+                                        else -> CyanAccent
+                                    },
+                                    fontSize = 11.5.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = item.statusText,
-                                        color = if (item.isWaitingNetwork) Color(0xFFFCD34D) else CyanAccent,
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    if (!item.isFailed) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (item.isPaused) Color(0x2A22C55E) else Color(0x2AF59E0B))
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (item.isPaused) Color(0x6686EFAC) else Color(0x66FCD34D),
+                                                    shape = RoundedCornerShape(8.dp)
+                                                )
+                                                .clickable {
+                                                    if (item.isPaused) onResumeDownload(item.id)
+                                                    else onPauseDownload(item.id)
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                                .testTag("download_pause_resume_${item.id}")
+                                        ) {
+                                            Text(
+                                                text = if (item.isPaused) "Resume" else "Pause",
+                                                color = if (item.isPaused) Color(0xFF86EFAC) else Color(0xFFFCD34D),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0x2A38BDF8))
+                                            .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                            .clickable { onRetryDownload(item.id) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                            .testTag("download_retry_${item.id}")
+                                    ) {
+                                        Text(
+                                            text = "Retry",
+                                            color = CyanAccent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
