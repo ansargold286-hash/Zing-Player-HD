@@ -874,10 +874,11 @@ fun YouTubeBrowserScreen(
                                 setSupportMultipleWindows(false)
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 cacheMode = WebSettings.LOAD_DEFAULT
-                                userAgentString =
-                                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                    val webViewUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                    userAgentString = webViewUa
                             }
 
+                            val webViewUa = settings.userAgentString
                             val cookieManager = CookieManager.getInstance()
                             cookieManager.setAcceptCookie(true)
                             cookieManager.setAcceptThirdPartyCookies(this, true)
@@ -921,6 +922,11 @@ fun YouTubeBrowserScreen(
                                     isReload: Boolean
                                 ) {
                                     if (!url.isNullOrBlank()) {
+                                        val prevVid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
+                                        val nextVid = VideoDownloadManager.extractYouTubeVideoId(url)
+                                        if (prevVid != null && nextVid != null && prevVid != nextVid) {
+                                            capturedStreamsByVideoId.remove("active")
+                                        }
                                         currentUrl = url
                                         if (!VideoDownloadManager.isYouTubeUrl(url)) {
                                             isVideoPlaying = false
@@ -942,8 +948,47 @@ fun YouTubeBrowserScreen(
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString()
                                     if (!reqUrl.isNullOrBlank()) {
-                                        VideoDownloadManager.normalizeCapturedPlaybackUrl(reqUrl)?.let { stream ->
-                                            val key = VideoDownloadManager.extractYouTubeVideoId(currentUrl) ?: "active"
+                                        VideoDownloadManager.normalizeCapturedPlaybackUrl(reqUrl)?.let { baseStream ->
+                                            val reqHeaders = request.requestHeaders.orEmpty()
+                                            val refererHeader = reqHeaders.entries.firstOrNull {
+                                                it.key.equals("Referer", ignoreCase = true)
+                                            }?.value
+                                            val originHeader = reqHeaders.entries.firstOrNull {
+                                                it.key.equals("Origin", ignoreCase = true)
+                                            }?.value
+                                            val uaHeader = reqHeaders.entries.firstOrNull {
+                                                it.key.equals("User-Agent", ignoreCase = true)
+                                            }?.value ?: webViewUa
+                                            val cookieFromReq = reqHeaders.entries.firstOrNull {
+                                                it.key.equals("Cookie", ignoreCase = true)
+                                            }?.value
+                                            val cookieUrl = refererHeader ?: "https://m.youtube.com"
+                                            val cookies = cookieFromReq?.takeIf { it.isNotBlank() }
+                                                ?: runCatching { cookieManager.getCookie(cookieUrl) }.getOrNull()
+                                                    ?.takeIf { it.isNotBlank() }
+                                                ?: runCatching { cookieManager.getCookie("https://www.youtube.com") }.getOrNull()
+                                                    .orEmpty()
+                                            val capturedHeaders = buildMap {
+                                                put("User-Agent", uaHeader)
+                                                if (!originHeader.isNullOrBlank()) {
+                                                    put("Origin", originHeader)
+                                                } else if (!refererHeader.isNullOrBlank()) {
+                                                    runCatching {
+                                                        val u = java.net.URL(refererHeader)
+                                                        put("Origin", "${u.protocol}://${u.host}")
+                                                    }
+                                                }
+                                                if (!refererHeader.isNullOrBlank()) {
+                                                    put("Referer", refererHeader)
+                                                }
+                                                if (cookies.isNotBlank()) {
+                                                    put("Cookie", cookies)
+                                                }
+                                            }
+                                            val stream = baseStream.copy(headers = capturedHeaders)
+                                            val refVid = refererHeader?.let { VideoDownloadManager.extractYouTubeVideoId(it) }
+                                            val activeVid = refVid ?: VideoDownloadManager.extractYouTubeVideoId(currentUrl)
+                                            val key = activeVid ?: "active"
                                             synchronized(capturedStreamsByVideoId) {
                                                 val list = capturedStreamsByVideoId.getOrPut(key) { mutableListOf() }
                                                 list.removeAll { it.itag > 0 && it.itag == stream.itag }

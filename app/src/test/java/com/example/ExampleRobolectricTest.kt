@@ -84,6 +84,14 @@ class ExampleRobolectricTest {
         }
     }
 
+    private fun disposeViewModelForTest(viewModel: ZingPlayerViewModel) {
+        viewModel.closeVideo()
+        androidx.lifecycle.ViewModelStore().apply {
+            put("test_vm", viewModel)
+            clear()
+        }
+    }
+
     private fun sampleVideos(): List<VideoItem> {
         fun item(
             id: String,
@@ -1645,7 +1653,7 @@ class ExampleRobolectricTest {
                         delay(20)
                     }
                 } finally {
-                    vm1.closeVideo()
+                    disposeViewModelForTest(vm1)
                 }
 
                 // Verify persistence across new ViewModel / DataStore instance
@@ -1662,7 +1670,7 @@ class ExampleRobolectricTest {
                         !vm2.uiState.value.preferences.customDownloadDisplayPath.isNullOrBlank()
                     )
                 } finally {
-                    vm2.closeVideo()
+                    disposeViewModelForTest(vm2)
                 }
 
                 val outcome = VideoDownloadManager.downloadVideo(
@@ -1795,7 +1803,7 @@ class ExampleRobolectricTest {
                 assertEquals(5, customDir.listFiles()?.count { it.name.endsWith(".mp4") } ?: 0)
             } finally {
                 server.stop(0)
-                viewModel.closeVideo()
+                disposeViewModelForTest(viewModel)
                 customDir.deleteRecursively()
             }
         }
@@ -2751,7 +2759,287 @@ class ExampleRobolectricTest {
             } finally {
                 holdFirstTransfer.set(false)
                 server.stop(0)
-                viewModel.closeVideo()
+                disposeViewModelForTest(viewModel)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `youtube modal 338p download with stale 403 stream auto-refreshes via ANDROID_VR with matched headers`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customDir = File(app.cacheDir, "yt_403_vr_refresh_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(144 * 1024) { i -> ((i * 13) and 0xFF).toByte() }
+            val staleCalls = AtomicInteger(0)
+            val rejectedWrongUaCalls = AtomicInteger(0)
+            val acceptedVrCalls = AtomicInteger(0)
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/stale_403") { exchange ->
+                staleCalls.incrementAndGet()
+                exchange.sendResponseHeaders(403, -1)
+                exchange.close()
+            }
+            server.createContext("/vr_videoplayback") { exchange ->
+                val ua = exchange.requestHeaders.getFirst("User-Agent").orEmpty()
+                val referer = exchange.requestHeaders.getFirst("Referer")
+                // Strictly require native ANDROID_VR User-Agent and no browser Referer
+                if (!ua.contains("youtube.vr.oculus", ignoreCase = true) || !referer.isNullOrBlank()) {
+                    rejectedWrongUaCalls.incrementAndGet()
+                    exchange.sendResponseHeaders(403, -1)
+                    exchange.close()
+                    return@createContext
+                }
+                acceptedVrCalls.incrementAndGet()
+                val rangeHeader = exchange.requestHeaders.getFirst("Range")
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    val spec = rangeHeader.removePrefix("bytes=")
+                    val start = spec.substringBefore('-').toIntOrNull() ?: 0
+                    val endRaw = spec.substringAfter('-').toIntOrNull()
+                    val end = (endRaw ?: (payload.size - 1)).coerceAtMost(payload.size - 1)
+                    val slice = payload.copyOfRange(start, end + 1)
+                    exchange.responseHeaders.add("Content-Type", "video/mp4")
+                    exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                    exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${payload.size}")
+                    exchange.sendResponseHeaders(206, slice.size.toLong())
+                    exchange.responseBody.use { it.write(slice) }
+                } else {
+                    exchange.responseHeaders.add("Content-Type", "video/mp4")
+                    exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                    exchange.sendResponseHeaders(200, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+            }
+            server.createContext("/youtubei/v1/player") { exchange ->
+                val clientId = exchange.requestHeaders.getFirst("X-YouTube-Client-Name").orEmpty()
+                val port = server.address.port
+                if (clientId != "28") {
+                    exchange.sendResponseHeaders(403, -1)
+                    exchange.close()
+                    return@createContext
+                }
+                val vrJson = """
+                    {
+                      "videoDetails": { "videoId": "Refresh338pId", "title": "Portrait Video 338p" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/vr_videoplayback?c=ANDROID_VR&itag=18&clen=${payload.size}",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "width": 338,
+                            "height": 338,
+                            "qualityLabel": "338p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, vrJson.size.toLong())
+                exchange.responseBody.use { it.write(vrJson) }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+                VideoDownloadManager.youtubeApiBaseUrlOverrideForTest = "http://127.0.0.1:$port"
+
+                val staleCapturedJson = """
+                    {
+                      "videoDetails": { "videoId": "Refresh338pId", "title": "Portrait Video 338p" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/stale_403?c=MWEB&itag=18",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "width": 338,
+                            "height": 338,
+                            "qualityLabel": "338p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+
+                val outcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://m.youtube.com/watch?v=Refresh338pId",
+                    qualityLabel = "338p",
+                    titleHint = "Portrait Video 338p",
+                    capturedPlayerJson = staleCapturedJson,
+                    customTreeUri = Uri.fromFile(customDir).toString(),
+                    onProgress = {}
+                )
+
+                assertTrue("Expected auto-refresh from 403 to ANDROID_VR to succeed, got $outcome", outcome is com.example.data.VideoDownloadOutcome.Success)
+                assertTrue("Expected stale 403 stream to have triggered failover", staleCalls.get() >= 1)
+                assertTrue("Expected matched ANDROID_VR request to succeed", acceptedVrCalls.get() >= 1)
+                val success = outcome as com.example.data.VideoDownloadOutcome.Success
+                assertArrayEquals(payload, File(success.savedFilePath!!).readBytes())
+            } finally {
+                VideoDownloadManager.clearInternalCachesForTest()
+                server.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `youtube queue download and retry clear stale 403 captured player data and complete download`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+            @Suppress("DEPRECATION")
+            shadowCm.setActiveNetworkInfo(
+                org.robolectric.shadows.ShadowNetworkInfo.newInstance(
+                    android.net.NetworkInfo.DetailedState.CONNECTED,
+                    android.net.ConnectivityManager.TYPE_WIFI,
+                    0,
+                    true,
+                    true
+                )
+            )
+            val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+            org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
+
+            val customDir = File(app.cacheDir, "yt_403_retry_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload = ByteArray(72 * 1024) { i -> ((i * 23) and 0xFF).toByte() }
+            val allowApiSuccess = AtomicBoolean(false)
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/expired_403") { exchange ->
+                exchange.sendResponseHeaders(403, -1)
+                exchange.close()
+            }
+            server.createContext("/fresh_stream") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.createContext("/youtubei/v1/player") { exchange ->
+                val clientId = exchange.requestHeaders.getFirst("X-YouTube-Client-Name").orEmpty()
+                val port = server.address.port
+                if (!allowApiSuccess.get() || clientId != "28") {
+                    exchange.sendResponseHeaders(403, -1)
+                    exchange.close()
+                    return@createContext
+                }
+                val freshJson = """
+                    {
+                      "videoDetails": { "videoId": "Retry403Id1", "title": "Retried YouTube Video" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/fresh_stream?c=ANDROID_VR&itag=18",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "height": 360,
+                            "qualityLabel": "360p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, freshJson.size.toLong())
+                exchange.responseBody.use { it.write(freshJson) }
+            }
+            server.start()
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                val port = server.address.port
+                VideoDownloadManager.youtubeApiBaseUrlOverrideForTest = "http://127.0.0.1:$port"
+
+                val waitPrefs = System.currentTimeMillis()
+                while (!viewModel.uiState.value.prefsLoaded && System.currentTimeMillis() - waitPrefs < 3000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+                viewModel.setCustomDownloadLocation(Uri.fromFile(customDir))
+                viewModel.setAllowWifiDownload(true)
+                viewModel.setAllowMobileDataDownload(true)
+                delay(100)
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+                val badCapturedJson = """
+                    {
+                      "videoDetails": { "videoId": "Retry403Id1", "title": "Retried YouTube Video" },
+                      "streamingData": {
+                        "formats": [
+                          {
+                            "itag": 18,
+                            "url": "http://127.0.0.1:$port/expired_403?c=IOS&itag=18",
+                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                            "height": 360,
+                            "qualityLabel": "360p",
+                            "contentLength": "${payload.size}"
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+
+                viewModel.startYouTubeVideoDownload(
+                    url = "https://www.youtube.com/watch?v=Retry403Id1",
+                    qualityLabel = "360p",
+                    titleHint = "Retried YouTube Video",
+                    capturedPlayerJson = badCapturedJson
+                )
+
+                val failDeadline = System.currentTimeMillis() + 6_000L
+                while (viewModel.uiState.value.activeDownloads.firstOrNull()?.isFailed != true &&
+                    System.currentTimeMillis() < failDeadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(30)
+                }
+                val failedItem = viewModel.uiState.value.activeDownloads.firstOrNull()
+                assertNotNull("Failed YouTube task must remain in activeDownloads", failedItem)
+                assertTrue("Expected initial task to enter failed state", failedItem!!.isFailed)
+                assertTrue("Expected HTTP 403 status to surface clearly", failedItem.statusText.contains("403"))
+
+                // Enable fresh InnerTube response and trigger Retry — must clear stale badCapturedJson & finish cleanly
+                allowApiSuccess.set(true)
+                viewModel.retryDownload(failedItem.id)
+
+                val finishDeadline = System.currentTimeMillis() + 8_000L
+                while (viewModel.uiState.value.activeDownloads.isNotEmpty() &&
+                    System.currentTimeMillis() < finishDeadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(30)
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                assertEquals(0, viewModel.uiState.value.activeDownloads.size)
+                val savedFiles = customDir.listFiles()?.filter { it.isFile && it.name.endsWith(".mp4") }.orEmpty()
+                assertEquals(1, savedFiles.size)
+                assertArrayEquals(payload, savedFiles.first().readBytes())
+            } finally {
+                VideoDownloadManager.clearInternalCachesForTest()
+                server.stop(0)
+                disposeViewModelForTest(viewModel)
                 customDir.deleteRecursively()
             }
         }

@@ -1610,12 +1610,26 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun retryDownload(downloadId: String) {
+        val prevStatus = _uiState.value.activeDownloads.firstOrNull { it.id == downloadId }?.statusText.orEmpty()
+        val isHttpOrExpiredFailure = prevStatus.contains("403", ignoreCase = true) ||
+            prevStatus.contains("401", ignoreCase = true) ||
+            prevStatus.contains("410", ignoreCase = true) ||
+            prevStatus.contains("HTTP", ignoreCase = true) ||
+            prevStatus.contains("expired", ignoreCase = true)
         val (runningJob, task) = synchronized(queueLock) {
             pausedDownloadIds.remove(downloadId)
             failedDownloadIds.remove(downloadId)
             pendingDownloadQueue.removeAll { it.id == downloadId }
             val j = activeDownloadJobs.remove(downloadId)
-            val t = downloadTasksById[downloadId]
+            val rawTask = downloadTasksById[downloadId]
+            val t = if (rawTask is QueuedDownloadTask.YouTube && isHttpOrExpiredFailure) {
+                rawTask.copy(
+                    capturedPlayerJson = null,
+                    capturedStreams = emptyList()
+                ).also { downloadTasksById[downloadId] = it }
+            } else {
+                rawTask
+            }
             j to t
         }
         runningJob?.cancel()

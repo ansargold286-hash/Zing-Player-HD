@@ -88,7 +88,8 @@ data class CapturedYouTubeStream(
     val height: Int = 0,
     val mimeType: String = "",
     val isAudio: Boolean = false,
-    val contentLengthBytes: Long = -1L
+    val contentLengthBytes: Long = -1L,
+    val headers: Map<String, String> = emptyMap()
 )
 
 data class YouTubeQualityOption(
@@ -642,7 +643,7 @@ object VideoDownloadManager {
                 return@withContext VideoDownloadOutcome.Error(msg)
             }
 
-            runInterruptible(Dispatchers.IO) {
+            val directResult = runInterruptible(Dispatchers.IO) {
                 executeResolvedDownloadCandidates(
                     context = context,
                     candidates = candidates,
@@ -652,6 +653,51 @@ object VideoDownloadManager {
                     onProgress = onProgress
                 )
             }
+            if (directResult is VideoDownloadOutcome.Success) {
+                return@withContext directResult
+            }
+
+            // Auto-refresh stream URLs once if initial/captured URL returned HTTP 403 / 401 / 410 or expired
+            val freshCandidates = ArrayList<ResolvedMediaStream>()
+            runInterruptible(Dispatchers.IO) {
+                resolveNonYouTubeMediaStream(context, cleanUrl, qualityLabel)
+            }?.let { refreshed ->
+                if (seenUrls.add(refreshed.primaryVideoUrl)) {
+                    freshCandidates.add(refreshed)
+                }
+            }
+            if (isTikTokUrl(cleanUrl)) {
+                runInterruptible(Dispatchers.IO) {
+                    resolveTikTokViaApi(cleanUrl, qualityLabel)
+                }?.let { apiRefreshed ->
+                    if (seenUrls.add(apiRefreshed.primaryVideoUrl)) {
+                        freshCandidates.add(apiRefreshed)
+                    }
+                }
+            }
+            if (freshCandidates.isNotEmpty()) {
+                onProgress(
+                    DownloadProgressInfo(
+                        percent = 0,
+                        phaseLabel = "Refreshing stream ($qualityLabel)..."
+                    )
+                )
+                val retryResult = runInterruptible(Dispatchers.IO) {
+                    executeResolvedDownloadCandidates(
+                        context = context,
+                        candidates = freshCandidates,
+                        qualityLabel = qualityLabel,
+                        targetFolderName = PUBLIC_FOLDER_NAME,
+                        customTreeUri = customTreeUri,
+                        onProgress = onProgress
+                    )
+                }
+                if (retryResult is VideoDownloadOutcome.Success) {
+                    return@withContext retryResult
+                }
+                return@withContext retryResult
+            }
+            directResult
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             val msg = t.localizedMessage?.takeIf { it.isNotBlank() }
@@ -735,6 +781,12 @@ object VideoDownloadManager {
 
             // Automatic HTTP 403 / timeout failover: invalidate stale cached snapshots, fetch fresh native + Tier-2 clients
             if (!videoId.isNullOrBlank()) {
+                onProgress(
+                    DownloadProgressInfo(
+                        percent = 0,
+                        phaseLabel = "Refreshing stream URL ($qualityLabel)..."
+                    )
+                )
                 invalidateYouTubeVideoCaches(videoId)
 
                 val freshTier1Candidates = resolveYouTubeTier2BackupCandidates(
@@ -780,7 +832,14 @@ object VideoDownloadManager {
                     excludeSignatures = attemptedSignatures,
                     forceFreshNativeFirst = false
                 )
+                backupCandidates.forEach { attemptedSignatures.add("${it.primaryVideoUrl}|${it.adaptiveAudioUrl}") }
                 if (backupCandidates.isNotEmpty()) {
+                    onProgress(
+                        DownloadProgressInfo(
+                            percent = 0,
+                            phaseLabel = "Trying alternate stream source ($qualityLabel)..."
+                        )
+                    )
                     val backupOutcome = runInterruptible(Dispatchers.IO) {
                         executeResolvedDownloadCandidates(
                             context = context,
@@ -796,6 +855,54 @@ object VideoDownloadManager {
                         return@withContext backupOutcome
                     }
                     finalOutcome = backupOutcome
+                }
+
+                // Phase 4: Try live WebView-captured streams (if not already tried) and any remaining HLS manifests from fresh snapshots
+                val phase4Candidates = ArrayList<ResolvedMediaStream>()
+                if (capturedStreams.isNotEmpty()) {
+                    val webHeaders = buildMatchingYouTubeWebHeaders(cleanUrl)
+                    selectFromCapturedYouTubeStreams(
+                        capturedStreams = capturedStreams,
+                        qualityLabel = qualityLabel,
+                        headers = webHeaders,
+                        titleHint = titleHint
+                    )?.let { capStream ->
+                        val sig = "${capStream.primaryVideoUrl}|${capStream.adaptiveAudioUrl}"
+                        if (attemptedSignatures.add(sig)) {
+                            phase4Candidates.add(capStream)
+                        }
+                    }
+                }
+                for (snap in getCachedSnapshots(videoId)) {
+                    val hlsUrl = runCatching {
+                        JSONObject(snap.playerJson).optJSONObject("streamingData")?.optString("hlsManifestUrl")
+                    }.getOrNull()?.takeIf { !it.isNullOrBlank() && isValidHttpUrl(it) }
+                    if (!hlsUrl.isNullOrBlank() && attemptedSignatures.add("$hlsUrl|null")) {
+                        phase4Candidates.add(
+                            ResolvedMediaStream(
+                                primaryVideoUrl = hlsUrl,
+                                titleHint = jsonVideoTitle(snap.playerJson) ?: titleHint,
+                                headers = snap.headers
+                            )
+                        )
+                    }
+                }
+                if (phase4Candidates.isNotEmpty()) {
+                    val phase4Outcome = runInterruptible(Dispatchers.IO) {
+                        executeResolvedDownloadCandidates(
+                            context = context,
+                            candidates = phase4Candidates,
+                            qualityLabel = qualityLabel,
+                            targetFolderName = YOUTUBE_PUBLIC_FOLDER_NAME,
+                            customTreeUri = customTreeUri,
+                            notificationId = notifId,
+                            onProgress = onProgress
+                        )
+                    }
+                    if (phase4Outcome is VideoDownloadOutcome.Success) {
+                        return@withContext phase4Outcome
+                    }
+                    finalOutcome = phase4Outcome
                 }
             }
 
@@ -897,7 +1004,7 @@ object VideoDownloadManager {
                             customTreeUri = customTreeUri,
                             onProgress = reportProgress
                         )
-                        if (muxOutcome != null) {
+                        if (muxOutcome is VideoDownloadOutcome.Success) {
                             postCompletionNotification(
                                 context,
                                 "Download Complete ($qualityLabel)",
@@ -905,6 +1012,9 @@ object VideoDownloadManager {
                                 notificationId
                             )
                             return muxOutcome
+                        }
+                        if (muxOutcome is VideoDownloadOutcome.Error) {
+                            lastErrorMsg = muxOutcome.message
                         }
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
@@ -1104,32 +1214,94 @@ object VideoDownloadManager {
         }
     }
 
+    private fun clientUserAgentForGooglevideoUrl(url: String): Map<String, String>? {
+        val clientParam = Regex("""(?:^|[?&])c=([^&]+)""", RegexOption.IGNORE_CASE)
+            .find(url)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.uppercase()
+            ?: return null
+        return when (clientParam) {
+            "ANDROID_VR" -> mapOf(
+                "User-Agent" to "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3; Build/SQ3A.220605.009.A1) gzip"
+            )
+            "IOS" -> mapOf(
+                "User-Agent" to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+            )
+            "ANDROID_TESTSUITE" -> mapOf(
+                "User-Agent" to "com.google.android.youtube.testsuite/1.9 (Linux; U; Android 11; Pixel 4)"
+            )
+            "ANDROID" -> mapOf(
+                "User-Agent" to "com.google.android.youtube/20.10.38 (Linux; U; Android 15; Pixel 9 Pro Build/AP4A.250105.002) gzip"
+            )
+            "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> mapOf(
+                "User-Agent" to "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                "Origin" to "https://www.youtube.com",
+                "Referer" to "https://www.youtube.com/"
+            )
+            "MWEB" -> mapOf(
+                "User-Agent" to CHROME_MOBILE_UA,
+                "Origin" to "https://m.youtube.com",
+                "Referer" to "https://m.youtube.com/"
+            )
+            "WEB", "WEB_EMBEDDED_PLAYER", "WEB_SAFARI" -> mapOf(
+                "User-Agent" to CHROME_MOBILE_UA,
+                "Origin" to "https://www.youtube.com",
+                "Referer" to "https://www.youtube.com/"
+            )
+            else -> null
+        }
+    }
+
     private fun buildHeaderFallbackProfiles(
         url: String,
         baseHeaders: Map<String, String>
     ): List<Map<String, String>> {
-        val profiles = ArrayList<Map<String, String>>(3)
-        profiles.add(baseHeaders)
+        val profiles = LinkedHashSet<Map<String, String>>()
+        if (baseHeaders.isNotEmpty()) {
+            profiles.add(baseHeaders)
+        }
 
         // Profile 2: User-Agent only (resolves 403 caused by mismatched Origin / Referer / Cookie headers on googlevideo & CDN URLs)
         val uaOnly = baseHeaders["User-Agent"]?.let { mapOf("User-Agent" to it) }
             ?: mapOf("User-Agent" to CHROME_MOBILE_UA)
-        if (uaOnly != baseHeaders) {
-            profiles.add(uaOnly)
+        profiles.add(uaOnly)
+
+        // Profile 3: Exact client context headers inferred from googlevideo &c= parameter
+        clientUserAgentForGooglevideoUrl(url)?.let { matchedClient ->
+            profiles.add(matchedClient)
+            matchedClient["User-Agent"]?.let { ua ->
+                profiles.add(mapOf("User-Agent" to ua))
+            }
         }
 
-        // Profile 3: Android native mobile UA / cleaned Referer fallback
+        val lowerUrl = url.lowercase()
+        if (lowerUrl.contains("googlevideo.com") || lowerUrl.contains("youtube.com")) {
+            profiles.add(
+                mapOf(
+                    "User-Agent" to CHROME_MOBILE_UA,
+                    "Origin" to "https://www.youtube.com",
+                    "Referer" to "https://www.youtube.com/"
+                )
+            )
+            profiles.add(
+                mapOf(
+                    "User-Agent" to CHROME_MOBILE_UA,
+                    "Origin" to "https://m.youtube.com",
+                    "Referer" to "https://m.youtube.com/"
+                )
+            )
+        }
+
+        // Profile N: Android native mobile UA / cleaned Referer fallback
         val altProfile = buildMap {
             put("User-Agent", CHROME_MOBILE_UA)
-            val lowerUrl = url.lowercase()
             if (lowerUrl.contains("tiktok") || lowerUrl.contains("byteoversea") || lowerUrl.contains("muscdn")) {
                 put("Referer", "https://www.tiktok.com/")
             }
         }
-        if (altProfile != baseHeaders && altProfile != uaOnly) {
-            profiles.add(altProfile)
-        }
-        return profiles
+        profiles.add(altProfile)
+        return profiles.toList()
     }
 
     private fun downloadSingleStreamToPublicFolder(
@@ -1155,7 +1327,7 @@ object VideoDownloadManager {
             if (probeMeta.isHtmlOrJson) {
                 return VideoDownloadOutcome.Error("This link returned a web page instead of a video stream.")
             }
-            if (totalKnown > 0L) {
+            if (totalKnown > 0L && !probeMeta.allProbesForbidden) {
                 checkAvailableSpaceForDestination(
                     context = context,
                     customTreeUri = customTreeUri,
@@ -1204,7 +1376,7 @@ object VideoDownloadManager {
                     )
                 }
                 // If chunked download failed (e.g., 403 on range requests), fall through to full non-ranged GET across endpoints & headers
-                if (chunkOutcomeErr != null && !chunkOutcomeErr!!.contains("403") && !chunkOutcomeErr!!.contains("401")) {
+                if (chunkOutcomeErr != null && !chunkOutcomeErr.contains("403") && !chunkOutcomeErr.contains("401")) {
                     // Continue to non-ranged endpoint fallback cleanly regardless
                 }
             }
@@ -1323,6 +1495,11 @@ object VideoDownloadManager {
         return chosen
     }
 
+    private data class TempDownloadResult(
+        val success: Boolean,
+        val lastHttpStatus: Int = -1
+    )
+
     private fun downloadAndMuxAdaptiveMp4(
         context: Context,
         videoUrl: String,
@@ -1333,7 +1510,7 @@ object VideoDownloadManager {
         targetFolderName: String,
         customTreeUri: String? = null,
         onProgress: (DownloadProgressInfo) -> Unit
-    ): VideoDownloadOutcome.Success? {
+    ): VideoDownloadOutcome {
         val tempDir = pickTempDownloadDir(context)
         val estimatedVideoTotal = extractClenFromUrl(videoUrl)
         val estimatedAudioTotal = extractClenFromUrl(audioUrl)
@@ -1353,7 +1530,7 @@ object VideoDownloadManager {
         val tempMuxed = File(tempDir, "m_$stamp.mp4")
         return try {
             var videoBytes = 0L
-            val vOk = downloadToTempFile(videoUrl, headers, tempVideo) { info ->
+            val vRes = downloadToTempFileWithStatus(videoUrl, headers, tempVideo) { info ->
                 videoBytes = info.downloadedBytes
                 val vTotal = info.totalBytes.takeIf { it > 0L } ?: estimatedVideoTotal
                 val pct = if (vTotal > 0L) {
@@ -1368,10 +1545,16 @@ object VideoDownloadManager {
                     )
                 )
             }
-            if (!vOk || tempVideo.length() <= 0L) return null
+            if (!vRes.success || tempVideo.length() <= 0L) {
+                return if (vRes.lastHttpStatus > 0) {
+                    VideoDownloadOutcome.Error("Server returned HTTP ${vRes.lastHttpStatus} while downloading video.")
+                } else {
+                    VideoDownloadOutcome.Error("Unable to download adaptive video stream.")
+                }
+            }
 
             var audioBytes = 0L
-            val aOk = downloadToTempFile(audioUrl, headers, tempAudio) { info ->
+            val aRes = downloadToTempFileWithStatus(audioUrl, headers, tempAudio) { info ->
                 audioBytes = info.downloadedBytes
                 val aTotal = info.totalBytes.takeIf { it > 0L } ?: estimatedAudioTotal
                 val aPct = if (aTotal > 0L) {
@@ -1388,7 +1571,13 @@ object VideoDownloadManager {
                     )
                 )
             }
-            if (!aOk || tempAudio.length() <= 0L) return null
+            if (!aRes.success || tempAudio.length() <= 0L) {
+                return if (aRes.lastHttpStatus > 0) {
+                    VideoDownloadOutcome.Error("Server returned HTTP ${aRes.lastHttpStatus} while downloading video.")
+                } else {
+                    VideoDownloadOutcome.Error("Unable to download adaptive audio stream.")
+                }
+            }
 
             val totalDownloaded = (tempVideo.length() + tempAudio.length()).coerceAtLeast(videoBytes + audioBytes)
             onProgress(
@@ -1414,7 +1603,9 @@ object VideoDownloadManager {
             runCatching { tempVideo.delete() }
             runCatching { tempAudio.delete() }
 
-            if (!tempMuxed.exists() || tempMuxed.length() <= 0L) return null
+            if (!tempMuxed.exists() || tempMuxed.length() <= 0L) {
+                return VideoDownloadOutcome.Error("Unable to finalize adaptive video file.")
+            }
 
             val finalBytes = tempMuxed.length()
             onProgress(
@@ -1476,10 +1667,10 @@ object VideoDownloadManager {
                     savedFilePath = it.filePath,
                     totalBytes = finalBytes
                 )
-            }
+            } ?: VideoDownloadOutcome.Error("Storage unavailable to save downloaded video.")
         } catch (t: Throwable) {
             if (t is CancellationException || t is InsufficientStorageException) throw t
-            null
+            VideoDownloadOutcome.Error(t.localizedMessage ?: "Unable to download adaptive video stream.")
         } finally {
             runCatching { tempVideo.delete() }
             runCatching { tempAudio.delete() }
@@ -1498,7 +1689,17 @@ object VideoDownloadManager {
         onProgress: (DownloadProgressInfo) -> Unit
     ): VideoDownloadOutcome.Success? {
         ensureNotCancelled()
-        val playlistText = fetchTextBody(masterOrMediaUrl, headers, maxChars = 512_000)
+        val headerProfiles = buildHeaderFallbackProfiles(masterOrMediaUrl, headers)
+        var workingHeaders = headers
+        var playlistText = ""
+        for (hdrProfile in headerProfiles) {
+            val text = fetchTextBody(masterOrMediaUrl, hdrProfile, maxChars = 512_000)
+            if (text.isNotBlank() && text.contains("#EXTM3U", ignoreCase = true)) {
+                playlistText = text
+                workingHeaders = hdrProfile
+                break
+            }
+        }
         if (playlistText.isBlank()) return null
 
         val targetHeight = targetHeightForQuality(qualityLabel)
@@ -1512,7 +1713,13 @@ object VideoDownloadManager {
         val mediaPlaylist = if (videoPlaylistUrl == masterOrMediaUrl) {
             playlistText
         } else {
-            fetchTextBody(videoPlaylistUrl, headers, maxChars = 1_536_000)
+            fetchTextBody(videoPlaylistUrl, workingHeaders, maxChars = 1_536_000).ifBlank {
+                headerProfiles.firstNotNullOfOrNull { hdrProfile ->
+                    fetchTextBody(videoPlaylistUrl, hdrProfile, maxChars = 1_536_000)
+                        .takeIf { it.isNotBlank() }
+                        ?.also { workingHeaders = hdrProfile }
+                }.orEmpty()
+            }
         }
         if (mediaPlaylist.isBlank()) return null
 
@@ -1531,7 +1738,7 @@ object VideoDownloadManager {
 
         return try {
             val audioSegments = if (!audioPlaylistUrl.isNullOrBlank()) {
-                val audioText = fetchTextBody(audioPlaylistUrl, headers, maxChars = 1_536_000)
+                val audioText = fetchTextBody(audioPlaylistUrl, workingHeaders, maxChars = 1_536_000)
                 if (audioText.isNotBlank()) parseHlsMediaSegments(audioPlaylistUrl, audioText) else null
             } else {
                 null
@@ -1541,7 +1748,7 @@ object VideoDownloadManager {
             val vWeight = if (hasAudioTrack) 70f else 95f
             var vBytes = 0L
 
-            if (!downloadHlsSegmentsToFile(videoSegments, headers, tempVideo) { pct, bytes, speed ->
+            if (!downloadHlsSegmentsToFile(videoSegments, workingHeaders, tempVideo) { pct, bytes, speed ->
                     vBytes = bytes
                     onProgress(
                         DownloadProgressInfo(
@@ -1561,7 +1768,7 @@ object VideoDownloadManager {
             var finalMime = if (isFmp4) "video/mp4" else "video/mp2t"
 
             if (isFmp4 && audioSegments != null && audioSegments.segmentUrls.isNotEmpty()) {
-                val aOk = downloadHlsSegmentsToFile(audioSegments, headers, tempAudio) { pct, bytes, speed ->
+                val aOk = downloadHlsSegmentsToFile(audioSegments, workingHeaders, tempAudio) { pct, bytes, speed ->
                     onProgress(
                         DownloadProgressInfo(
                             percent = 70 + ((pct * 20f) / 100f).toInt().coerceIn(1, 20),
@@ -1743,11 +1950,14 @@ object VideoDownloadManager {
                     ensureNotCancelled()
                     var segOk = false
                     var segBuffer: java.io.ByteArrayOutputStream? = null
+                    val headerProfiles = buildHeaderFallbackProfiles(segUrl, headers)
+                    var segHeaderIdx = 0
                     for (attempt in 1..4) {
                         ensureNotCancelled()
+                        val segHeaders = headerProfiles[segHeaderIdx % headerProfiles.size]
                         val hop = openFollowingRedirects(
                             startUrl = segUrl,
-                            baseHeaders = headers,
+                            baseHeaders = segHeaders,
                             connectTimeoutMs = 10_000,
                             readTimeoutMs = 25_000
                         )
@@ -1757,8 +1967,12 @@ object VideoDownloadManager {
                             continue
                         }
                         try {
-                            if (conn.responseCode !in 200..299) {
-                                if (attempt < 4) Thread.sleep(attempt * 500L)
+                            val code = conn.responseCode
+                            if (code !in 200..299) {
+                                if (code == 403 || code == 401 || code == 410) {
+                                    segHeaderIdx++
+                                }
+                                if (attempt < 4) Thread.sleep(attempt * 300L)
                                 continue
                             }
                             val baos = java.io.ByteArrayOutputStream(64 * 1024)
@@ -1809,7 +2023,8 @@ object VideoDownloadManager {
         val contentType: String = "",
         val isHtmlOrJson: Boolean = false,
         val resolvedUrl: String = "",
-        val workingHeaders: Map<String, String>? = null
+        val workingHeaders: Map<String, String>? = null,
+        val allProbesForbidden: Boolean = false
     )
 
     private fun extractClenFromUrl(url: String): Long {
@@ -1857,8 +2072,10 @@ object VideoDownloadManager {
     private fun probeStreamMeta(url: String, headers: Map<String, String>): StreamProbeMeta {
         val hintClen = extractClenFromUrl(url)
         val candidateUrls = expandUrlEndpointAlternates(url).take(2)
-        val headerProfiles = buildHeaderFallbackProfiles(url, headers).take(2)
+        val headerProfiles = buildHeaderFallbackProfiles(url, headers)
         var attempts = 0
+        var sawAnyAttempt = false
+        var allForbidden = true
         for (candidateUrl in candidateUrls) {
             for (hdrProfile in headerProfiles) {
                 val probeAttempts = buildList {
@@ -1870,7 +2087,8 @@ object VideoDownloadManager {
                     }
                 }
                 for ((probeUrl, probeHeaders) in probeAttempts) {
-                    if (++attempts > 4) break
+                    if (++attempts > 8) break
+                    sawAnyAttempt = true
                     val hop = openFollowingRedirects(
                         startUrl = probeUrl,
                         baseHeaders = probeHeaders,
@@ -1878,7 +2096,10 @@ object VideoDownloadManager {
                         readTimeoutMs = 5_000,
                         maxConnectAttempts = 1
                     )
-                    val conn = hop.connection ?: continue
+                    val conn = hop.connection ?: run {
+                        allForbidden = false
+                        continue
+                    }
                     try {
                         val code = conn.responseCode
                         val ct = (conn.contentType ?: "").lowercase()
@@ -1886,6 +2107,9 @@ object VideoDownloadManager {
                             return StreamProbeMeta(contentType = ct, isHtmlOrJson = true, resolvedUrl = candidateUrl)
                         }
                         if (code !in 200..299 && code != 206) {
+                            if (code != 403 && code != 401 && code != 410) {
+                                allForbidden = false
+                            }
                             continue
                         }
                         val contentRange = conn.getHeaderField("Content-Range")
@@ -1899,9 +2123,11 @@ object VideoDownloadManager {
                             totalBytes = fullLen,
                             contentType = ct,
                             resolvedUrl = candidateUrl,
-                            workingHeaders = hdrProfile
+                            workingHeaders = hdrProfile,
+                            allProbesForbidden = false
                         )
                     } catch (_: IOException) {
+                        allForbidden = false
                         continue
                     } finally {
                         conn.disconnect()
@@ -1909,7 +2135,11 @@ object VideoDownloadManager {
                 }
             }
         }
-        return StreamProbeMeta(totalBytes = hintClen, resolvedUrl = url)
+        return StreamProbeMeta(
+            totalBytes = hintClen,
+            resolvedUrl = url,
+            allProbesForbidden = sawAnyAttempt && allForbidden
+        )
     }
 
     private fun downloadRangeChunksToOutput(
@@ -2110,22 +2340,22 @@ object VideoDownloadManager {
         return totalDownloaded
     }
 
-    private fun downloadToTempFile(
+    private fun downloadToTempFileWithStatus(
         url: String,
         headers: Map<String, String>,
         dest: File,
         onProgress: (DownloadProgressInfo) -> Unit
-    ): Boolean {
+    ): TempDownloadResult {
         ensureNotCancelled()
         val hintTotal = extractClenFromUrl(url)
         val useChunked = url.contains("googlevideo.com", ignoreCase = true) || hintTotal > 8L * 1024L * 1024L
         if (useChunked) {
             val meta = probeStreamMeta(url, headers)
-            if (meta.isHtmlOrJson) return false
+            if (meta.isHtmlOrJson) return TempDownloadResult(success = false)
             val totalKnown = meta.totalBytes.takeIf { it > 0L } ?: hintTotal
             val activeUrl = meta.resolvedUrl.ifBlank { url }
             val activeHeaders = meta.workingHeaders ?: headers
-            if (totalKnown > 0L) {
+            if (totalKnown > 0L && !meta.allProbesForbidden) {
                 val ok = runCatching {
                     FileOutputStream(dest).use { out ->
                         downloadRangeChunksToOutput(activeUrl, activeHeaders, totalKnown, out, onProgress)
@@ -2137,12 +2367,13 @@ object VideoDownloadManager {
                         throw it
                     }
                 }.getOrDefault(false)
-                if (ok) return true
+                if (ok) return TempDownloadResult(success = true)
                 runCatching { dest.delete() }
             }
         }
 
         val headerProfiles = buildHeaderFallbackProfiles(url, headers)
+        var lastHttpStatus = -1
         for (epUrl in expandUrlEndpointAlternates(url)) {
             for (hdrProfile in headerProfiles) {
                 val connResult = openFollowingRedirects(
@@ -2154,7 +2385,9 @@ object VideoDownloadManager {
                 )
                 val conn = connResult.connection ?: continue
                 val ok = try {
-                    if (conn.responseCode !in 200..299) {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        lastHttpStatus = code
                         false
                     } else {
                         val ct = (conn.contentType ?: "").lowercase()
@@ -2175,10 +2408,10 @@ object VideoDownloadManager {
                 } finally {
                     conn.disconnect()
                 }
-                if (ok) return true
+                if (ok) return TempDownloadResult(success = true)
             }
         }
-        return false
+        return TempDownloadResult(success = false, lastHttpStatus = lastHttpStatus)
     }
 
     /**
@@ -2709,6 +2942,36 @@ object VideoDownloadManager {
         return extractVideoUrlFromHtml(html, qualityLabel)
     }
 
+    private fun buildMatchingYouTubeWebHeaders(pageUrl: String): Map<String, String> {
+        val normalized = normalizeYouTubeUrl(pageUrl)
+        val parsedOrig = runCatching { URL(pageUrl) }.getOrNull()
+        val parsedNorm = runCatching { URL(normalized) }.getOrNull()
+        val origHost = parsedOrig?.host?.lowercase().orEmpty()
+        val normCookies = readWebViewCookies(normalized)
+        val mCookies = readWebViewCookies("https://m.youtube.com")
+        val wwwCookies = readWebViewCookies("https://www.youtube.com")
+        val useMobileHost = origHost.startsWith("m.youtube.") || (wwwCookies.isBlank() && mCookies.isNotBlank())
+        val matchedHost = if (useMobileHost) "m.youtube.com" else "www.youtube.com"
+        val origin = "https://$matchedHost"
+        val pathAndQuery = parsedNorm?.let { u ->
+            buildString {
+                append(if (u.path.isNullOrBlank()) "/" else u.path)
+                if (!u.query.isNullOrBlank()) append("?${u.query}")
+            }
+        } ?: "/"
+        val referer = "$origin$pathAndQuery"
+        val cookies = when {
+            useMobileHost -> mCookies.ifBlank { readWebViewCookies(pageUrl) }.ifBlank { normCookies }
+            else -> wwwCookies.ifBlank { normCookies }.ifBlank { mCookies }
+        }
+        return buildMap {
+            put("User-Agent", CHROME_MOBILE_UA)
+            put("Origin", origin)
+            put("Referer", referer)
+            if (cookies.isNotBlank()) put("Cookie", cookies)
+        }
+    }
+
     private fun buildInnerTubeClients(
         videoId: String,
         stsBlock: String,
@@ -2730,6 +2993,24 @@ object VideoDownloadManager {
                 clientVersion = "1.60.19",
                 userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3; Build/SQ3A.220605.009.A1) gzip",
                 payloadJson = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}""",
+                includeBrowserAuth = false,
+                isNativeUnthrottled = true
+            ),
+            InnerTubeClientSpec(
+                label = "ANDROID_VR_1_56",
+                clientIdNumber = "28",
+                clientVersion = "1.56.21",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; Quest 3; Build/SQ3A.220605.009.A1) gzip",
+                payloadJson = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.56.21","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}""",
+                includeBrowserAuth = false,
+                isNativeUnthrottled = true
+            ),
+            InnerTubeClientSpec(
+                label = "ANDROID_TESTSUITE",
+                clientIdNumber = "30",
+                clientVersion = "1.9",
+                userAgent = "com.google.android.youtube.testsuite/1.9 (Linux; U; Android 11; Pixel 4)",
+                payloadJson = """{"context":{"client":{"clientName":"ANDROID_TESTSUITE","clientVersion":"1.9","androidSdkVersion":30,"hl":"en","gl":"US"}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}""",
                 includeBrowserAuth = false,
                 isNativeUnthrottled = true
             ),
@@ -2802,14 +3083,32 @@ object VideoDownloadManager {
         )
     }
 
+    private fun innerTubeClientPriority(label: String): Int = when {
+        label == "ANDROID_VR_1_61" -> 100
+        label == "ANDROID_VR_1_60" -> 98
+        label == "ANDROID_VR_1_56" -> 96
+        label.startsWith("ANDROID_VR") -> 94
+        label == "ANDROID_TESTSUITE" -> 90
+        label == "TVHTML5" -> 82
+        label == "TVHTML5_SIMPLY_EMBEDDED" -> 80
+        label == "IOS" -> 70
+        label == "ANDROID" -> 60
+        label == "WEB_SAFARI" -> 50
+        label == "MWEB" -> 40
+        label == "WEB_EMBEDDED" -> 35
+        label == "WEBVIEW_CAPTURED" -> 20
+        else -> 10
+    }
+
     private fun headersForClient(
         spec: InnerTubeClientSpec,
         cookieHeader: String
     ): Map<String, String> = buildMap {
         put("User-Agent", spec.userAgent)
         if (spec.includeBrowserAuth) {
-            put("Origin", "https://www.youtube.com")
-            put("Referer", "https://www.youtube.com/")
+            val origin = if (spec.label.startsWith("MWEB")) "https://m.youtube.com" else "https://www.youtube.com"
+            put("Origin", origin)
+            put("Referer", "$origin/")
             if (cookieHeader.isNotBlank()) put("Cookie", cookieHeader)
         }
     }
@@ -2836,7 +3135,10 @@ object VideoDownloadManager {
         val existing = getCachedSnapshots(videoId)
         val merged = (fresh + existing)
             .distinctBy { it.clientLabel }
-            .sortedByDescending { it.isNativeUnthrottled }
+            .sortedWith(
+                compareByDescending<CachedPlayerSnapshot> { it.isNativeUnthrottled }
+                    .thenByDescending { innerTubeClientPriority(it.clientLabel) }
+            )
         playerSnapshotCache[videoId] = merged
     }
 
@@ -2890,8 +3192,8 @@ object VideoDownloadManager {
                 coroutineScope {
                     val watcher = launch {
                         firstFound.await()
-                        // Brief grace window for a fast sibling client, then proceed without waiting on hung sockets
-                        delay(350L)
+                        // Allow up to 1.5s for higher-priority unthrottled clients (e.g. ANDROID_VR/TVHTML5) without waiting on hung sockets
+                        delay(1_500L)
                         allDone.complete(Unit)
                     }
                     allDone.await()
@@ -2902,7 +3204,7 @@ object VideoDownloadManager {
             jobs.forEach { it.cancel() }
         }
         return synchronized(collected) {
-            collected.toList()
+            collected.sortedByDescending { innerTubeClientPriority(it.clientLabel) }
         }
     }
 
@@ -2917,6 +3219,7 @@ object VideoDownloadManager {
     private fun isLikelyNativeUnthrottledJson(jsonText: String): Boolean {
         val lower = jsonText.lowercase()
         val hasDirectNativeClient = lower.contains("c=android_vr") ||
+            lower.contains("c=android_testsuite") ||
             lower.contains("c=ios") ||
             lower.contains("c=android&") ||
             lower.contains("c=android\"")
@@ -2959,6 +3262,7 @@ object VideoDownloadManager {
                 val parsed = parseAvailableYouTubeMp4Qualities(capturedPlayerJson)
                 if (parsed.isNotEmpty()) {
                     val title = jsonVideoTitle(capturedPlayerJson) ?: titleHint
+                    val webHeaders = buildMatchingYouTubeWebHeaders(rawUrl)
                     cacheSnapshots(
                         videoId,
                         listOf(
@@ -2966,11 +3270,7 @@ object VideoDownloadManager {
                                 videoId = videoId,
                                 playerJson = capturedPlayerJson,
                                 userAgent = CHROME_MOBILE_UA,
-                                headers = mapOf(
-                                    "User-Agent" to CHROME_MOBILE_UA,
-                                    "Origin" to "https://m.youtube.com",
-                                    "Referer" to cleanUrl
-                                ),
+                                headers = webHeaders,
                                 isNativeUnthrottled = isLikelyNativeUnthrottledJson(capturedPlayerJson),
                                 clientLabel = "WEBVIEW_CAPTURED",
                                 cachedAtMs = System.currentTimeMillis()
@@ -3247,19 +3547,8 @@ object VideoDownloadManager {
         capturedStreams: List<CapturedYouTubeStream>
     ): List<ResolvedMediaStream> {
         val normalizedUrl = normalizeYouTubeUrl(pageUrl)
-        val cookieHeader = readWebViewCookies(normalizedUrl).ifBlank {
-            readWebViewCookies(pageUrl)
-        }.ifBlank {
-            readWebViewCookies("https://m.youtube.com")
-        }.ifBlank {
-            readWebViewCookies("https://www.youtube.com")
-        }
-        val webViewHeaders = buildMap {
-            put("User-Agent", CHROME_MOBILE_UA)
-            put("Origin", "https://m.youtube.com")
-            put("Referer", normalizedUrl)
-            if (cookieHeader.isNotBlank()) put("Cookie", cookieHeader)
-        }
+        val webViewHeaders = buildMatchingYouTubeWebHeaders(pageUrl)
+        val cookieHeader = webViewHeaders["Cookie"].orEmpty()
 
         val effectiveVideoId = videoId ?: extractYouTubeVideoId(normalizedUrl)
         val candidates = ArrayList<ResolvedMediaStream>()
@@ -3454,20 +3743,8 @@ object VideoDownloadManager {
         excludeSignatures: Set<String>,
         forceFreshNativeFirst: Boolean = false
     ): List<ResolvedMediaStream> {
-        val normalizedUrl = normalizeYouTubeUrl(pageUrl)
-        val cookieHeader = readWebViewCookies(normalizedUrl).ifBlank {
-            readWebViewCookies(pageUrl)
-        }.ifBlank {
-            readWebViewCookies("https://m.youtube.com")
-        }.ifBlank {
-            readWebViewCookies("https://www.youtube.com")
-        }
-        val webViewHeaders = buildMap {
-            put("User-Agent", CHROME_MOBILE_UA)
-            put("Origin", "https://m.youtube.com")
-            put("Referer", normalizedUrl)
-            if (cookieHeader.isNotBlank()) put("Cookie", cookieHeader)
-        }
+        val webViewHeaders = buildMatchingYouTubeWebHeaders(pageUrl)
+        val cookieHeader = webViewHeaders["Cookie"].orEmpty()
 
         val cachedCfg = pageConfigCache[videoId]?.takeIf {
             (System.currentTimeMillis() - it.cachedAtMs) < PAGE_CONFIG_TTL_MS
@@ -4198,20 +4475,27 @@ object VideoDownloadManager {
             .maxByOrNull { if (it.itag == 140) 2 else 1 }
             ?: audioOnly.firstOrNull()
 
+        val capHeadersByUrl = capturedStreams.associate { it.url to it.headers }
         if (bestVid != null && bestAud != null) {
+            val mergedHeaders = LinkedHashMap<String, String>(headers).apply {
+                capHeadersByUrl[bestVid.url]?.let { putAll(it) }
+            }
             return ResolvedMediaStream(
                 primaryVideoUrl = bestVid.url,
                 adaptiveAudioUrl = bestAud.url,
                 titleHint = titleHint,
-                headers = headers,
+                headers = mergedHeaders,
                 fallbackProgressiveUrl = bestProg?.url
             )
         }
         if (bestProg != null) {
+            val mergedHeaders = LinkedHashMap<String, String>(headers).apply {
+                capHeadersByUrl[bestProg.url]?.let { putAll(it) }
+            }
             return ResolvedMediaStream(
                 primaryVideoUrl = bestProg.url,
                 titleHint = titleHint,
-                headers = headers
+                headers = mergedHeaders
             )
         }
         return null
