@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -128,6 +129,7 @@ import com.example.model.SelectionClipboardMode
 import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.ActiveDownloadItem
+import com.example.ui.CompletedDownloadItem
 import com.example.ui.FolderGroup
 import com.example.ui.UpdateDownloadState
 import com.example.ui.ZingUiState
@@ -200,6 +202,9 @@ fun HomeScreen(
     onStartVideoDownload: (String, String) -> Unit,
     onPlayLastDownloaded: () -> Unit = {},
     onOpenLastDownloadedFolder: () -> Unit = {},
+    onPlayCompletedDownload: (CompletedDownloadItem) -> Unit = {},
+    onRemoveCompletedDownload: (String) -> Unit = {},
+    onClearCompletedDownloads: () -> Unit = {},
     onConfirmResumePlayback: () -> Unit,
     onCancelResumePlayback: () -> Unit,
     onDismissResumePrompt: () -> Unit,
@@ -608,6 +613,7 @@ fun HomeScreen(
         ) {
             DownloadsManagerOverlay(
                 activeDownloads = uiState.activeDownloads,
+                completedDownloads = uiState.completedDownloads,
                 preferences = uiState.preferences,
                 showDownloadSettings = uiState.showDownloadSettings,
                 lastDownloadedTitle = uiState.lastDownloadedTitle,
@@ -626,6 +632,9 @@ fun HomeScreen(
                 onSetMaxConcurrent = onSetMaxConcurrentDownloads,
                 onPlayLastDownloaded = onPlayLastDownloaded,
                 onOpenLastDownloadedFolder = onOpenLastDownloadedFolder,
+                onPlayCompletedDownload = onPlayCompletedDownload,
+                onRemoveCompletedDownload = onRemoveCompletedDownload,
+                onClearCompletedDownloads = onClearCompletedDownloads,
                 onClose = onCloseDownloads
             )
         }
@@ -2825,8 +2834,13 @@ private fun VideoDownloaderDialog(
                 }
             }
 
+            val defaultDirHint = if (VideoDownloadManager.isMp3Quality(selectedQuality)) {
+                "Music / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"
+            } else {
+                "Movies / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"
+            }
             Text(
-                text = "Paste a TikTok, Instagram, Facebook, or direct MP4 URL. Saves to ${customDownloadDisplayPath ?: "Movies / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"}. Use ⋮ → YouTube for YouTube videos.",
+                text = "Paste a TikTok, Instagram, Facebook, or direct MP4 URL. Saves to ${customDownloadDisplayPath ?: defaultDirHint}. Use ⋮ → YouTube for YouTube videos.",
                 color = TextSlate,
                 fontSize = 12.sp
             )
@@ -3395,6 +3409,7 @@ fun DownloadSettingsCard(
 @Composable
 fun DownloadsManagerOverlay(
     activeDownloads: List<ActiveDownloadItem>,
+    completedDownloads: List<CompletedDownloadItem> = emptyList(),
     preferences: UserPreferences = UserPreferences(),
     showDownloadSettings: Boolean = false,
     lastDownloadedTitle: String? = null,
@@ -3413,6 +3428,9 @@ fun DownloadsManagerOverlay(
     onSetMaxConcurrent: (Int) -> Unit = {},
     onPlayLastDownloaded: () -> Unit = {},
     onOpenLastDownloadedFolder: () -> Unit = {},
+    onPlayCompletedDownload: (CompletedDownloadItem) -> Unit = {},
+    onRemoveCompletedDownload: (String) -> Unit = {},
+    onClearCompletedDownloads: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val activeLocationSummary = preferences.customDownloadDisplayPath?.takeIf { it.isNotBlank() }
@@ -3519,6 +3537,13 @@ fun DownloadsManagerOverlay(
                     )
                 }
             } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 if (activeDownloads.isEmpty()) {
                     Column(
                         modifier = Modifier
@@ -3547,7 +3572,7 @@ fun DownloadsManagerOverlay(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(280.dp)
+                            .heightIn(min = 80.dp, max = 180.dp)
                             .testTag("downloads_active_list"),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -3804,6 +3829,111 @@ fun DownloadsManagerOverlay(
                             }
                         }
                     }
+                }
+
+                if (completedDownloads.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Saved Downloads (${completedDownloads.size})",
+                            color = TextWhite,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onClearCompletedDownloads)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("downloads_clear_completed_button")
+                        ) {
+                            Text(
+                                text = "Clear History",
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 80.dp, max = 180.dp)
+                            .testTag("downloads_completed_list"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(
+                            items = completedDownloads,
+                            key = { "done_${it.id}" }
+                        ) { doneItem ->
+                            val sizeLabel = doneItem.totalBytes.takeIf { it > 0L }?.let {
+                                " • ${VideoDownloadManager.formatBytes(it)}"
+                            }.orEmpty()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardDark)
+                                    .border(1.dp, SubtleStroke, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("completed_download_item_${doneItem.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (doneItem.isAudio) Icons.Filled.MusicNote else Icons.Filled.PlayCircle,
+                                    contentDescription = null,
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = doneItem.title,
+                                        color = TextWhite,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${doneItem.qualityLabel} • ${doneItem.folderName}$sizeLabel",
+                                        color = TextDim,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0x2A38BDF8))
+                                        .border(1.dp, CyanAccent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                        .clickable { onPlayCompletedDownload(doneItem) }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        .testTag("completed_play_${doneItem.id}")
+                                ) {
+                                    Text("Play", color = CyanAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0x2AEF4444))
+                                        .clickable { onRemoveCompletedDownload(doneItem.id) }
+                                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                                        .testTag("completed_remove_${doneItem.id}")
+                                ) {
+                                    Text("×", color = Color(0xFFFCA5A5), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
                 }
             }
         }

@@ -9,9 +9,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -43,6 +40,8 @@ import com.example.data.DeviceDeleteResult
 import com.example.data.DeviceVideoFileDeleter
 import com.example.data.DeviceVideoFileTransfer
 import com.example.data.DeviceVideoScanner
+import com.example.data.DownloadQueueController
+import com.example.data.DownloadQueueSnapshot
 import com.example.data.GitHubReleaseInfo
 import com.example.data.GitHubUpdateChecker
 import com.example.data.UpdateCheckResult
@@ -109,24 +108,6 @@ data class PendingSystemDeleteRequest(
 )
 
 @Immutable
-data class ActiveDownloadItem(
-    val id: String,
-    val title: String,
-    val url: String,
-    val qualityLabel: String,
-    val targetFolderName: String,
-    val percent: Int = 0,
-    val downloadedBytes: Long = 0L,
-    val totalBytes: Long = -1L,
-    val speedBytesPerSec: Long = 0L,
-    val statusText: String = "Starting...",
-    val isQueued: Boolean = false,
-    val isWaitingNetwork: Boolean = false,
-    val isPaused: Boolean = false,
-    val isFailed: Boolean = false
-)
-
-@Immutable
 data class ZingUiState(
     val videos: List<VideoItem> = emptyList(),
     val filteredVideos: List<VideoItem> = emptyList(),
@@ -148,6 +129,7 @@ data class ZingUiState(
     val downloaderStatusMessage: String? = null,
     val downloaderErrorMessage: String? = null,
     val activeDownloads: List<ActiveDownloadItem> = emptyList(),
+    val completedDownloads: List<CompletedDownloadItem> = emptyList(),
     val youtubeInspectedQualities: List<YouTubeQualityOption> = emptyList(),
     val isInspectingYoutubeQualities: Boolean = false,
     val youtubeQualitiesInspectError: String? = null,
@@ -266,35 +248,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private val _playbackProgress = MutableStateFlow(PlaybackProgress())
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
 
-    private sealed interface QueuedDownloadTask {
-        val id: String
-        val title: String
-        val url: String
-        val qualityLabel: String
-        val targetFolderLabel: String
-
-        data class Regular(
-            override val id: String,
-            override val title: String,
-            override val url: String,
-            override val qualityLabel: String,
-            override val targetFolderLabel: String,
-            val titleHint: String? = null,
-            val capturedStreamUrl: String? = null,
-            val capturedHeaders: Map<String, String> = emptyMap()
-        ) : QueuedDownloadTask
-
-        data class YouTube(
-            override val id: String,
-            override val title: String,
-            override val url: String,
-            override val qualityLabel: String,
-            val titleHint: String?,
-            val capturedPlayerJson: String?,
-            val capturedStreams: List<CapturedYouTubeStream>,
-            override val targetFolderLabel: String
-        ) : QueuedDownloadTask
-    }
+    private val downloadController = DownloadQueueController.getInstance(appContext)
+    private var downloadControllerJob: Job? = null
+    private var lastDownloadToastSeq: Long = 0L
+    private var lastDownloadRefreshSeq: Long = 0L
 
     private var tickerJob: Job? = null
     private var periodicUpdateJob: Job? = null
@@ -303,15 +260,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var filterJob: Job? = null
     private var seekDebounceJob: Job? = null
     private var inspectQualitiesJob: Job? = null
-    private val queueLock = Any()
-    private val pendingDownloadQueue = ArrayDeque<QueuedDownloadTask>()
-    private val activeDownloadJobs = LinkedHashMap<String, Job>()
-    private val activeDownloadKeysById = LinkedHashMap<String, String>()
-    private val downloadTasksById = LinkedHashMap<String, QueuedDownloadTask>()
-    private val pausedDownloadIds = HashSet<String>()
-    private val failedDownloadIds = HashSet<String>()
-    private var lastDialogDownloadId: String? = null
-    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
     private val prefLock = Any()
     private val prefWriteMutex = Mutex()
@@ -474,45 +422,58 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
                 if (firstLoad) {
+                    downloadController.updatePreferencesFromUi(prefs)
                     initializeVideoLibraryFromCacheThenSync()
                     if (prefs.autoCheckUpdates) {
                         checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
                     }
                     startPeriodicUpdateSync()
-                } else if (deletionSetsChanged && rawLibraryVideos.isNotEmpty()) {
-                    applyVideoListOffMainThread(
-                        newVideos = rawLibraryVideos,
-                        accessState = _uiState.value.mediaAccessState,
-                        isScanning = _uiState.value.isScanningDeviceMedia,
-                        cacheReady = _uiState.value.cacheInitialized
+                } else {
+                    downloadController.updatePreferencesFromUi(prefs)
+                    if (deletionSetsChanged && rawLibraryVideos.isNotEmpty()) {
+                        applyVideoListOffMainThread(
+                            newVideos = rawLibraryVideos,
+                            accessState = _uiState.value.mediaAccessState,
+                            isScanning = _uiState.value.isScanningDeviceMedia,
+                            cacheReady = _uiState.value.cacheInitialized
+                        )
+                    }
+                }
+            }
+        }
+
+        downloadController.onUiConsumerAttached()
+        val initialSnap = downloadController.snapshot.value
+        lastDownloadToastSeq = initialSnap.toastSeq
+        lastDownloadRefreshSeq = initialSnap.libraryRefreshSeq
+        syncDownloadSnapshotNow(initialSnap)
+        downloadControllerJob = viewModelScope.launch {
+            downloadController.snapshot.collect { snap ->
+                val newToast = if (snap.toastSeq != lastDownloadToastSeq) {
+                    lastDownloadToastSeq = snap.toastSeq
+                    snap.lastToastMessage
+                } else {
+                    null
+                }
+                val shouldRefreshLib = snap.libraryRefreshSeq != lastDownloadRefreshSeq
+                if (shouldRefreshLib) {
+                    lastDownloadRefreshSeq = snap.libraryRefreshSeq
+                }
+                syncDownloadSnapshotNow(snap)
+                if (!newToast.isNullOrBlank()) {
+                    showToast(newToast)
+                }
+                if (shouldRefreshLib && hasMediaPermission()) {
+                    refreshDeviceVideosInBackground(
+                        showSpinner = false,
+                        showFeedbackToast = false,
+                        forceScan = true
                     )
                 }
             }
         }
 
         startPositionTicker()
-        registerNetworkCallback()
-    }
-
-    private fun registerNetworkCallback() {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                viewModelScope.launch { scheduleDownloadQueue() }
-            }
-
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                viewModelScope.launch { scheduleDownloadQueue() }
-            }
-
-            override fun onLost(network: Network) {
-                viewModelScope.launch { scheduleDownloadQueue() }
-            }
-        }
-        runCatching {
-            cm.registerDefaultNetworkCallback(callback)
-            connectivityCallback = callback
-        }
     }
 
     fun requiredVideoPermission(): String {
@@ -1304,6 +1265,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openDownloaderDialog() {
+        downloadController.clearDialogFeedback()
         _uiState.update {
             it.copy(
                 showDownloaderDialog = true,
@@ -1313,6 +1275,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openDownloaderWithUrl(rawText: String?) {
+        downloadController.clearDialogFeedback()
         val url = rawText?.let { VideoDownloadManager.extractFirstUrl(it) }
             ?.takeIf { VideoDownloadManager.isValidHttpUrl(it) }
         _uiState.update {
@@ -1325,6 +1288,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openYouTubeWithUrl(rawText: String?) {
+        downloadController.clearDialogFeedback()
         val url = rawText?.let { VideoDownloadManager.extractFirstUrl(it) }
             ?.takeIf { VideoDownloadManager.isValidHttpUrl(it) }
         _uiState.update {
@@ -1337,6 +1301,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openTikTokWithUrl(rawText: String?) {
+        downloadController.clearDialogFeedback()
         val url = rawText?.let { VideoDownloadManager.extractFirstUrl(it) }
             ?.takeIf { VideoDownloadManager.isValidHttpUrl(it) }
         _uiState.update {
@@ -1349,6 +1314,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun closeDownloaderDialog() {
+        downloadController.clearDialogFeedback()
         _uiState.update {
             it.copy(
                 showDownloaderDialog = false,
@@ -1430,11 +1396,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (treeUri == null) return
         val displayPath = VideoDownloadManager.formatTreeUriDisplayPath(appContext, treeUri)
         val uriStr = treeUri.toString()
-        val seq = synchronized(prefLock) {
+        synchronized(prefLock) {
             customDownloadWriteSeq += 1L
             hasPendingCustomDownloadOverride = true
             pendingCustomDownloadOverride = uriStr to displayPath
-            customDownloadWriteSeq
         }
         _uiState.update { state ->
             state.copy(
@@ -1444,6 +1409,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 )
             )
         }
+        downloadController.updatePreferencesFromUi(_uiState.value.preferences)
         viewModelScope.launch {
             prefWriteMutex.withLock {
                 prefsRepo.setCustomDownloadLocation(uriStr, displayPath)
@@ -1466,6 +1432,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 )
             )
         }
+        downloadController.updatePreferencesFromUi(_uiState.value.preferences)
         viewModelScope.launch {
             prefWriteMutex.withLock {
                 prefsRepo.setCustomDownloadLocation(null, null)
@@ -1482,12 +1449,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
             state.copy(preferences = state.preferences.copy(allowWifiDownload = enabled))
         }
+        downloadController.updatePreferencesFromUi(_uiState.value.preferences)
         viewModelScope.launch {
             prefWriteMutex.withLock {
                 prefsRepo.setAllowWifiDownload(enabled)
             }
         }
-        scheduleDownloadQueue()
     }
 
     fun setAllowMobileDataDownload(enabled: Boolean) {
@@ -1498,12 +1465,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
             state.copy(preferences = state.preferences.copy(allowMobileDataDownload = enabled))
         }
+        downloadController.updatePreferencesFromUi(_uiState.value.preferences)
         viewModelScope.launch {
             prefWriteMutex.withLock {
                 prefsRepo.setAllowMobileDataDownload(enabled)
             }
         }
-        scheduleDownloadQueue()
     }
 
     fun setMaxConcurrentDownloads(limit: Int) {
@@ -1515,157 +1482,61 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
             state.copy(preferences = state.preferences.copy(maxConcurrentDownloads = clamped))
         }
+        downloadController.updatePreferencesFromUi(_uiState.value.preferences)
         viewModelScope.launch {
             prefWriteMutex.withLock {
                 prefsRepo.setMaxConcurrentDownloads(clamped)
             }
         }
-        scheduleDownloadQueue()
+    }
+
+    private fun syncDownloadSnapshotNow(snap: DownloadQueueSnapshot = downloadController.snapshot.value) {
+        val completed = snap.lastCompleted ?: snap.completedDownloads.firstOrNull()
+        _uiState.update { state ->
+            state.copy(
+                activeDownloads = snap.activeDownloads,
+                completedDownloads = snap.completedDownloads,
+                downloaderProgress = snap.dialogProgress,
+                downloaderStatusMessage = snap.dialogStatusMessage,
+                downloaderErrorMessage = snap.dialogErrorMessage,
+                lastDownloadedTitle = completed?.fileName ?: state.lastDownloadedTitle,
+                lastDownloadedFolderName = completed?.folderName ?: state.lastDownloadedFolderName,
+                lastDownloadedMediaUri = completed?.mediaUri
+                    ?: completed?.filePath?.let { Uri.fromFile(File(it)).toString() }
+                    ?: state.lastDownloadedMediaUri,
+                lastDownloadedSizeBytes = completed?.totalBytes ?: state.lastDownloadedSizeBytes
+            )
+        }
     }
 
     fun cancelActiveDownload(downloadId: String) {
-        val runningJob = synchronized(queueLock) {
-            pendingDownloadQueue.removeAll { it.id == downloadId }
-            activeDownloadJobs.remove(downloadId)
-        }
-        runningJob?.cancel()
-        removeActiveDownload(downloadId)
-        if (lastDialogDownloadId == downloadId) {
-            _uiState.update {
-                it.copy(
-                    downloaderProgress = null,
-                    downloaderStatusMessage = null,
-                    downloaderErrorMessage = null
-                )
-            }
-        }
-        scheduleDownloadQueue()
-        showToast("Download cancelled")
+        downloadController.cancelDownload(downloadId)
+        syncDownloadSnapshotNow()
     }
 
     fun pauseDownload(downloadId: String) {
-        val runningJob = synchronized(queueLock) {
-            if (!downloadTasksById.containsKey(downloadId)) return
-            failedDownloadIds.remove(downloadId)
-            pausedDownloadIds.add(downloadId)
-            pendingDownloadQueue.removeAll { it.id == downloadId }
-            activeDownloadJobs.remove(downloadId)
-        }
-        runningJob?.cancel()
-        _uiState.update { state ->
-            state.copy(
-                activeDownloads = state.activeDownloads.map { item ->
-                    if (item.id == downloadId) {
-                        item.copy(
-                            isQueued = false,
-                            isWaitingNetwork = false,
-                            isPaused = true,
-                            isFailed = false,
-                            speedBytesPerSec = 0L,
-                            statusText = "Paused"
-                        )
-                    } else {
-                        item
-                    }
-                }
-            )
-        }
-        scheduleDownloadQueue()
-        showToast("Download paused")
+        downloadController.pauseDownload(downloadId)
+        syncDownloadSnapshotNow()
     }
 
     fun resumeDownload(downloadId: String) {
-        val task = synchronized(queueLock) {
-            pausedDownloadIds.remove(downloadId)
-            failedDownloadIds.remove(downloadId)
-            val existing = downloadTasksById[downloadId] ?: return
-            val key = "${existing.url}|${existing.qualityLabel}"
-            activeDownloadKeysById[downloadId] = key
-            if (!activeDownloadJobs.containsKey(downloadId) && pendingDownloadQueue.none { it.id == downloadId }) {
-                pendingDownloadQueue.addLast(existing)
-            }
-            existing
-        }
-        _uiState.update { state ->
-            state.copy(
-                activeDownloads = state.activeDownloads.map { item ->
-                    if (item.id == downloadId) {
-                        item.copy(
-                            isQueued = true,
-                            isWaitingNetwork = false,
-                            isPaused = false,
-                            isFailed = false,
-                            statusText = "Queued..."
-                        )
-                    } else {
-                        item
-                    }
-                }
-            )
-        }
-        if (task is QueuedDownloadTask.YouTube) {
-            VideoDownloadManager.invalidateYouTubeCachesForUrl(task.url)
-        }
-        scheduleDownloadQueue()
+        downloadController.resumeDownload(downloadId)
+        syncDownloadSnapshotNow()
     }
 
     fun retryDownload(downloadId: String) {
-        val prevStatus = _uiState.value.activeDownloads.firstOrNull { it.id == downloadId }?.statusText.orEmpty()
-        val isHttpOrExpiredFailure = prevStatus.contains("403", ignoreCase = true) ||
-            prevStatus.contains("401", ignoreCase = true) ||
-            prevStatus.contains("410", ignoreCase = true) ||
-            prevStatus.contains("HTTP", ignoreCase = true) ||
-            prevStatus.contains("expired", ignoreCase = true)
-        val (runningJob, task) = synchronized(queueLock) {
-            pausedDownloadIds.remove(downloadId)
-            failedDownloadIds.remove(downloadId)
-            pendingDownloadQueue.removeAll { it.id == downloadId }
-            val j = activeDownloadJobs.remove(downloadId)
-            val rawTask = downloadTasksById[downloadId]
-            val t = if (rawTask is QueuedDownloadTask.YouTube && isHttpOrExpiredFailure) {
-                rawTask.copy(
-                    capturedPlayerJson = null,
-                    capturedStreams = emptyList()
-                ).also { downloadTasksById[downloadId] = it }
-            } else {
-                rawTask
-            }
-            j to t
-        }
-        runningJob?.cancel()
-        if (task == null) return
-        if (task is QueuedDownloadTask.YouTube) {
-            VideoDownloadManager.invalidateYouTubeCachesForUrl(task.url)
-        }
-        synchronized(queueLock) {
-            activeDownloadKeysById[downloadId] = "${task.url}|${task.qualityLabel}"
-            pendingDownloadQueue.addLast(task)
-        }
-        lastDialogDownloadId = downloadId
-        _uiState.update { state ->
-            state.copy(
-                activeDownloads = state.activeDownloads.map { item ->
-                    if (item.id == downloadId) {
-                        item.copy(
-                            percent = 0,
-                            downloadedBytes = 0L,
-                            speedBytesPerSec = 0L,
-                            isQueued = true,
-                            isWaitingNetwork = false,
-                            isPaused = false,
-                            isFailed = false,
-                            statusText = "Retrying..."
-                        )
-                    } else {
-                        item
-                    }
-                },
-                downloaderProgress = if (lastDialogDownloadId == downloadId) 0 else state.downloaderProgress,
-                downloaderErrorMessage = if (lastDialogDownloadId == downloadId) null else state.downloaderErrorMessage,
-                downloaderStatusMessage = if (lastDialogDownloadId == downloadId) "Retrying (${task.qualityLabel})..." else state.downloaderStatusMessage
-            )
-        }
-        scheduleDownloadQueue()
+        downloadController.retryDownload(downloadId)
+        syncDownloadSnapshotNow()
+    }
+
+    fun removeCompletedDownload(downloadId: String) {
+        downloadController.removeCompletedDownload(downloadId)
+        syncDownloadSnapshotNow()
+    }
+
+    fun clearCompletedDownloads() {
+        downloadController.clearCompletedDownloads()
+        syncDownloadSnapshotNow()
     }
 
     fun inspectYouTubeQualities(
@@ -2234,343 +2105,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun upsertActiveDownload(item: ActiveDownloadItem) {
-        _uiState.update { state ->
-            val current = state.activeDownloads
-            val idx = current.indexOfFirst { it.id == item.id }
-            val updated = if (idx >= 0) {
-                current.toMutableList().apply { set(idx, item) }
-            } else {
-                current + item
-            }
-            state.copy(activeDownloads = updated)
-        }
-    }
-
-    private fun removeActiveDownload(downloadId: String) {
-        synchronized(queueLock) {
-            pendingDownloadQueue.removeAll { it.id == downloadId }
-            activeDownloadJobs.remove(downloadId)
-            activeDownloadKeysById.remove(downloadId)
-            downloadTasksById.remove(downloadId)
-            pausedDownloadIds.remove(downloadId)
-            failedDownloadIds.remove(downloadId)
-        }
-        _uiState.update { state ->
-            if (state.activeDownloads.none { it.id == downloadId }) {
-                state
-            } else {
-                state.copy(activeDownloads = state.activeDownloads.filterNot { it.id == downloadId })
-            }
-        }
-    }
-
-    private fun enqueueDownloadTask(task: QueuedDownloadTask, key: String) {
-        synchronized(queueLock) {
-            pausedDownloadIds.remove(task.id)
-            failedDownloadIds.remove(task.id)
-            downloadTasksById[task.id] = task
-            activeDownloadKeysById[task.id] = key
-            pendingDownloadQueue.addLast(task)
-        }
-        lastDialogDownloadId = task.id
-        upsertActiveDownload(
-            ActiveDownloadItem(
-                id = task.id,
-                title = task.title,
-                url = task.url,
-                qualityLabel = task.qualityLabel,
-                targetFolderName = task.targetFolderLabel,
-                percent = 0,
-                statusText = "Queued...",
-                isQueued = true,
-                isWaitingNetwork = false,
-                isPaused = false,
-                isFailed = false
-            )
-        )
-        _uiState.update {
-            it.copy(
-                downloaderProgress = 0,
-                downloaderErrorMessage = null,
-                downloaderStatusMessage = "Added to download queue (${task.qualityLabel})..."
-            )
-        }
-        scheduleDownloadQueue()
-    }
-
-    private fun scheduleDownloadQueue() {
-        val prefs = _uiState.value.preferences
-        val maxConcurrent = prefs.maxConcurrentDownloads.coerceIn(1, 6)
-        val netPolicy = VideoDownloadManager.checkDownloadNetworkPolicy(
-            context = appContext,
-            allowWifi = prefs.allowWifiDownload,
-            allowMobileData = prefs.allowMobileDataDownload
-        )
-
-        val startedIds = HashSet<String>()
-        val startedJobs = ArrayList<Job>()
-        val queuedSnapshot = synchronized(queueLock) {
-            // Reconcile any completed/cancelled jobs before checking running slots (check isCompleted so unstarted LAZY jobs are never evicted)
-            val finishedIds = activeDownloadJobs.entries.filter { it.value.isCompleted }.map { it.key }
-            finishedIds.forEach { activeDownloadJobs.remove(it) }
-
-            val toStart = ArrayList<QueuedDownloadTask>()
-            if (netPolicy.allowed) {
-                while (activeDownloadJobs.size + toStart.size < maxConcurrent && pendingDownloadQueue.isNotEmpty()) {
-                    toStart.add(pendingDownloadQueue.removeFirst())
-                }
-            }
-            for (task in toStart) {
-                val job = viewModelScope.launch(
-                    context = Dispatchers.IO,
-                    start = kotlinx.coroutines.CoroutineStart.LAZY
-                ) {
-                    executeQueuedDownloadTask(task)
-                }
-                activeDownloadJobs[task.id] = job
-                startedIds.add(task.id)
-                startedJobs.add(job)
-            }
-            pendingDownloadQueue.mapIndexed { idx, pending -> pending.id to idx + 1 }.toMap()
-        }
-
-        if (startedIds.isNotEmpty() || queuedSnapshot.isNotEmpty()) {
-            _uiState.update { state ->
-                val updated = state.activeDownloads.map { item ->
-                    val queuePos = queuedSnapshot[item.id]
-                    when {
-                        item.id in startedIds -> item.copy(
-                            isQueued = false,
-                            isWaitingNetwork = false,
-                            isPaused = false,
-                            isFailed = false,
-                            statusText = "Starting..."
-                        )
-                        queuePos != null -> {
-                            val status = if (!netPolicy.allowed) {
-                                netPolicy.waitingReason ?: "Waiting for allowed network..."
-                            } else {
-                                "Queued (#$queuePos) • waiting for download slot..."
-                            }
-                            item.copy(
-                                isQueued = true,
-                                isWaitingNetwork = !netPolicy.allowed,
-                                isPaused = false,
-                                isFailed = false,
-                                statusText = status
-                            )
-                        }
-                        else -> item
-                    }
-                }
-                val dialogWaitingMsg = if (!netPolicy.allowed && lastDialogDownloadId in queuedSnapshot.keys) {
-                    netPolicy.waitingReason
-                } else {
-                    state.downloaderStatusMessage
-                }
-                state.copy(
-                    activeDownloads = updated,
-                    downloaderStatusMessage = dialogWaitingMsg
-                )
-            }
-        }
-        startedJobs.forEach { it.start() }
-    }
-
-    private suspend fun executeQueuedDownloadTask(task: QueuedDownloadTask) {
-        val downloadId = task.id
-        val myJob = coroutineContext[Job]
-        val customTreeUri = _uiState.value.preferences.customDownloadTreeUri
-        val effectiveFolderLabel = when (task) {
-            is QueuedDownloadTask.Regular -> VideoDownloadManager.resolveEffectiveFolderLabel(
-                appContext,
-                customTreeUri,
-                VideoDownloadManager.PUBLIC_FOLDER_NAME
-            )
-            is QueuedDownloadTask.YouTube -> VideoDownloadManager.resolveEffectiveFolderLabel(
-                appContext,
-                customTreeUri,
-                VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME
-            )
-        }
-        try {
-            val initialMsg = when (task) {
-                is QueuedDownloadTask.Regular -> "Connecting..."
-                is QueuedDownloadTask.YouTube -> "Extracting YouTube stream (${task.qualityLabel})..."
-            }
-            upsertActiveDownload(
-                ActiveDownloadItem(
-                    id = downloadId,
-                    title = task.title,
-                    url = task.url,
-                    qualityLabel = task.qualityLabel,
-                    targetFolderName = effectiveFolderLabel,
-                    percent = 0,
-                    statusText = initialMsg,
-                    isQueued = false,
-                    isWaitingNetwork = false,
-                    isPaused = false,
-                    isFailed = false
-                )
-            )
-            if (lastDialogDownloadId == downloadId) {
-                _uiState.update {
-                    it.copy(
-                        downloaderProgress = 0,
-                        downloaderErrorMessage = null,
-                        downloaderStatusMessage = initialMsg
-                    )
-                }
-            }
-
-            val onTaskProgress: (com.example.data.DownloadProgressInfo) -> Unit = { info ->
-                val inactiveNow = synchronized(queueLock) {
-                    downloadId in pausedDownloadIds || downloadId in failedDownloadIds
-                }
-                if (!inactiveNow) {
-                    val statusText = VideoDownloadManager.formatProgressSummary(task.qualityLabel, info)
-                    upsertActiveDownload(
-                        ActiveDownloadItem(
-                            id = downloadId,
-                            title = task.title,
-                            url = task.url,
-                            qualityLabel = task.qualityLabel,
-                            targetFolderName = effectiveFolderLabel,
-                            percent = info.percent,
-                            downloadedBytes = info.downloadedBytes,
-                            totalBytes = info.totalBytes,
-                            speedBytesPerSec = info.speedBytesPerSec,
-                            statusText = statusText,
-                            isQueued = false,
-                            isWaitingNetwork = false,
-                            isPaused = false,
-                            isFailed = false
-                        )
-                    )
-                    if (lastDialogDownloadId == downloadId) {
-                        _uiState.update {
-                            it.copy(
-                                downloaderProgress = info.percent,
-                                downloaderStatusMessage = statusText
-                            )
-                        }
-                    }
-                }
-            }
-
-            val outcome = when (task) {
-                is QueuedDownloadTask.Regular -> VideoDownloadManager.downloadVideo(
-                    context = appContext,
-                    rawUrl = task.url,
-                    qualityLabel = task.qualityLabel,
-                    customTreeUri = customTreeUri,
-                    titleHint = task.titleHint,
-                    capturedStreamUrl = task.capturedStreamUrl,
-                    capturedHeaders = task.capturedHeaders,
-                    onProgress = onTaskProgress
-                )
-                is QueuedDownloadTask.YouTube -> VideoDownloadManager.downloadYouTubeVideo(
-                    context = appContext,
-                    rawUrl = task.url,
-                    qualityLabel = task.qualityLabel,
-                    titleHint = task.titleHint,
-                    capturedPlayerJson = task.capturedPlayerJson,
-                    capturedStreams = task.capturedStreams,
-                    customTreeUri = customTreeUri,
-                    onProgress = onTaskProgress
-                )
-            }
-
-            when (outcome) {
-                is VideoDownloadOutcome.Success -> {
-                    removeActiveDownload(downloadId)
-                    val sizeText = outcome.totalBytes.takeIf { it > 0L }?.let {
-                        " (${VideoDownloadManager.formatBytes(it)})"
-                    }.orEmpty()
-                    val fallbackUri = outcome.savedMediaUri ?: outcome.savedFilePath?.let { Uri.fromFile(File(it)).toString() }
-                    _uiState.update {
-                        it.copy(
-                            downloaderProgress = if (lastDialogDownloadId == downloadId) null else it.downloaderProgress,
-                            downloaderErrorMessage = if (lastDialogDownloadId == downloadId) null else it.downloaderErrorMessage,
-                            downloaderStatusMessage = "Saved$sizeText to ${outcome.folderName}: ${outcome.savedDisplayName}",
-                            lastDownloadedTitle = outcome.savedDisplayName,
-                            lastDownloadedFolderName = outcome.folderName,
-                            lastDownloadedMediaUri = fallbackUri,
-                            lastDownloadedSizeBytes = outcome.totalBytes
-                        )
-                    }
-                    showToast("Downloaded to ${outcome.folderName}: ${outcome.savedDisplayName}")
-                    if (hasMediaPermission()) {
-                        refreshDeviceVideosInBackground(
-                            showSpinner = false,
-                            showFeedbackToast = false,
-                            forceScan = true
-                        )
-                    }
-                }
-                is VideoDownloadOutcome.Error -> {
-                    val pausedNow = synchronized(queueLock) {
-                        val isPaused = downloadId in pausedDownloadIds
-                        if (activeDownloadJobs[downloadId] === myJob) {
-                            activeDownloadJobs.remove(downloadId)
-                        }
-                        if (!isPaused) {
-                            activeDownloadKeysById.remove(downloadId)
-                            failedDownloadIds.add(downloadId)
-                        }
-                        isPaused
-                    }
-                    if (!pausedNow) {
-                        upsertActiveDownload(
-                            ActiveDownloadItem(
-                                id = downloadId,
-                                title = task.title,
-                                url = task.url,
-                                qualityLabel = task.qualityLabel,
-                                targetFolderName = effectiveFolderLabel,
-                                percent = 0,
-                                statusText = outcome.message,
-                                isQueued = false,
-                                isWaitingNetwork = false,
-                                isPaused = false,
-                                isFailed = true
-                            )
-                        )
-                        if (lastDialogDownloadId == downloadId) {
-                            _uiState.update {
-                                it.copy(
-                                    downloaderProgress = null,
-                                    downloaderStatusMessage = null,
-                                    downloaderErrorMessage = outcome.message
-                                )
-                            }
-                        } else {
-                            showToast(outcome.message)
-                        }
-                    }
-                }
-            }
-        } catch (t: CancellationException) {
-            throw t
-        } finally {
-            val shouldCleanup = synchronized(queueLock) {
-                val currentJob = activeDownloadJobs[downloadId]
-                if (currentJob === myJob) {
-                    activeDownloadJobs.remove(downloadId)
-                }
-                downloadId !in pausedDownloadIds &&
-                    downloadId !in failedDownloadIds &&
-                    pendingDownloadQueue.none { it.id == downloadId } &&
-                    (currentJob == null || currentJob === myJob)
-            }
-            if (shouldCleanup) {
-                removeActiveDownload(downloadId)
-            }
-            scheduleDownloadQueue()
-        }
-    }
-
     fun startVideoDownload(
         url: String,
         qualityLabel: String,
@@ -2580,54 +2114,38 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     ) {
         val trimmed = url.trim()
         if (!VideoDownloadManager.isValidHttpUrl(trimmed)) {
+            val msg = "Please enter a valid video URL starting with https:// or http://"
+            downloadController.setDialogError(msg)
             _uiState.update {
                 it.copy(
                     downloaderProgress = null,
                     downloaderStatusMessage = null,
-                    downloaderErrorMessage = "Please enter a valid video URL starting with https:// or http://"
+                    downloaderErrorMessage = msg
                 )
             }
             return
         }
         if (VideoDownloadManager.isYouTubeUrl(trimmed)) {
+            val msg = "Please download YouTube videos inside the menu → YouTube (saved to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME})."
+            downloadController.setDialogError(msg)
             _uiState.update {
                 it.copy(
                     downloaderProgress = null,
                     downloaderStatusMessage = null,
-                    downloaderErrorMessage = "Please download YouTube videos inside the menu → YouTube (saved to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME})."
+                    downloaderErrorMessage = msg
                 )
             }
             return
         }
-        val key = "$trimmed|$qualityLabel"
-        val alreadyQueued = synchronized(queueLock) { activeDownloadKeysById.containsValue(key) }
-        if (alreadyQueued) {
-            showToast("Already queued or downloading ($qualityLabel) — check Downloads")
-            return
-        }
-
-        val downloadId = "dl_${System.nanoTime()}"
-        val initialTitle = titleHint?.takeIf { it.isNotBlank() }
-            ?: Uri.parse(trimmed).lastPathSegment?.takeIf { it.isNotBlank() }
-            ?: "Video"
-        val targetFolderLabel = VideoDownloadManager.resolveEffectiveFolderLabel(
-            appContext,
-            _uiState.value.preferences.customDownloadTreeUri,
-            VideoDownloadManager.PUBLIC_FOLDER_NAME
+        downloadController.enqueueRegular(
+            url = trimmed,
+            qualityLabel = qualityLabel,
+            titleHint = titleHint,
+            capturedStreamUrl = capturedStreamUrl,
+            capturedHeaders = capturedHeaders,
+            preferencesOverride = _uiState.value.preferences
         )
-        enqueueDownloadTask(
-            task = QueuedDownloadTask.Regular(
-                id = downloadId,
-                title = initialTitle,
-                url = trimmed,
-                qualityLabel = qualityLabel,
-                targetFolderLabel = targetFolderLabel,
-                titleHint = titleHint,
-                capturedStreamUrl = capturedStreamUrl,
-                capturedHeaders = capturedHeaders
-            ),
-            key = key
-        )
+        syncDownloadSnapshotNow()
     }
 
     fun clearYouTubePlaylistState() {
@@ -2676,42 +2194,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         qualityLabel: String
     ) {
         if (entries.isEmpty()) return
-        var queuedCount = 0
-        val targetFolderLabel = VideoDownloadManager.resolveEffectiveFolderLabel(
-            appContext,
-            _uiState.value.preferences.customDownloadTreeUri,
-            VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME
+        downloadController.enqueueYouTubePlaylist(
+            entries = entries,
+            qualityLabel = qualityLabel,
+            preferencesOverride = _uiState.value.preferences
         )
-        for (entry in entries) {
-            val normalizedUrl = VideoDownloadManager.normalizeYouTubeUrl(entry.watchUrl)
-            if (!VideoDownloadManager.isValidHttpUrl(normalizedUrl)) continue
-            val key = "$normalizedUrl|$qualityLabel"
-            val alreadyQueued = synchronized(queueLock) { activeDownloadKeysById.containsValue(key) }
-            if (alreadyQueued) continue
-
-            val downloadId = "ytpl_${System.nanoTime()}_${queuedCount}"
-            enqueueDownloadTask(
-                task = QueuedDownloadTask.YouTube(
-                    id = downloadId,
-                    title = entry.title.ifBlank { "Playlist Video (${entry.videoId})" },
-                    url = normalizedUrl,
-                    qualityLabel = qualityLabel,
-                    titleHint = entry.title.takeIf { it.isNotBlank() },
-                    capturedPlayerJson = null,
-                    capturedStreams = emptyList(),
-                    targetFolderLabel = targetFolderLabel
-                ),
-                key = key
-            )
-            queuedCount++
-        }
-        showToast(
-            if (queuedCount > 0) {
-                "Queued $queuedCount playlist video(s) ($qualityLabel)"
-            } else {
-                "Playlist videos are already in Downloads queue"
-            }
-        )
+        syncDownloadSnapshotNow()
     }
 
     fun startYouTubeVideoDownload(
@@ -2725,48 +2213,36 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             ?.let { VideoDownloadManager.normalizeYouTubeUrl(it) }
             ?: url.trim()
         if (!VideoDownloadManager.isValidHttpUrl(normalizedUrl)) {
+            val msg = "No valid YouTube video URL found on this page."
+            downloadController.setDialogError(msg)
             _uiState.update {
                 it.copy(
                     downloaderProgress = null,
                     downloaderStatusMessage = null,
-                    downloaderErrorMessage = "No valid YouTube video URL found on this page."
+                    downloaderErrorMessage = msg
                 )
             }
             return
         }
-        val key = "$normalizedUrl|$qualityLabel"
-        val alreadyQueued = synchronized(queueLock) { activeDownloadKeysById.containsValue(key) }
-        if (alreadyQueued) {
-            showToast("Already queued or downloading ($qualityLabel) — check Downloads")
-            return
-        }
-
-        val downloadId = "ytdl_${System.nanoTime()}"
-        val displayTitle = titleHint?.takeIf { it.isNotBlank() } ?: "YouTube Video"
         val requestedVideoId = VideoDownloadManager.extractYouTubeVideoId(normalizedUrl)
         val inspectedMatches = requestedVideoId == null ||
             _uiState.value.youtubeInspectedVideoId == null ||
             _uiState.value.youtubeInspectedVideoId == requestedVideoId
         val effectivePlayerJson = capturedPlayerJson
             ?: if (inspectedMatches) _uiState.value.youtubeInspectedPlayerJson else null
-        val targetFolderLabel = VideoDownloadManager.resolveEffectiveFolderLabel(
-            appContext,
-            _uiState.value.preferences.customDownloadTreeUri,
-            VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME
+
+        val added = downloadController.enqueueYouTube(
+            url = normalizedUrl,
+            qualityLabel = qualityLabel,
+            titleHint = titleHint,
+            capturedPlayerJson = effectivePlayerJson,
+            capturedStreams = capturedStreams,
+            preferencesOverride = _uiState.value.preferences
         )
-        enqueueDownloadTask(
-            task = QueuedDownloadTask.YouTube(
-                id = downloadId,
-                title = displayTitle,
-                url = normalizedUrl,
-                qualityLabel = qualityLabel,
-                titleHint = titleHint,
-                capturedPlayerJson = effectivePlayerJson,
-                capturedStreams = capturedStreams,
-                targetFolderLabel = targetFolderLabel
-            ),
-            key = key
-        )
+        syncDownloadSnapshotNow()
+        if (!added) {
+            showToast("Already queued or downloading ($qualityLabel) — check Downloads")
+        }
     }
 
     fun playLastDownloadedVideo(): Boolean {
@@ -2779,6 +2255,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 it.title.equals(title.substringBeforeLast('.'), ignoreCase = true) ||
                 it.title.equals(title, ignoreCase = true)
         }
+        val isAudioItem = title.endsWith(".mp3", ignoreCase = true) ||
+            uri?.substringBefore('?')?.endsWith(".mp3", ignoreCase = true) == true
         val targetVideo = matchingLibraryItem ?: if (!uri.isNullOrBlank()) {
             VideoItem(
                 id = "dl_${title.hashCode()}",
@@ -2798,7 +2276,41 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             return false
         }
         _uiState.update { it.copy(showDownloaderDialog = false, showDownloadsDialog = false) }
-        openVideo(targetVideo, startFromBeginning = true, startPositionSec = 0L)
+        openVideo(targetVideo, startFromBeginning = true, startPositionSec = 0L, forceAudioOnly = isAudioItem)
+        return true
+    }
+
+    fun playCompletedDownload(item: CompletedDownloadItem): Boolean {
+        val state = _uiState.value
+        val uri = item.mediaUri ?: item.filePath?.let { Uri.fromFile(File(it)).toString() }
+        val matchingLibraryItem = state.videos.firstOrNull {
+            (!uri.isNullOrBlank() && it.mediaUrl == uri) ||
+                it.title.equals(item.fileName.substringBeforeLast('.'), ignoreCase = true) ||
+                it.title.equals(item.title, ignoreCase = true)
+        }
+        val isAudioItem = item.isAudio ||
+            VideoDownloadManager.isMp3Quality(item.qualityLabel) ||
+            item.fileName.endsWith(".mp3", ignoreCase = true)
+        val targetVideo = matchingLibraryItem ?: if (!uri.isNullOrBlank()) {
+            VideoItem(
+                id = "dl_${item.id}",
+                title = item.fileName.substringBeforeLast('.').ifBlank { item.title },
+                folderName = item.folderName,
+                isRecent = true,
+                durationSec = 0L,
+                durationText = "00:00",
+                aspectHintPortrait = false,
+                mediaUrl = uri,
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = item.fileName,
+                isDeviceVideo = true,
+                hasKnownDuration = false
+            )
+        } else {
+            return false
+        }
+        _uiState.update { it.copy(showDownloaderDialog = false, showDownloadsDialog = false) }
+        openVideo(targetVideo, startFromBeginning = true, startPositionSec = 0L, forceAudioOnly = isAudioItem)
         return true
     }
 
@@ -2881,7 +2393,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     fun openVideo(
         video: VideoItem,
         startFromBeginning: Boolean = true,
-        startPositionSec: Long = 0L
+        startPositionSec: Long = 0L,
+        forceAudioOnly: Boolean = false
     ) {
         seekDebounceJob?.cancel()
         pendingSeekTargetMs = null
@@ -2890,6 +2403,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScrubbing = false
 
         val clampedStartSec = if (startFromBeginning) 0L else startPositionSec.coerceAtLeast(0L)
+        val isAudioTrack = forceAudioOnly ||
+            video.mediaUrl.substringBefore('?').endsWith(".mp3", ignoreCase = true)
         _playbackProgress.value = PlaybackProgress(
             currentPositionSec = clampedStartSec,
             durationSec = video.durationSec.coerceAtLeast(1L)
@@ -2908,7 +2423,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 rotationDegrees = 0,
                 showPlayerControls = true,
                 isSpeedBoostActive = false,
-                isAudioOnlyMode = false
+                isAudioOnlyMode = isAudioTrack
             )
         }
         loadMediaInPlayer(video.mediaUrl, startFromBeginning = clampedStartSec == 0L, startPositionMs = clampedStartSec * 1000L)
@@ -3680,11 +3195,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
-        connectivityCallback?.let { cb ->
-            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            runCatching { cm?.unregisterNetworkCallback(cb) }
-            connectivityCallback = null
-        }
+        // NOTE: Do NOT cancel or clear DownloadQueueController here — active/queued downloads must
+        // keep running in the background foreground service after the UI/activity closes.
+        downloadControllerJob?.cancel()
+        downloadController.onUiConsumerDetached()
         tickerJob?.cancel()
         periodicUpdateJob?.cancel()
         toastJob?.cancel()
@@ -3692,12 +3206,6 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         filterJob?.cancel()
         seekDebounceJob?.cancel()
         inspectQualitiesJob?.cancel()
-        synchronized(queueLock) {
-            pendingDownloadQueue.clear()
-            activeDownloadJobs.values.forEach { it.cancel() }
-            activeDownloadJobs.clear()
-            activeDownloadKeysById.clear()
-        }
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

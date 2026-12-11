@@ -26,7 +26,9 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
+import com.example.audio.AudioToMp3Converter
 import com.example.data.CapturedYouTubeStream
+import com.example.data.DownloadQueueController
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.data.VideoDownloadManager
@@ -79,6 +81,7 @@ class ExampleRobolectricTest {
     fun resetAppState() {
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
+            DownloadQueueController.resetForTest(context, clearDisk = true)
             UserPreferencesRepository(context).clearAllPreferencesForTest()
             VideoCacheRepository.clearCache(context)
         }
@@ -3043,6 +3046,345 @@ class ExampleRobolectricTest {
                 customDir.deleteRecursively()
             }
         }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `mp3 option appears in download dialogs and downloads real MP3 audio files`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val customMusicDir = File(app.cacheDir, "mp3_download_test_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+
+            // Build a genuine 44.1kHz stereo WAV audio stream payload served by local server
+            val sampleRate = 44100
+            val channels = 2
+            val frames = sampleRate / 2 // 0.5s 440Hz tone
+            val dataBytes = frames * channels * 2
+            val wavBuf = java.nio.ByteBuffer.allocate(44 + dataBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(36 + dataBytes)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1)
+                putShort(channels.toShort())
+                putInt(sampleRate)
+                putInt(sampleRate * channels * 2)
+                putShort((channels * 2).toShort())
+                putShort(16)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataBytes)
+                for (i in 0 until frames) {
+                    val s = (kotlin.math.sin(2.0 * Math.PI * 440.0 * i / sampleRate) * 16000.0).toInt().toShort()
+                    putShort(s)
+                    putShort(s)
+                }
+            }
+            val wavBytes = wavBuf.array()
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/song.wav") { exchange ->
+                exchange.responseHeaders.add("Content-Type", "audio/wav")
+                exchange.sendResponseHeaders(200, wavBytes.size.toLong())
+                exchange.responseBody.use { it.write(wavBytes) }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+
+                // 1. Verify MP3 option in YouTube single-video, Playlist, TikTok, and General Downloader dialogs
+                val sampleJson = """
+                    {
+                      "videoDetails": { "videoId": "Mp3DialogId", "title": "Favorite Song Live" },
+                      "streamingData": {
+                        "formats": [
+                          { "itag": 18, "url": "http://127.0.0.1:$port/song.wav", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "qualityLabel": "360p" }
+                        ],
+                        "adaptiveFormats": [
+                          { "itag": 140, "url": "http://127.0.0.1:$port/song.wav", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "${wavBytes.size}" }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+
+                var pickedYtQuality: String? = null
+                composeTestRule.setContent {
+                    ZingPlayerTheme {
+                        YouTubeBrowserScreen(
+                            uiState = ZingUiState(),
+                            onClose = {},
+                            onStartYouTubeDownload = { _, q, _, _, _ -> pickedYtQuality = q },
+                            initialPageUrl = "https://m.youtube.com/watch?v=Mp3DialogId",
+                            initialVideoPlaying = true,
+                            initialCapturedPlayerJson = sampleJson
+                        )
+                    }
+                }
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("youtube_floating_download_button").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("yt_quality_MP3").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("yt_confirm_download_button").performClick()
+                composeTestRule.waitForIdle()
+                assertEquals("MP3", pickedYtQuality)
+
+                // 2. End-to-end real MP3 download through YouTube downloader pipeline -> writes valid MPEG Layer III .mp3 file
+                val ytOutcome = VideoDownloadManager.downloadYouTubeVideo(
+                    context = app,
+                    rawUrl = "https://www.youtube.com/watch?v=Mp3DialogId",
+                    qualityLabel = "MP3",
+                    titleHint = "Favorite Song Live",
+                    capturedPlayerJson = sampleJson,
+                    customTreeUri = Uri.fromFile(customMusicDir).toString(),
+                    onProgress = {}
+                )
+                assertTrue("Expected YouTube MP3 download Success, got $ytOutcome", ytOutcome is com.example.data.VideoDownloadOutcome.Success)
+                val ytSuccess = ytOutcome as com.example.data.VideoDownloadOutcome.Success
+                assertTrue("Expected .mp3 filename, got ${ytSuccess.savedDisplayName}", ytSuccess.savedDisplayName.endsWith(".mp3"))
+                val ytMp3File = File(ytSuccess.savedFilePath!!)
+                val ytMp3Info = AudioToMp3Converter.inspectMp3File(ytMp3File)
+                assertTrue("YouTube MP3 file must contain real MPEG Layer III audio frames", ytMp3Info.isValid)
+                assertEquals(44100, ytMp3Info.sampleRate)
+
+                // 3. End-to-end real MP3 download through general VideoDownloader pipeline -> writes valid .mp3 file
+                val directOutcome = VideoDownloadManager.downloadVideo(
+                    context = app,
+                    rawUrl = "http://127.0.0.1:$port/song.wav",
+                    qualityLabel = "MP3",
+                    customTreeUri = Uri.fromFile(customMusicDir).toString(),
+                    titleHint = "Direct Song",
+                    onProgress = {}
+                )
+                assertTrue("Expected direct MP3 download Success, got $directOutcome", directOutcome is com.example.data.VideoDownloadOutcome.Success)
+                val directSuccess = directOutcome as com.example.data.VideoDownloadOutcome.Success
+                assertTrue("Expected .mp3 filename, got ${directSuccess.savedDisplayName}", directSuccess.savedDisplayName.endsWith(".mp3"))
+                assertTrue(
+                    "Direct MP3 file must contain real MPEG Layer III frames",
+                    AudioToMp3Converter.looksLikeValidMp3(File(directSuccess.savedFilePath!!))
+                )
+            } finally {
+                server.stop(0)
+                customMusicDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `queued downloads keep running after UI close and persist active paused completed state across restart`() {
+        runBlocking {
+            VideoDownloadManager.clearInternalCachesForTest()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+            @Suppress("DEPRECATION")
+            shadowCm.setActiveNetworkInfo(
+                org.robolectric.shadows.ShadowNetworkInfo.newInstance(
+                    android.net.NetworkInfo.DetailedState.CONNECTED,
+                    android.net.ConnectivityManager.TYPE_WIFI,
+                    0,
+                    true,
+                    true
+                )
+            )
+            val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+            org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
+
+            val customDir = File(app.cacheDir, "persist_restart_dir").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val payload1 = ByteArray(48 * 1024) { 0x2A }
+            val payload2 = ByteArray(64 * 1024) { 0x3B }
+            val holdFirst = AtomicBoolean(true)
+            val firstStarted = AtomicBoolean(false)
+            val holdSecond = AtomicBoolean(true)
+            val secondStarted = AtomicBoolean(false)
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/bg_one.mp4") { exchange ->
+                firstStarted.set(true)
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload1.size.toLong())
+                exchange.responseBody.use { out ->
+                    out.write(payload1, 0, 1024)
+                    out.flush()
+                    val start = System.currentTimeMillis()
+                    while (holdFirst.get() && System.currentTimeMillis() - start < 6_000L) {
+                        Thread.sleep(25)
+                    }
+                    out.write(payload1, 1024, payload1.size - 1024)
+                }
+            }
+            server.createContext("/bg_two.mp4") { exchange ->
+                secondStarted.set(true)
+                exchange.responseHeaders.add("Content-Type", "video/mp4")
+                exchange.sendResponseHeaders(200, payload2.size.toLong())
+                exchange.responseBody.use { out ->
+                    out.write(payload2, 0, 1024)
+                    out.flush()
+                    val start = System.currentTimeMillis()
+                    while (holdSecond.get() && System.currentTimeMillis() - start < 6_000L) {
+                        Thread.sleep(25)
+                    }
+                    out.write(payload2, 1024, payload2.size - 1024)
+                }
+            }
+            server.start()
+
+            try {
+                val port = server.address.port
+                val vm1 = ZingPlayerViewModel(app)
+                val waitPrefs = System.currentTimeMillis()
+                while (!vm1.uiState.value.prefsLoaded && System.currentTimeMillis() - waitPrefs < 3_000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+                vm1.setCustomDownloadLocation(Uri.fromFile(customDir))
+                vm1.setAllowWifiDownload(true)
+                vm1.setAllowMobileDataDownload(true)
+                vm1.setMaxConcurrentDownloads(1)
+                delay(100)
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+                vm1.startVideoDownload("http://127.0.0.1:$port/bg_one.mp4", "720p", titleHint = "Background Clip 1")
+                vm1.startVideoDownload("http://127.0.0.1:$port/bg_two.mp4", "720p", titleHint = "Background Clip 2")
+                vm1.startVideoDownload("http://127.0.0.1:$port/bg_paused.mp4", "720p", titleHint = "Paused Clip 3")
+
+                val waitFirst = System.currentTimeMillis()
+                while (!firstStarted.get() && System.currentTimeMillis() - waitFirst < 3_000L) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+                assertTrue("First download should start actively", firstStarted.get())
+                val pausedTargetId = vm1.uiState.value.activeDownloads.first { it.title == "Paused Clip 3" }.id
+                vm1.pauseDownload(pausedTargetId)
+                assertEquals(3, vm1.uiState.value.activeDownloads.size)
+
+                // Dispose ViewModel (simulates closing UI/Activity) -> background queue MUST keep running!
+                disposeViewModelForTest(vm1)
+                val controllerAfterClose = DownloadQueueController.getInstance(app)
+                assertEquals(3, controllerAfterClose.snapshot.value.activeDownloads.size)
+
+                // Release first download and confirm it finishes in background while UI ViewModel is closed
+                holdFirst.set(false)
+                val waitSecond = System.currentTimeMillis()
+                while ((!secondStarted.get() || controllerAfterClose.snapshot.value.completedDownloads.isEmpty()) &&
+                    System.currentTimeMillis() - waitSecond < 6_000L
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(30)
+                }
+                assertEquals(1, controllerAfterClose.snapshot.value.completedDownloads.size)
+                assertEquals("Background Clip 1", controllerAfterClose.snapshot.value.completedDownloads.first().title)
+
+                // Simulate cold process restart from persisted JSON store, then reopen ViewModel
+                val restartedController = DownloadQueueController.simulateProcessRestartForTest(app)
+                val vm2 = ZingPlayerViewModel(app)
+                try {
+                    delay(100)
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+                    // Restored completed, paused, and active/queued items must all be preserved!
+                    assertEquals(1, vm2.uiState.value.completedDownloads.size)
+                    assertEquals("Background Clip 1", vm2.uiState.value.completedDownloads.first().title)
+                    val restoredPaused = vm2.uiState.value.activeDownloads.firstOrNull { it.title == "Paused Clip 3" }
+                    assertNotNull("Paused download must persist across app reopen", restoredPaused)
+                    assertTrue(restoredPaused!!.isPaused)
+                    assertTrue(
+                        "Second download must persist across reopen and auto-resume",
+                        vm2.uiState.value.activeDownloads.any { it.title == "Background Clip 2" }
+                    )
+
+                    // Release second download so reopened process finishes it cleanly into completedDownloads
+                    holdSecond.set(false)
+                    val finishSecondDeadline = System.currentTimeMillis() + 6_000L
+                    while (vm2.uiState.value.activeDownloads.any { it.title == "Background Clip 2" } &&
+                        System.currentTimeMillis() < finishSecondDeadline
+                    ) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(30)
+                    }
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    assertEquals(2, vm2.uiState.value.completedDownloads.size)
+                    assertEquals(1, vm2.uiState.value.activeDownloads.size) // Only Paused Clip 3 remains
+                    assertEquals(2, customDir.listFiles()?.count { it.name.endsWith(".mp4") } ?: 0)
+
+                    // Verify Downloads overlay displays restored Completed items with Play button cleanly
+                    vm2.applyScannedVideosForTest(sampleVideos())
+                    mountHomeScreen(vm2)
+                    vm2.openDownloadsDialog()
+                    composeTestRule.waitForIdle()
+                    composeTestRule.onNodeWithTag("downloads_completed_list").performScrollTo().assertIsDisplayed()
+                    val firstCompletedId = vm2.uiState.value.completedDownloads.first().id
+                    composeTestRule.onNodeWithTag("downloads_completed_list")
+                        .performScrollToNode(androidx.compose.ui.test.hasTestTag("completed_play_$firstCompletedId"))
+                    composeTestRule.onNodeWithTag("completed_play_$firstCompletedId").assertIsDisplayed()
+                } finally {
+                    restartedController.snapshot
+                    disposeViewModelForTest(vm2)
+                }
+            } finally {
+                holdFirst.set(false)
+                holdSecond.set(false)
+                server.stop(0)
+                customDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun `youtube and tiktok MP3 stream selection and quality append work`() {
+        val playerJson = """
+            {
+              "videoDetails": { "title": "Acoustic Studio Session" },
+              "streamingData": {
+                "formats": [
+                  { "itag": 18, "url": "https://cdn.example.com/prog_360.mp4", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "qualityLabel": "360p" }
+                ],
+                "adaptiveFormats": [
+                  { "itag": 137, "url": "https://cdn.example.com/vid_1080.mp4", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "qualityLabel": "1080p", "contentLength": "9000000" },
+                  { "itag": 140, "url": "https://cdn.example.com/aud_140.m4a", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "3200000" },
+                  { "itag": 251, "url": "https://cdn.example.com/aud_251.webm", "mimeType": "audio/webm; codecs=\"opus\"", "contentLength": "3500000" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val mp3Resolved = VideoDownloadManager.parseYouTubePlayerResponseJson(playerJson, "MP3")!!
+        assertEquals("https://cdn.example.com/aud_140.m4a", mp3Resolved.primaryVideoUrl)
+        assertNull("MP3 selection must not schedule dual video+audio muxing", mp3Resolved.adaptiveAudioUrl)
+        assertEquals("https://cdn.example.com/prog_360.mp4", mp3Resolved.fallbackProgressiveUrl)
+
+        val mp4Qualities = VideoDownloadManager.parseAvailableYouTubeMp4Qualities(playerJson)
+        val withMp3 = VideoDownloadManager.appendMp3OptionToQualities(mp4Qualities)
+        assertEquals(listOf("360p", "1080p", "MP3"), withMp3.map { it.qualityLabel })
+
+        val tikwmJson = """
+            {
+              "code": 0,
+              "data": {
+                "title": "Viral Dance Song",
+                "play": "https://cdn.tiktok.example/sd_video.mp4",
+                "hdplay": "https://cdn.tiktok.example/hd_video.mp4",
+                "music": "https://cdn.tiktok.example/audio_track.mp3"
+              }
+            }
+        """.trimIndent()
+        val tikMp3 = VideoDownloadManager.parseTikWmJsonResponse(tikwmJson, "MP3")!!
+        assertEquals("https://cdn.tiktok.example/audio_track.mp3", tikMp3.primaryVideoUrl)
+        assertEquals("Viral Dance Song", tikMp3.titleHint)
     }
 }
 

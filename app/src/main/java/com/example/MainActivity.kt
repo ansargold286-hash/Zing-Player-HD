@@ -195,6 +195,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenLastDownloadedFolder = viewModel::openLastDownloadedFolder,
+                            onPlayCompletedDownload = { item ->
+                                if (viewModel.playCompletedDownload(item)) {
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onRemoveCompletedDownload = viewModel::removeCompletedDownload,
+                            onClearCompletedDownloads = viewModel::clearCompletedDownloads,
                             onConfirmResumePlayback = {
                                 if (viewModel.confirmResumePlayback() != null) {
                                     navController.navigate(ROUTE_PLAYER) {
@@ -282,6 +291,16 @@ class MainActivity : ComponentActivity() {
                             onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
                             onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
                             onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
+                            onPlayCompletedDownload = { item ->
+                                if (viewModel.playCompletedDownload(item)) {
+                                    navController.popBackStack()
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onRemoveCompletedDownload = viewModel::removeCompletedDownload,
+                            onClearCompletedDownloads = viewModel::clearCompletedDownloads,
                             onOpenDownloader = {
                                 viewModel.openDownloaderDialog()
                                 navController.popBackStack()
@@ -347,6 +366,16 @@ class MainActivity : ComponentActivity() {
                             onSetAllowWifiDownload = viewModel::setAllowWifiDownload,
                             onSetAllowMobileDataDownload = viewModel::setAllowMobileDataDownload,
                             onSetMaxConcurrentDownloads = viewModel::setMaxConcurrentDownloads,
+                            onPlayCompletedDownload = { item ->
+                                if (viewModel.playCompletedDownload(item)) {
+                                    navController.popBackStack()
+                                    navController.navigate(ROUTE_PLAYER) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onRemoveCompletedDownload = viewModel::removeCompletedDownload,
+                            onClearCompletedDownloads = viewModel::clearCompletedDownloads,
                             onOpenYouTube = {
                                 viewModel.openYouTubeWithUrl(null)
                                 navController.navigate(ROUTE_YOUTUBE) {

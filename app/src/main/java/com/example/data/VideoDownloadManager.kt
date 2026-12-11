@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import com.example.audio.AudioToMp3Converter
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -223,7 +224,20 @@ object VideoDownloadManager {
     private const val CHROME_MOBILE_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    val QUALITY_OPTIONS = listOf("144p", "240p", "360p", "480p", "720p", "1080p")
+    val QUALITY_OPTIONS = listOf("144p", "240p", "360p", "480p", "720p", "1080p", "MP3")
+
+    fun isMp3Quality(qualityLabel: String): Boolean =
+        qualityLabel.trim().equals("MP3", ignoreCase = true)
+
+    fun appendMp3OptionToQualities(qualities: List<YouTubeQualityOption>): List<YouTubeQualityOption> {
+        if (qualities.isEmpty() || qualities.any { isMp3Quality(it.qualityLabel) }) return qualities
+        return qualities + YouTubeQualityOption(
+            qualityLabel = "MP3",
+            height = 0,
+            estimatedSizeBytes = -1L,
+            hasDirectAudio = true
+        )
+    }
 
     fun formatBytes(bytes: Long): String {
         if (bytes <= 0L) return "0 MB"
@@ -386,19 +400,21 @@ object VideoDownloadManager {
     fun isYouTubePlaylistUrl(rawUrl: String): Boolean = extractYouTubePlaylistId(rawUrl) != null
 
     /**
-     * Ensures a public "Movies/<folderName>" folder exists on device storage so Gallery,
-     * File Manager, and Zing Player HD can discover downloaded videos cleanly.
+     * Ensures a public "Movies/<folderName>" (or "Music/<folderName>" for audio) folder exists
+     * on device storage so MediaStore, File Manager, and Zing Player HD can discover downloads cleanly.
      */
     fun ensurePublicDownloadFolder(
         context: Context,
-        folderName: String = PUBLIC_FOLDER_NAME
+        folderName: String = PUBLIC_FOLDER_NAME,
+        isAudio: Boolean = false
     ): File? {
         return runCatching {
+            val dirType = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
             @Suppress("DEPRECATION")
-            val moviesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-                ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+            val mediaRoot = Environment.getExternalStoragePublicDirectory(dirType)
+                ?: context.getExternalFilesDir(dirType)
                 ?: context.filesDir
-            File(moviesRoot, folderName).apply {
+            File(mediaRoot, folderName).apply {
                 if (!exists()) mkdirs()
             }
         }.getOrNull()
@@ -963,11 +979,12 @@ object VideoDownloadManager {
         val attemptedUrls = HashSet<String>()
         val displayFolder = resolveEffectiveFolderLabel(context, customTreeUri, targetFolderName)
 
+        val isMp3 = isMp3Quality(qualityLabel)
         for (resolved in candidates) {
             ensureNotCancelled()
             val baseTitle = sanitizeFileTitle(resolved.titleHint)
             if (customTreeUri.isNullOrBlank()) {
-                ensurePublicDownloadFolder(context, targetFolderName)
+                ensurePublicDownloadFolder(context, targetFolderName, isAudio = isMp3)
             }
 
             var lastNotifiedPct = -1
@@ -980,7 +997,7 @@ object VideoDownloadManager {
                     postProgressNotification(
                         context = context,
                         notificationId = notificationId,
-                        title = "${baseTitle.ifBlank { "Video" }} ($qualityLabel)",
+                        title = "${baseTitle.ifBlank { if (isMp3) "Audio" else "Video" }} ($qualityLabel)",
                         text = notifText,
                         progress = info.percent,
                         ongoing = info.percent < 100
@@ -988,8 +1005,8 @@ object VideoDownloadManager {
                 }
             }
 
-            // Case 1: Dual adaptive MP4 video + M4A audio requiring MediaMuxer for HD & long videos
-            if (!resolved.adaptiveAudioUrl.isNullOrBlank()) {
+            // Case 1: Dual adaptive MP4 video + M4A audio requiring MediaMuxer for HD & long videos (skipped when downloading MP3)
+            if (!isMp3 && !resolved.adaptiveAudioUrl.isNullOrBlank()) {
                 val adaptKey = "${resolved.primaryVideoUrl}|${resolved.adaptiveAudioUrl}"
                 if (attemptedUrls.add(adaptKey)) {
                     try {
@@ -1027,13 +1044,18 @@ object VideoDownloadManager {
                     }
                 }
             } else {
-                // Case 2: Primary progressive stream or HLS stream
-                if (attemptedUrls.add(resolved.primaryVideoUrl)) {
-                    if (isHlsUrl(resolved.primaryVideoUrl)) {
+                // Case 2: Primary progressive stream, audio-only stream, or HLS stream
+                val primaryTargetUrl = if (isMp3 && !resolved.adaptiveAudioUrl.isNullOrBlank()) {
+                    resolved.adaptiveAudioUrl
+                } else {
+                    resolved.primaryVideoUrl
+                }
+                if (attemptedUrls.add(primaryTargetUrl)) {
+                    if (isHlsUrl(primaryTargetUrl)) {
                         try {
                             val hlsOutcome = downloadHlsStreamToPublicFolder(
                                 context = context,
-                                masterOrMediaUrl = resolved.primaryVideoUrl,
+                                masterOrMediaUrl = primaryTargetUrl,
                                 headers = resolved.headers,
                                 baseTitle = baseTitle,
                                 qualityLabel = qualityLabel,
@@ -1063,7 +1085,7 @@ object VideoDownloadManager {
                         val directOutcome = try {
                             downloadSingleStreamToPublicFolder(
                                 context = context,
-                                streamUrl = resolved.primaryVideoUrl,
+                                streamUrl = primaryTargetUrl,
                                 headers = resolved.headers,
                                 baseTitle = baseTitle,
                                 qualityLabel = qualityLabel,
@@ -1178,7 +1200,8 @@ object VideoDownloadManager {
         context: Context,
         customTreeUri: String?,
         defaultFolderName: String,
-        requiredBytes: Long
+        requiredBytes: Long,
+        isAudio: Boolean = false
     ) {
         if (requiredBytes <= 0L) return
         if (!customTreeUri.isNullOrBlank()) {
@@ -1209,7 +1232,7 @@ object VideoDownloadManager {
                 return
             }
         }
-        ensurePublicDownloadFolder(context, defaultFolderName)?.let { pubDir ->
+        ensurePublicDownloadFolder(context, defaultFolderName, isAudio = isAudio)?.let { pubDir ->
             checkAvailableSpace(pubDir, requiredBytes)
         }
     }
@@ -1315,6 +1338,18 @@ object VideoDownloadManager {
         notificationId: Int = DOWNLOAD_NOTIFICATION_ID,
         onProgress: (DownloadProgressInfo) -> Unit
     ): VideoDownloadOutcome {
+        if (isMp3Quality(qualityLabel)) {
+            return downloadAndSaveRealMp3(
+                context = context,
+                streamUrl = streamUrl,
+                headers = headers,
+                baseTitle = baseTitle,
+                targetFolderName = targetFolderName,
+                customTreeUri = customTreeUri,
+                notificationId = notificationId,
+                onProgress = onProgress
+            )
+        }
         val displayFolder = resolveEffectiveFolderLabel(context, customTreeUri, targetFolderName)
         val hintTotalBytes = extractClenFromUrl(streamUrl)
         val isChunkEligible = streamUrl.contains("googlevideo.com", ignoreCase = true) || hintTotalBytes > 8L * 1024L * 1024L
@@ -1495,9 +1530,140 @@ object VideoDownloadManager {
         return chosen
     }
 
+    private fun downloadAndSaveRealMp3(
+        context: Context,
+        streamUrl: String,
+        headers: Map<String, String>,
+        baseTitle: String,
+        targetFolderName: String,
+        customTreeUri: String?,
+        notificationId: Int,
+        onProgress: (DownloadProgressInfo) -> Unit
+    ): VideoDownloadOutcome {
+        val tempDir = pickTempDownloadDir(context)
+        val stamp = System.nanoTime()
+        val tempRaw = File(tempDir, "mp3_src_$stamp.tmp")
+        val tempMp3 = File(tempDir, "mp3_out_$stamp.mp3")
+        val hintTotalBytes = extractClenFromUrl(streamUrl)
+        if (hintTotalBytes > 0L) {
+            checkAvailableSpace(tempDir, hintTotalBytes + 24L * 1024L * 1024L)
+        }
+        return try {
+            val dlRes = downloadToTempFileWithStatus(streamUrl, headers, tempRaw) { info ->
+                val scaledPct = ((info.percent * 74) / 100).coerceIn(1, 74)
+                onProgress(
+                    info.copy(
+                        percent = scaledPct,
+                        phaseLabel = null
+                    )
+                )
+            }
+            if (!dlRes.success || !tempRaw.exists() || tempRaw.length() <= 0L) {
+                return when {
+                    dlRes.isHtmlOrJson -> VideoDownloadOutcome.Error("This link returned a web page instead of an audio stream.")
+                    dlRes.lastHttpStatus > 0 -> VideoDownloadOutcome.Error("Server returned HTTP ${dlRes.lastHttpStatus} while downloading audio.")
+                    else -> VideoDownloadOutcome.Error("Unable to download audio stream. Please check your connection or retry.")
+                }
+            }
+
+            val rawBytes = tempRaw.length()
+            onProgress(
+                DownloadProgressInfo(
+                    percent = 75,
+                    downloadedBytes = rawBytes,
+                    totalBytes = rawBytes,
+                    phaseLabel = "Converting to MP3..."
+                )
+            )
+            var lastConvReport = -1
+            val converted = AudioToMp3Converter.convertFileToMp3(
+                inputFile = tempRaw,
+                outputMp3File = tempMp3,
+                title = baseTitle.ifBlank { null },
+                bitrateKbps = 192
+            ) { convPct ->
+                if (convPct - lastConvReport >= 3 || convPct >= 100) {
+                    lastConvReport = convPct
+                    val pct = 75 + ((convPct * 20) / 100).coerceIn(0, 20)
+                    onProgress(
+                        DownloadProgressInfo(
+                            percent = pct,
+                            downloadedBytes = rawBytes,
+                            totalBytes = rawBytes,
+                            phaseLabel = "Converting to MP3 ($convPct%)..."
+                        )
+                    )
+                }
+            }
+            runCatching { tempRaw.delete() }
+
+            if (!converted || !AudioToMp3Converter.looksLikeValidMp3(tempMp3)) {
+                return VideoDownloadOutcome.Error("Unable to convert downloaded track into a playable MP3 audio file.")
+            }
+
+            val finalBytes = tempMp3.length()
+            val displayFolder = resolveEffectiveFolderLabel(context, customTreeUri, targetFolderName)
+            checkAvailableSpaceForDestination(
+                context = context,
+                customTreeUri = customTreeUri,
+                defaultFolderName = targetFolderName,
+                requiredBytes = finalBytes + 4L * 1024L * 1024L,
+                isAudio = true
+            )
+            onProgress(
+                DownloadProgressInfo(
+                    percent = 96,
+                    downloadedBytes = finalBytes,
+                    totalBytes = finalBytes,
+                    phaseLabel = "Saving MP3 (${formatBytes(finalBytes)})..."
+                )
+            )
+            val displayName = buildDisplayName(baseTitle, "MP3", "mp3")
+            val savedLocation = saveToConfiguredDownloadLocation(
+                context = context,
+                customTreeUri = customTreeUri,
+                defaultFolderName = targetFolderName,
+                displayName = displayName,
+                mimeType = "audio/mpeg"
+            ) { out ->
+                FileInputStream(tempMp3).use { input ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        ensureNotCancelled()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                    out.flush()
+                }
+            }
+            if (savedLocation == null) {
+                return VideoDownloadOutcome.Error("Storage unavailable to save downloaded MP3 audio.")
+            }
+            onProgress(DownloadProgressInfo(percent = 100, downloadedBytes = finalBytes, totalBytes = finalBytes))
+            postCompletionNotification(
+                context,
+                "MP3 Complete (${formatBytes(finalBytes)})",
+                "Saved to $displayFolder: $displayName",
+                notificationId
+            )
+            VideoDownloadOutcome.Success(
+                savedDisplayName = displayName,
+                folderName = displayFolder,
+                savedMediaUri = savedLocation.uriString,
+                savedFilePath = savedLocation.filePath,
+                totalBytes = finalBytes
+            )
+        } finally {
+            runCatching { tempRaw.delete() }
+            runCatching { tempMp3.delete() }
+        }
+    }
+
     private data class TempDownloadResult(
         val success: Boolean,
-        val lastHttpStatus: Int = -1
+        val lastHttpStatus: Int = -1,
+        val isHtmlOrJson: Boolean = false
     )
 
     private fun downloadAndMuxAdaptiveMp4(
@@ -1702,20 +1868,26 @@ object VideoDownloadManager {
         }
         if (playlistText.isBlank()) return null
 
+        val isMp3 = isMp3Quality(qualityLabel)
         val targetHeight = targetHeightForQuality(qualityLabel)
         val (videoPlaylistUrl, audioPlaylistUrl) = if (playlistText.contains("#EXT-X-STREAM-INF")) {
             selectHlsPlaylistVariants(masterOrMediaUrl, playlistText, targetHeight)
         } else {
             masterOrMediaUrl to null
         }
-        if (videoPlaylistUrl.isNullOrBlank()) return null
+        val primaryPlaylistUrl = if (isMp3 && !audioPlaylistUrl.isNullOrBlank()) {
+            audioPlaylistUrl
+        } else {
+            videoPlaylistUrl
+        }
+        if (primaryPlaylistUrl.isNullOrBlank()) return null
 
-        val mediaPlaylist = if (videoPlaylistUrl == masterOrMediaUrl) {
+        val mediaPlaylist = if (primaryPlaylistUrl == masterOrMediaUrl) {
             playlistText
         } else {
-            fetchTextBody(videoPlaylistUrl, workingHeaders, maxChars = 1_536_000).ifBlank {
+            fetchTextBody(primaryPlaylistUrl, workingHeaders, maxChars = 1_536_000).ifBlank {
                 headerProfiles.firstNotNullOfOrNull { hdrProfile ->
-                    fetchTextBody(videoPlaylistUrl, hdrProfile, maxChars = 1_536_000)
+                    fetchTextBody(primaryPlaylistUrl, hdrProfile, maxChars = 1_536_000)
                         .takeIf { it.isNotBlank() }
                         ?.also { workingHeaders = hdrProfile }
                 }.orEmpty()
@@ -1723,7 +1895,7 @@ object VideoDownloadManager {
         }
         if (mediaPlaylist.isBlank()) return null
 
-        val videoSegments = parseHlsMediaSegments(videoPlaylistUrl, mediaPlaylist)
+        val videoSegments = parseHlsMediaSegments(primaryPlaylistUrl, mediaPlaylist)
         if (videoSegments.segmentUrls.isEmpty()) return null
 
         val tempDir = pickTempDownloadDir(context)
@@ -1735,9 +1907,10 @@ object VideoDownloadManager {
         val tempVideo = File(tempDir, "hls_v_$stamp.${if (isFmp4) "mp4" else "ts"}")
         val tempAudio = File(tempDir, "hls_a_$stamp.m4a")
         val tempMuxed = File(tempDir, "hls_m_$stamp.mp4")
+        val tempMp3 = File(tempDir, "hls_mp3_$stamp.mp3")
 
         return try {
-            val audioSegments = if (!audioPlaylistUrl.isNullOrBlank()) {
+            val audioSegments = if (!isMp3 && !audioPlaylistUrl.isNullOrBlank()) {
                 val audioText = fetchTextBody(audioPlaylistUrl, workingHeaders, maxChars = 1_536_000)
                 if (audioText.isNotBlank()) parseHlsMediaSegments(audioPlaylistUrl, audioText) else null
             } else {
@@ -1745,7 +1918,11 @@ object VideoDownloadManager {
             }
 
             val hasAudioTrack = audioSegments != null && audioSegments.segmentUrls.isNotEmpty()
-            val vWeight = if (hasAudioTrack) 70f else 95f
+            val vWeight = when {
+                isMp3 -> 74f
+                hasAudioTrack -> 70f
+                else -> 95f
+            }
             var vBytes = 0L
 
             if (!downloadHlsSegmentsToFile(videoSegments, workingHeaders, tempVideo) { pct, bytes, speed ->
@@ -1767,7 +1944,37 @@ object VideoDownloadManager {
             var finalExt = if (isFmp4) "mp4" else "ts"
             var finalMime = if (isFmp4) "video/mp4" else "video/mp2t"
 
-            if (isFmp4 && audioSegments != null && audioSegments.segmentUrls.isNotEmpty()) {
+            if (isMp3) {
+                onProgress(
+                    DownloadProgressInfo(
+                        percent = 75,
+                        downloadedBytes = tempVideo.length(),
+                        totalBytes = tempVideo.length(),
+                        phaseLabel = "Converting to MP3..."
+                    )
+                )
+                val converted = AudioToMp3Converter.convertFileToMp3(
+                    inputFile = tempVideo,
+                    outputMp3File = tempMp3,
+                    title = baseTitle.ifBlank { null },
+                    bitrateKbps = 192
+                ) { convPct ->
+                    onProgress(
+                        DownloadProgressInfo(
+                            percent = 75 + ((convPct * 20) / 100).coerceIn(0, 20),
+                            downloadedBytes = tempVideo.length(),
+                            totalBytes = tempVideo.length(),
+                            phaseLabel = "Converting to MP3 ($convPct%)..."
+                        )
+                    )
+                }
+                if (!converted || !AudioToMp3Converter.looksLikeValidMp3(tempMp3)) {
+                    return null
+                }
+                finalFile = tempMp3
+                finalExt = "mp3"
+                finalMime = "audio/mpeg"
+            } else if (isFmp4 && audioSegments != null && audioSegments.segmentUrls.isNotEmpty()) {
                 val aOk = downloadHlsSegmentsToFile(audioSegments, workingHeaders, tempAudio) { pct, bytes, speed ->
                     onProgress(
                         DownloadProgressInfo(
@@ -1806,7 +2013,8 @@ object VideoDownloadManager {
                 context = context,
                 customTreeUri = customTreeUri,
                 defaultFolderName = targetFolderName,
-                requiredBytes = finalBytes + 16L * 1024L * 1024L
+                requiredBytes = finalBytes + if (isMp3) 4L * 1024L * 1024L else 16L * 1024L * 1024L,
+                isAudio = isMp3
             )
             val displayName = buildDisplayName(baseTitle, qualityLabel, finalExt)
             val savedLocation = saveToConfiguredDownloadLocation(
@@ -1844,6 +2052,7 @@ object VideoDownloadManager {
             runCatching { tempVideo.delete() }
             runCatching { tempAudio.delete() }
             runCatching { tempMuxed.delete() }
+            runCatching { tempMp3.delete() }
         }
     }
 
@@ -2351,7 +2560,7 @@ object VideoDownloadManager {
         val useChunked = url.contains("googlevideo.com", ignoreCase = true) || hintTotal > 8L * 1024L * 1024L
         if (useChunked) {
             val meta = probeStreamMeta(url, headers)
-            if (meta.isHtmlOrJson) return TempDownloadResult(success = false)
+            if (meta.isHtmlOrJson) return TempDownloadResult(success = false, isHtmlOrJson = true)
             val totalKnown = meta.totalBytes.takeIf { it > 0L } ?: hintTotal
             val activeUrl = meta.resolvedUrl.ifBlank { url }
             val activeHeaders = meta.workingHeaders ?: headers
@@ -2374,6 +2583,7 @@ object VideoDownloadManager {
 
         val headerProfiles = buildHeaderFallbackProfiles(url, headers)
         var lastHttpStatus = -1
+        var sawHtmlOrJson = false
         for (epUrl in expandUrlEndpointAlternates(url)) {
             for (hdrProfile in headerProfiles) {
                 val connResult = openFollowingRedirects(
@@ -2392,6 +2602,7 @@ object VideoDownloadManager {
                     } else {
                         val ct = (conn.contentType ?: "").lowercase()
                         if (ct.contains("text/html") || ct.contains("application/json")) {
+                            sawHtmlOrJson = true
                             false
                         } else {
                             val total = conn.contentLengthLong.takeIf { it > 0L } ?: hintTotal
@@ -2411,7 +2622,11 @@ object VideoDownloadManager {
                 if (ok) return TempDownloadResult(success = true)
             }
         }
-        return TempDownloadResult(success = false, lastHttpStatus = lastHttpStatus)
+        return TempDownloadResult(
+            success = false,
+            lastHttpStatus = lastHttpStatus,
+            isHtmlOrJson = sawHtmlOrJson
+        )
     }
 
     /**
@@ -2677,15 +2892,29 @@ object VideoDownloadManager {
         mimeType: String,
         writer: (java.io.OutputStream) -> Unit
     ): SavedMediaLocation? {
+        val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+        val relativeParent = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$folderName")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+                if (isAudio) {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, "$relativeParent/$folderName")
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                } else {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "$relativeParent/$folderName")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
             }
             val resolver = context.contentResolver
-            val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            val collectionUri = if (isAudio) {
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
+            val itemUri = resolver.insert(collectionUri, values)
                 ?: return null
             try {
                 resolver.openOutputStream(itemUri)?.use { out ->
@@ -2695,10 +2924,14 @@ object VideoDownloadManager {
                     return null
                 }
                 values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                if (isAudio) {
+                    values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                } else {
+                    values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
                 resolver.update(itemUri, values, null, null)
 
-                val scannedPath = queryDataPath(context, itemUri)
+                val scannedPath = queryDataPath(context, itemUri, isAudio = isAudio)
                 if (!scannedPath.isNullOrBlank()) {
                     MediaScannerConnection.scanFile(context, arrayOf(scannedPath), arrayOf(mimeType), null)
                 }
@@ -2711,14 +2944,14 @@ object VideoDownloadManager {
         } else {
             @Suppress("DEPRECATION")
             val publicDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                Environment.getExternalStoragePublicDirectory(relativeParent),
                 folderName
             )
             val targetDir = if (publicDir.exists() || publicDir.mkdirs()) {
                 publicDir
             } else {
                 File(
-                    context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
+                    context.getExternalFilesDir(relativeParent) ?: context.filesDir,
                     folderName
                 ).apply { mkdirs() }
             }
@@ -2731,10 +2964,10 @@ object VideoDownloadManager {
         }
     }
 
-    private fun queryDataPath(context: Context, uri: Uri): String? {
+    private fun queryDataPath(context: Context, uri: Uri, isAudio: Boolean = false): String? {
         return runCatching {
             @Suppress("DEPRECATION")
-            val col = MediaStore.Video.Media.DATA
+            val col = if (isAudio) MediaStore.Audio.Media.DATA else MediaStore.Video.Media.DATA
             context.contentResolver.query(uri, arrayOf(col), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
@@ -2747,7 +2980,7 @@ object VideoDownloadManager {
         qualityLabel: String
     ): ResolvedMediaStream? {
         val lower = inputUrl.lowercase()
-        if (isDirectVideoFileUrl(lower)) {
+        if (isDirectVideoFileUrl(lower) || isDirectAudioFileUrl(lower)) {
             return ResolvedMediaStream(
                 primaryVideoUrl = inputUrl,
                 titleHint = guessTitleFromUrl(inputUrl),
@@ -2772,7 +3005,10 @@ object VideoDownloadManager {
         if (conn != null) {
             try {
                 val contentType = (conn.contentType ?: "").lowercase()
-                if (contentType.startsWith("video/") || contentType.contains("application/octet-stream")) {
+                if (contentType.startsWith("video/") ||
+                    contentType.startsWith("audio/") ||
+                    contentType.contains("application/octet-stream")
+                ) {
                     return ResolvedMediaStream(
                         primaryVideoUrl = conn.url.toString(),
                         titleHint = guessTitleFromUrl(conn.url.toString()),
@@ -2828,6 +3064,9 @@ object VideoDownloadManager {
         rawUrl: String,
         qualityLabel: String
     ): ResolvedMediaStream? {
+        if (isMp3Quality(qualityLabel)) {
+            resolveTikTokViaApi(rawUrl, qualityLabel)?.let { return it }
+        }
         val headers = defaultHeadersForUrl(context, rawUrl) + mapOf(
             "Referer" to "https://www.tiktok.com/",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -2838,7 +3077,7 @@ object VideoDownloadManager {
         if (conn != null) {
             try {
                 val ct = (conn.contentType ?: "").lowercase()
-                if (ct.startsWith("video/") || ct.contains("application/octet-stream")) {
+                if (ct.startsWith("video/") || ct.startsWith("audio/") || ct.contains("application/octet-stream")) {
                     return ResolvedMediaStream(
                         primaryVideoUrl = conn.url.toString(),
                         headers = hop.forwardHeaders
@@ -2890,14 +3129,22 @@ object VideoDownloadManager {
         return runCatching {
             val root = JSONObject(jsonText)
             val data = root.optJSONObject("data") ?: return@runCatching null
-            val preferHd = targetHeightForQuality(qualityLabel) >= 480
-            val candidates = if (preferHd) {
-                listOf("hdplay", "play", "wmplay")
+            val rawStream = if (isMp3Quality(qualityLabel)) {
+                data.optString("music").takeIf { it.isNotBlank() }
+                    ?: data.optJSONObject("music_info")?.optString("play")?.takeIf { it.isNotBlank() }
+                    ?: listOf("play", "hdplay", "wmplay").firstNotNullOfOrNull { key ->
+                        data.optString(key).takeIf { it.isNotBlank() }
+                    }
             } else {
-                listOf("play", "wmplay", "hdplay")
-            }
-            val rawStream = candidates.firstNotNullOfOrNull { key ->
-                data.optString(key).takeIf { it.isNotBlank() }
+                val preferHd = targetHeightForQuality(qualityLabel) >= 480
+                val candidates = if (preferHd) {
+                    listOf("hdplay", "play", "wmplay")
+                } else {
+                    listOf("play", "wmplay", "hdplay")
+                }
+                candidates.firstNotNullOfOrNull { key ->
+                    data.optString(key).takeIf { it.isNotBlank() }
+                }
             } ?: return@runCatching null
 
             val resolvedUrl = if (rawStream.startsWith("http", ignoreCase = true)) {
@@ -3250,7 +3497,7 @@ object VideoDownloadManager {
         if (cachedNative != null) {
             return@withContext YouTubeQualityInspectResult(
                 videoTitle = jsonVideoTitle(cachedNative.playerJson) ?: titleHint,
-                qualities = parseAvailableYouTubeMp4Qualities(cachedNative.playerJson),
+                qualities = appendMp3OptionToQualities(parseAvailableYouTubeMp4Qualities(cachedNative.playerJson)),
                 resolvedPlayerJson = cachedNative.playerJson
             )
         }
@@ -3279,7 +3526,7 @@ object VideoDownloadManager {
                     )
                     return@withContext YouTubeQualityInspectResult(
                         videoTitle = title,
-                        qualities = parsed,
+                        qualities = appendMp3OptionToQualities(parsed),
                         resolvedPlayerJson = capturedPlayerJson
                     )
                 }
@@ -3309,7 +3556,7 @@ object VideoDownloadManager {
             if (parsed.isNotEmpty()) {
                 return@withContext YouTubeQualityInspectResult(
                     videoTitle = jsonVideoTitle(snap.playerJson) ?: titleHint,
-                    qualities = parsed,
+                    qualities = appendMp3OptionToQualities(parsed),
                     resolvedPlayerJson = snap.playerJson
                 )
             }
@@ -3324,7 +3571,7 @@ object VideoDownloadManager {
                 if (hlsQualities.isNotEmpty()) {
                     return@withContext YouTubeQualityInspectResult(
                         videoTitle = jsonVideoTitle(snap.playerJson) ?: titleHint,
-                        qualities = hlsQualities,
+                        qualities = appendMp3OptionToQualities(hlsQualities),
                         resolvedPlayerJson = snap.playerJson
                     )
                 }
@@ -3360,7 +3607,7 @@ object VideoDownloadManager {
             if (parsed.isNotEmpty()) {
                 return@withContext YouTubeQualityInspectResult(
                     videoTitle = jsonVideoTitle(snap.playerJson) ?: effectiveTitle,
-                    qualities = parsed,
+                    qualities = appendMp3OptionToQualities(parsed),
                     resolvedPlayerJson = snap.playerJson
                 )
             }
@@ -3375,7 +3622,7 @@ object VideoDownloadManager {
                 if (parsed.isNotEmpty()) {
                     return@withContext YouTubeQualityInspectResult(
                         videoTitle = effectiveTitle,
-                        qualities = parsed,
+                        qualities = appendMp3OptionToQualities(parsed),
                         resolvedPlayerJson = jsonSlice
                     )
                 }
@@ -3409,7 +3656,20 @@ object VideoDownloadManager {
             if (byHeight.isNotEmpty()) {
                 return@withContext YouTubeQualityInspectResult(
                     videoTitle = effectiveTitle,
-                    qualities = byHeight.values.sortedBy { it.height }
+                    qualities = appendMp3OptionToQualities(byHeight.values.sortedBy { it.height })
+                )
+            }
+            if (hasAudio) {
+                return@withContext YouTubeQualityInspectResult(
+                    videoTitle = effectiveTitle,
+                    qualities = listOf(
+                        YouTubeQualityOption(
+                            qualityLabel = "MP3",
+                            height = 0,
+                            estimatedSizeBytes = -1L,
+                            hasDirectAudio = true
+                        )
+                    )
                 )
             }
         }
@@ -4242,6 +4502,51 @@ object VideoDownloadManager {
 
             val bestProgressive = pickBestVideoCandidate(progressiveFormats, targetHeight)
 
+            if (isMp3Quality(qualityLabel)) {
+                val audioCandidates = adaptiveFormats.filter {
+                    it.mimeType.startsWith("audio/", ignoreCase = true)
+                }
+                val bestAudio = audioCandidates.maxWithOrNull(
+                    compareBy<YouTubeStreamCandidate>(
+                        {
+                            when {
+                                it.mimeType.contains("mpeg", ignoreCase = true) -> 4
+                                it.mimeType.startsWith("audio/mp4", ignoreCase = true) && it.mimeType.contains("mp4a", ignoreCase = true) -> 3
+                                it.mimeType.startsWith("audio/mp4", ignoreCase = true) -> 2
+                                else -> 1
+                            }
+                        },
+                        { if (it.itag == 140 || it.itag == 141) 1 else 0 },
+                        { it.contentLengthBytes }
+                    )
+                )
+                if (bestAudio != null) {
+                    return@runCatching ResolvedMediaStream(
+                        primaryVideoUrl = bestAudio.url,
+                        adaptiveAudioUrl = null,
+                        titleHint = title,
+                        headers = headers,
+                        fallbackProgressiveUrl = bestProgressive?.url,
+                        fallbackHlsUrl = hlsManifestUrl
+                    )
+                }
+                if (bestProgressive != null) {
+                    return@runCatching ResolvedMediaStream(
+                        primaryVideoUrl = bestProgressive.url,
+                        titleHint = title,
+                        headers = headers,
+                        fallbackHlsUrl = hlsManifestUrl
+                    )
+                }
+                if (!hlsManifestUrl.isNullOrBlank()) {
+                    return@runCatching ResolvedMediaStream(
+                        primaryVideoUrl = hlsManifestUrl,
+                        titleHint = title,
+                        headers = headers
+                    )
+                }
+            }
+
             val mp4Videos = adaptiveFormats.filter {
                 it.mimeType.startsWith("video/mp4", ignoreCase = true)
             }
@@ -4476,6 +4781,30 @@ object VideoDownloadManager {
             ?: audioOnly.firstOrNull()
 
         val capHeadersByUrl = capturedStreams.associate { it.url to it.headers }
+        if (isMp3Quality(qualityLabel)) {
+            if (bestAud != null) {
+                val mergedHeaders = LinkedHashMap<String, String>(headers).apply {
+                    capHeadersByUrl[bestAud.url]?.let { putAll(it) }
+                }
+                return ResolvedMediaStream(
+                    primaryVideoUrl = bestAud.url,
+                    titleHint = titleHint,
+                    headers = mergedHeaders,
+                    fallbackProgressiveUrl = bestProg?.url
+                )
+            }
+            if (bestProg != null) {
+                val mergedHeaders = LinkedHashMap<String, String>(headers).apply {
+                    capHeadersByUrl[bestProg.url]?.let { putAll(it) }
+                }
+                return ResolvedMediaStream(
+                    primaryVideoUrl = bestProg.url,
+                    titleHint = titleHint,
+                    headers = mergedHeaders
+                )
+            }
+            return null
+        }
         if (bestVid != null && bestAud != null) {
             val mergedHeaders = LinkedHashMap<String, String>(headers).apply {
                 capHeadersByUrl[bestVid.url]?.let { putAll(it) }
@@ -4972,6 +5301,16 @@ object VideoDownloadManager {
             pathOnly.endsWith(".m4v")
     }
 
+    private fun isDirectAudioFileUrl(lowerUrl: String): Boolean {
+        val pathOnly = lowerUrl.substringBefore('?').substringBefore('#')
+        return pathOnly.endsWith(".mp3") ||
+            pathOnly.endsWith(".m4a") ||
+            pathOnly.endsWith(".aac") ||
+            pathOnly.endsWith(".wav") ||
+            pathOnly.endsWith(".ogg") ||
+            pathOnly.endsWith(".flac")
+    }
+
     private fun sanitizeFileTitle(title: String?): String {
         if (title.isNullOrBlank()) return ""
         return title
@@ -5132,6 +5471,11 @@ object VideoDownloadManager {
     private fun guessFileExtension(url: String, contentType: String): String {
         val path = url.substringBefore('?').lowercase()
         return when {
+            contentType.contains("audio/mpeg") || path.endsWith(".mp3") -> "mp3"
+            contentType.contains("audio/mp4") || path.endsWith(".m4a") -> "m4a"
+            contentType.contains("audio/aac") || path.endsWith(".aac") -> "aac"
+            contentType.contains("audio/wav") || contentType.contains("audio/x-wav") || path.endsWith(".wav") -> "wav"
+            contentType.contains("audio/ogg") || path.endsWith(".ogg") -> "ogg"
             contentType.contains("webm") || path.endsWith(".webm") -> "webm"
             contentType.contains("quicktime") || path.endsWith(".mov") -> "mov"
             contentType.contains("matroska") || path.endsWith(".mkv") -> "mkv"
@@ -5141,6 +5485,11 @@ object VideoDownloadManager {
     }
 
     private fun mimeForExtension(ext: String): String = when (ext) {
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "wav" -> "audio/wav"
+        "ogg" -> "audio/ogg"
         "webm" -> "video/webm"
         "mov" -> "video/quicktime"
         "mkv" -> "video/x-matroska"

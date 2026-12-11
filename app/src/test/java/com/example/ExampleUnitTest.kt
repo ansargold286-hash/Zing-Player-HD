@@ -2,7 +2,9 @@ package com.example
 
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
+import com.example.audio.AudioToMp3Converter
 import com.example.audio.BoostAudioProcessor
+import com.example.audio.RealMp3Encoder
 import com.example.data.DownloadProgressInfo
 import com.example.data.GitHubUpdateChecker
 import com.example.data.VideoDownloadManager
@@ -15,14 +17,26 @@ import com.example.model.VideoItem
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
 import com.example.model.nextNonRepeatingShortIndex
+import de.sciss.jump3r.mpg.Common
+import de.sciss.jump3r.mpg.Interface
+import de.sciss.jump3r.mpg.MPGLib
+import de.sciss.jump3r.mp3.MP3Data
+import de.sciss.jump3r.mp3.VBRTag
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class ExampleUnitTest {
 
@@ -418,5 +432,159 @@ class ExampleUnitTest {
         }
         // Chronological interleaving must continually alternate between video and audio tracks
         assertTrue("Expected frequent track interleaving, got $videoSwitches switches", videoSwitches > 2500)
+    }
+
+    @Test
+    fun realMp3EncoderProducesValidMpegLayer3StreamAndRoundTripDecodesSignal() {
+        val sampleRate = 44100
+        val channels = 2
+        val totalFrames = sampleRate // 1.0 second of 440 Hz stereo audio
+        val pcmSamples = ShortArray(totalFrames * channels)
+        for (i in 0 until totalFrames) {
+            val sample = (sin(2.0 * PI * 440.0 * i / sampleRate) * 18000.0).roundToInt().toShort()
+            pcmSamples[i * 2] = sample
+            pcmSamples[i * 2 + 1] = sample
+        }
+
+        val mp3Out = ByteArrayOutputStream()
+        RealMp3Encoder(
+            inSampleRate = sampleRate,
+            channels = channels,
+            bitrateKbps = 192,
+            titleMetadata = "Test Tone 440"
+        ).use { encoder ->
+            encoder.encodeInterleavedPcm16(pcmSamples, pcmSamples.size, mp3Out)
+            encoder.flush(mp3Out)
+        }
+        val mp3Bytes = mp3Out.toByteArray()
+        assertTrue("Expected valid non-trivial MP3 output (> 12KB), got ${mp3Bytes.size}", mp3Bytes.size > 12_000)
+
+        val tempMp3 = kotlin.io.path.createTempFile("real_lame_", ".mp3").toFile()
+        try {
+            tempMp3.writeBytes(mp3Bytes)
+            val info = AudioToMp3Converter.inspectMp3File(tempMp3)
+            assertTrue("Encoded output must validate as genuine MPEG Layer III frames", info.isValid)
+            assertEquals(44100, info.sampleRate)
+            assertEquals(192, info.bitrateKbps)
+
+            // Round-trip decode with jump3r MPGLib decoder to verify real audio waveform recovery
+            val mpg = MPGLib()
+            val intf = Interface()
+            val common = Common()
+            val vbr = VBRTag()
+            mpg.setModules(intf, common)
+            intf.setModules(vbr, common)
+            val str = mpg.hip_decode_init()
+            assertNotNull(str)
+            try {
+                // Skip ID3v2 header so MPGLib starts at MPEG sync frames
+                val tagSize = if (mp3Bytes.size >= 10 &&
+                    mp3Bytes[0] == 'I'.code.toByte() &&
+                    mp3Bytes[1] == 'D'.code.toByte() &&
+                    mp3Bytes[2] == '3'.code.toByte()
+                ) {
+                    10 + (((mp3Bytes[6].toInt() and 0x7F) shl 21) or
+                        ((mp3Bytes[7].toInt() and 0x7F) shl 14) or
+                        ((mp3Bytes[8].toInt() and 0x7F) shl 7) or
+                        (mp3Bytes[9].toInt() and 0x7F))
+                } else {
+                    0
+                }
+                val leftOut = ShortArray(4096)
+                val rightOut = ShortArray(4096)
+                val mp3Data = MP3Data()
+                var decodedSamples = 0
+                var sumSquares = 0.0
+
+                val frameChunk = ByteArray(1024)
+                var pos = tagSize
+                while (pos < mp3Bytes.size) {
+                    val len = minOf(frameChunk.size, mp3Bytes.size - pos)
+                    System.arraycopy(mp3Bytes, pos, frameChunk, 0, len)
+                    pos += len
+                    var outCount = mpg.hip_decode1_headers(str, frameChunk, len, leftOut, rightOut, mp3Data)
+                    if (outCount > 0) {
+                        for (s in 0 until outCount) {
+                            val v = leftOut[s].toDouble()
+                            sumSquares += v * v
+                            decodedSamples++
+                        }
+                        while (true) {
+                            outCount = mpg.hip_decode1_headers(str, frameChunk, 0, leftOut, rightOut, mp3Data)
+                            if (outCount <= 0) break
+                            for (s in 0 until outCount) {
+                                val v = leftOut[s].toDouble()
+                                sumSquares += v * v
+                                decodedSamples++
+                            }
+                        }
+                    }
+                }
+                val rms = if (decodedSamples > 0) sqrt(sumSquares / decodedSamples) else 0.0
+                assertTrue("Expected > 30,000 decoded PCM samples from 1s MP3, got $decodedSamples", decodedSamples > 30_000)
+                assertTrue("Expected strong audio waveform energy (RMS > 4000), got $rms", rms > 4000.0)
+            } finally {
+                mpg.hip_decode_exit(str)
+            }
+        } finally {
+            tempMp3.delete()
+        }
+    }
+
+    @Test
+    fun audioToMp3ConverterConvertsRealWavAndRejectsBogusBytes() {
+        val tempDir = kotlin.io.path.createTempDirectory("mp3_conv_unit_").toFile()
+        try {
+            val wavFile = File(tempDir, "sample.wav")
+            val mp3Out = File(tempDir, "sample.mp3")
+            writeSyntheticSineWav(wavFile, durationMs = 600)
+
+            val ok = AudioToMp3Converter.convertFileToMp3(
+                inputFile = wavFile,
+                outputMp3File = mp3Out,
+                title = "Unit WAV Song",
+                bitrateKbps = 192
+            )
+            assertTrue("Expected WAV -> MP3 conversion to succeed", ok)
+            val info = AudioToMp3Converter.inspectMp3File(mp3Out)
+            assertTrue("Converted MP3 must pass Layer III inspection", info.isValid)
+
+            // Reject non-MP3 MP4 bytes
+            val fakeMp4 = File(tempDir, "fake_video.mp4").apply {
+                writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()) + ByteArray(512) { 0x11 })
+            }
+            assertFalse("Bogus MP4 header must never validate as MP3", AudioToMp3Converter.looksLikeValidMp3(fakeMp4))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun writeSyntheticSineWav(dest: File, durationMs: Int, sampleRate: Int = 44100, channels: Int = 2) {
+        val frames = (sampleRate * durationMs) / 1000
+        val dataBytes = frames * channels * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataBytes)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(channels.toShort())
+            putInt(sampleRate)
+            putInt(sampleRate * channels * 2)
+            putShort((channels * 2).toShort())
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }.array()
+        val body = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val s = (sin(2.0 * PI * 440.0 * i / sampleRate) * 16000.0).roundToInt().toShort()
+            repeat(channels) { body.putShort(s) }
+        }
+        FileOutputStream(dest).use { out ->
+            out.write(header)
+            out.write(body.array())
+        }
     }
 }

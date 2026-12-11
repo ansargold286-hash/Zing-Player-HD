@@ -289,6 +289,9 @@ fun YouTubeBrowserScreen(
     onSetAllowWifiDownload: (Boolean) -> Unit = {},
     onSetAllowMobileDataDownload: (Boolean) -> Unit = {},
     onSetMaxConcurrentDownloads: (Int) -> Unit = {},
+    onPlayCompletedDownload: (com.example.ui.CompletedDownloadItem) -> Unit = {},
+    onRemoveCompletedDownload: (String) -> Unit = {},
+    onClearCompletedDownloads: () -> Unit = {},
     onOpenDownloader: () -> Unit = {},
     onOpenTikTok: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
@@ -317,8 +320,14 @@ fun YouTubeBrowserScreen(
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var capturedPlaylistEntries by remember { mutableStateOf<List<YouTubePlaylistEntry>>(emptyList()) }
 
+    var capturedJsonVersion by remember { mutableIntStateOf(0) }
     val capturedPlayerJsonByVideoId = remember {
-        java.util.Collections.synchronizedMap(LinkedHashMap<String, String>())
+        java.util.Collections.synchronizedMap(LinkedHashMap<String, String>()).apply {
+            if (!initialCapturedPlayerJson.isNullOrBlank()) {
+                val vid = VideoDownloadManager.extractYouTubeVideoId(initialPageUrl) ?: "active"
+                put(vid, initialCapturedPlayerJson)
+            }
+        }
     }
     val capturedStreamsByVideoId = remember {
         java.util.Collections.synchronizedMap(LinkedHashMap<String, MutableList<CapturedYouTubeStream>>())
@@ -332,6 +341,7 @@ fun YouTubeBrowserScreen(
             synchronized(capturedPlayerJsonByVideoId) {
                 capturedPlayerJsonByVideoId[vid] = initialCapturedPlayerJson
             }
+            capturedJsonVersion++
         }
     }
 
@@ -399,6 +409,7 @@ fun YouTubeBrowserScreen(
                         }
                     }
                     latestCapturedJson = unquoted
+                    capturedJsonVersion++
                     if (forceRefresh || playerJson.isNullOrBlank()) {
                         if (vid == null || jsonVid == null || jsonVid == vid) {
                             onInspectYouTubeQualities(
@@ -510,6 +521,7 @@ fun YouTubeBrowserScreen(
                     capturedPlayerJsonByVideoId[vid] = json
                 }
                 latestCapturedJson = json
+                capturedJsonVersion++
             }
 
             @JavascriptInterface
@@ -529,18 +541,26 @@ fun YouTubeBrowserScreen(
         uiState.isInspectingYoutubeQualities,
         uiState.youtubeQualitiesInspectError,
         latestCapturedJson,
+        capturedJsonVersion,
         currentUrl
     ) {
         val currentVid = VideoDownloadManager.extractYouTubeVideoId(currentUrl)
         val matchingCaptured = synchronized(capturedPlayerJsonByVideoId) {
-            if (currentVid != null) capturedPlayerJsonByVideoId[currentVid] else latestCapturedJson
+            val byId = if (currentVid != null) capturedPlayerJsonByVideoId[currentVid] else null
+            byId ?: latestCapturedJson?.takeIf { json ->
+                if (currentVid == null) return@takeIf true
+                val jsonVid = Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{6,})"""").find(json)?.groupValues?.getOrNull(1)
+                jsonVid == null || jsonVid == currentVid
+            }
         }
         when {
             uiState.youtubeInspectedQualities.isNotEmpty() -> uiState.youtubeInspectedQualities
             !uiState.isInspectingYoutubeQualities &&
                 uiState.youtubeQualitiesInspectError == null &&
                 !matchingCaptured.isNullOrBlank() ->
-                VideoDownloadManager.parseAvailableYouTubeMp4Qualities(matchingCaptured)
+                VideoDownloadManager.appendMp3OptionToQualities(
+                    VideoDownloadManager.parseAvailableYouTubeMp4Qualities(matchingCaptured)
+                )
             else -> emptyList()
         }
     }
@@ -1259,6 +1279,7 @@ fun YouTubeBrowserScreen(
         ) {
             DownloadsManagerOverlay(
                 activeDownloads = uiState.activeDownloads,
+                completedDownloads = uiState.completedDownloads,
                 preferences = uiState.preferences,
                 showDownloadSettings = uiState.showDownloadSettings,
                 lastDownloadedTitle = uiState.lastDownloadedTitle,
@@ -1277,6 +1298,9 @@ fun YouTubeBrowserScreen(
                 onSetMaxConcurrent = onSetMaxConcurrentDownloads,
                 onPlayLastDownloaded = onPlayLastDownloaded,
                 onOpenLastDownloadedFolder = onOpenLastDownloadedFolder,
+                onPlayCompletedDownload = onPlayCompletedDownload,
+                onRemoveCompletedDownload = onRemoveCompletedDownload,
+                onClearCompletedDownloads = onClearCompletedDownloads,
                 onClose = onCloseDownloads
             )
         }
@@ -1319,8 +1343,10 @@ private fun YouTubeQualityDownloadDialog(
 
     LaunchedEffect(qualities) {
         if (qualities.isNotEmpty() && qualities.none { it.qualityLabel == selectedQuality }) {
-            val preferred = qualities.firstOrNull { it.height == 720 }
-                ?: qualities.lastOrNull { it.height <= 720 }
+            val videoOnly = qualities.filterNot { VideoDownloadManager.isMp3Quality(it.qualityLabel) }
+            val preferred = videoOnly.firstOrNull { it.height == 720 }
+                ?: videoOnly.lastOrNull { it.height <= 720 }
+                ?: videoOnly.lastOrNull()
                 ?: qualities.last()
             selectedQuality = preferred.qualityLabel
         } else if (qualities.isEmpty()) {
@@ -1428,11 +1454,16 @@ private fun YouTubeQualityDownloadDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val defaultSaveLabel = if (VideoDownloadManager.isMp3Quality(selectedQuality)) {
+                    "Music / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}"
+                } else {
+                    "Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}"
+                }
                 Text(
                     text = if (!customDownloadDisplayPath.isNullOrBlank()) {
                         "Saves directly to $customDownloadDisplayPath"
                     } else {
-                        "Saves directly to Movies / ${VideoDownloadManager.YOUTUBE_PUBLIC_FOLDER_NAME}"
+                        "Saves directly to $defaultSaveLabel"
                     },
                     color = CyanAccent,
                     fontSize = 11.sp,
@@ -1441,7 +1472,7 @@ private fun YouTubeQualityDownloadDialog(
             }
 
             Text(
-                text = "Available MP4 Qualities",
+                text = "Available Qualities (MP4 / MP3)",
                 color = TextWhite,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
@@ -1763,7 +1794,7 @@ private fun YouTubePlaylistDownloadDialog(
 ) {
     val context = LocalContext.current
     var selectedQuality by remember { mutableStateOf("720p") }
-    val qualityOptions = remember { listOf("360p", "480p", "720p", "1080p") }
+    val qualityOptions = remember { listOf("360p", "480p", "720p", "1080p", "MP3") }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()

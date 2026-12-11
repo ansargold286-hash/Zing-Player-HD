@@ -211,6 +211,9 @@ fun TikTokBrowserScreen(
     onSetAllowWifiDownload: (Boolean) -> Unit = {},
     onSetAllowMobileDataDownload: (Boolean) -> Unit = {},
     onSetMaxConcurrentDownloads: (Int) -> Unit = {},
+    onPlayCompletedDownload: (com.example.ui.CompletedDownloadItem) -> Unit = {},
+    onRemoveCompletedDownload: (String) -> Unit = {},
+    onClearCompletedDownloads: () -> Unit = {},
     onOpenYouTube: () -> Unit = {},
     onOpenDownloader: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
@@ -871,6 +874,7 @@ fun TikTokBrowserScreen(
         ) {
             DownloadsManagerOverlay(
                 activeDownloads = uiState.activeDownloads,
+                completedDownloads = uiState.completedDownloads,
                 preferences = uiState.preferences,
                 showDownloadSettings = uiState.showDownloadSettings,
                 lastDownloadedTitle = uiState.lastDownloadedTitle,
@@ -889,6 +893,9 @@ fun TikTokBrowserScreen(
                 onSetMaxConcurrent = onSetMaxConcurrentDownloads,
                 onPlayLastDownloaded = onPlayLastDownloaded,
                 onOpenLastDownloadedFolder = onOpenLastDownloadedFolder,
+                onPlayCompletedDownload = onPlayCompletedDownload,
+                onRemoveCompletedDownload = onRemoveCompletedDownload,
+                onClearCompletedDownloads = onClearCompletedDownloads,
                 onClose = onCloseDownloads
             )
         }
@@ -931,7 +938,7 @@ private fun TikTokQualityDownloadDialog(
 ) {
     val context = LocalContext.current
     var selectedQuality by remember { mutableStateOf("720p") }
-    val qualityOptions = remember { listOf("480p", "720p", "1080p") }
+    val qualityOptions = remember { listOf("480p", "720p", "1080p", "MP3") }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -1029,11 +1036,16 @@ private fun TikTokQualityDownloadDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val defaultTikTokDir = if (VideoDownloadManager.isMp3Quality(selectedQuality)) {
+                    "Music / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"
+                } else {
+                    "Movies / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"
+                }
                 Text(
                     text = if (!customDownloadDisplayPath.isNullOrBlank()) {
                         "Saves to $customDownloadDisplayPath"
                     } else {
-                        "Saves to Movies / ${VideoDownloadManager.PUBLIC_FOLDER_NAME}"
+                        "Saves to $defaultTikTokDir"
                     },
                     color = CyanAccent,
                     fontSize = 11.sp,
