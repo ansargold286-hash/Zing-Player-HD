@@ -55,8 +55,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
@@ -68,6 +70,7 @@ import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.ScreenLockRotation
@@ -143,6 +146,8 @@ import com.example.ui.ZingUiState
 import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
+import com.example.ui.components.rememberZingScreenProfile
+import com.example.ui.remote.RemoteControlUiState
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.GoldHdLight
@@ -239,7 +244,9 @@ fun PlayerScreen(
     onSetSystemVolumeFraction: (Float) -> Unit,
     onToggleFavorite: () -> Unit,
     onRetryStream: () -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    onStepVolume: (Int) -> Unit = {},
+    remoteUiState: RemoteControlUiState = RemoteControlUiState()
 ) {
     val currentVideo = uiState.currentVideo
     if (currentVideo == null) {
@@ -258,6 +265,7 @@ fun PlayerScreen(
     }
     KeepScreenAwakeEffect(keepAwake = isActivelyPlaying && !uiState.isAudioOnlyMode)
 
+    val profile = rememberZingScreenProfile()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val configuration = LocalConfiguration.current
@@ -373,6 +381,27 @@ fun PlayerScreen(
         onCycleBrightness()
         activeGestureHud = GestureHudState.Brightness(next)
         hudHideTrigger++
+    }
+
+    val toggleOrientation: () -> Unit = {
+        if (activity != null) {
+            val currentlyLandscape =
+                configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            activity.requestedOrientation = if (currentlyLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+            onShowToast(if (currentlyLandscape) "Portrait Mode" else "Landscape Mode")
+        } else {
+            onShowToast("Rotated screen")
+        }
+    }
+
+    LaunchedEffect(remoteUiState.playerRotateSignalTick) {
+        if (remoteUiState.playerRotateSignalTick > 0) {
+            toggleOrientation()
+        }
     }
 
     val isFavorite = uiState.preferences.favoriteIds.contains(currentVideo.id)
@@ -753,29 +782,18 @@ fun PlayerScreen(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // Circular Quick-Action Row: 1X | Screenshot | Rotate | Rotation Lock | Repeat | >
+                // Circular Quick-Action Row: 1X | Screenshot | Rotate | Rotation Lock | Repeat | Vol- | Vol+ | >
                 ReferenceQuickActionRow(
                     playbackSpeed = uiState.playbackSpeed,
                     isRotationLocked = uiState.isRotationLocked,
                     repeatMode = uiState.repeatMode,
                     isExpanded = uiState.isQuickRowExpanded,
                     brightnessPercent = uiState.brightnessPercent,
+                    volumePercent = uiState.volumePercent,
+                    iconScale = profile.iconScale,
                     onCycleSpeed = onCycleSpeed,
                     onCaptureFrame = onCaptureFrame,
-                    onToggleOrientation = {
-                        if (activity != null) {
-                            val currentlyLandscape =
-                                configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-                            activity.requestedOrientation = if (currentlyLandscape) {
-                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            } else {
-                                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                            }
-                            onShowToast(if (currentlyLandscape) "Portrait Mode" else "Landscape Mode")
-                        } else {
-                            onShowToast("Rotated screen")
-                        }
-                    },
+                    onToggleOrientation = toggleOrientation,
                     onToggleRotationLock = {
                         val lockedNow = onToggleRotationLock()
                         if (activity != null) {
@@ -787,6 +805,18 @@ fun PlayerScreen(
                         }
                     },
                     onCycleRepeat = onCycleRepeatMode,
+                    onVolumeDown = {
+                        val nextPct = (uiState.volumePercent - 10).coerceIn(0, 200)
+                        onStepVolume(-10)
+                        activeGestureHud = GestureHudState.Volume(nextPct)
+                        hudHideTrigger++
+                    },
+                    onVolumeUp = {
+                        val nextPct = (uiState.volumePercent + 10).coerceIn(0, 200)
+                        onStepVolume(10)
+                        activeGestureHud = GestureHudState.Volume(nextPct)
+                        hudHideTrigger++
+                    },
                     onToggleExpand = onToggleQuickRowExpanded,
                     onCycleBrightness = handleCycleBrightness
                 )
@@ -1067,11 +1097,15 @@ private fun ReferenceQuickActionRow(
     repeatMode: Int,
     isExpanded: Boolean,
     brightnessPercent: Int,
+    volumePercent: Int,
+    iconScale: Float,
     onCycleSpeed: () -> Unit,
     onCaptureFrame: () -> Unit,
     onToggleOrientation: () -> Unit,
     onToggleRotationLock: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onVolumeDown: () -> Unit,
+    onVolumeUp: () -> Unit,
     onToggleExpand: () -> Unit,
     onCycleBrightness: () -> Unit
 ) {
@@ -1081,6 +1115,7 @@ private fun ReferenceQuickActionRow(
         "${playbackSpeed}X"
     }
     val repeatActive = repeatMode != Player.REPEAT_MODE_OFF
+    val btnSize = (38f * iconScale).dp
 
     Row(
         modifier = Modifier
@@ -1177,6 +1212,64 @@ private fun ReferenceQuickActionRow(
                 tint = TextWhite,
                 modifier = Modifier.size(20.dp)
             )
+        }
+
+        // 6. Volume Down (-) Circle on Small Video Quick Menu Bar
+        Box(
+            modifier = Modifier
+                .size(btnSize)
+                .clip(CircleShape)
+                .background(CircleOverlayBg)
+                .clickable(onClick = onVolumeDown)
+                .testTag("quick_volume_down"),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeDown,
+                    contentDescription = stringResource(R.string.cd_volume_down),
+                    tint = if (volumePercent == 0) TextSlate else TextWhite,
+                    modifier = Modifier.size(15.dp)
+                )
+                Icon(
+                    imageVector = Icons.Filled.Remove,
+                    contentDescription = null,
+                    tint = CyanAccent,
+                    modifier = Modifier.size(11.dp)
+                )
+            }
+        }
+
+        // 7. Volume Up (+) Circle on Small Video Quick Menu Bar
+        Box(
+            modifier = Modifier
+                .size(btnSize)
+                .clip(CircleShape)
+                .background(CircleOverlayBg)
+                .clickable(onClick = onVolumeUp)
+                .testTag("quick_volume_up"),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = stringResource(R.string.cd_volume_up),
+                    tint = if (volumePercent > 100) GoldHdLight else TextWhite,
+                    modifier = Modifier.size(15.dp)
+                )
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                    tint = CyanAccent,
+                    modifier = Modifier.size(11.dp)
+                )
+            }
         }
 
         // Optional inline extra quick chip revealed only when ">" is tapped

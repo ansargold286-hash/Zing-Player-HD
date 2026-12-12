@@ -146,6 +146,8 @@ import com.example.ui.components.LocalIsScrollBusy
 import com.example.ui.components.ToastPill
 import com.example.ui.components.ZingBottomNavBar
 import com.example.ui.components.ZingLogoMark
+import com.example.ui.components.rememberZingScreenProfile
+import com.example.ui.remote.RemoteControlUiState
 import com.example.ui.theme.BannerBlue
 import com.example.ui.theme.BannerNavy
 import com.example.ui.theme.BannerViolet
@@ -193,7 +195,7 @@ fun HomeScreen(
     onOpenTvChannelSchedule: () -> Unit = {},
     onCloseTvChannelSchedule: () -> Unit = {},
     onImportGalleryVideoForSchedule: (Uri, (VideoItem) -> Unit) -> Unit = { _, _ -> },
-    onScheduleCustomZingTvVideo: (VideoItem, Long) -> ZingTvScheduledSlot? = { _, _ -> null },
+    onScheduleCustomZingTvVideo: (VideoItem, Long, Boolean) -> ZingTvScheduledSlot? = { _, _, _ -> null },
     onRemoveScheduledZingTvSlot: (String) -> Unit = {},
     zingTvNowEpochMsProvider: () -> Long = { System.currentTimeMillis() },
     zingTvTimeZone: TimeZone = TimeZone.getDefault(),
@@ -254,9 +256,11 @@ fun HomeScreen(
     onRecoverSingleDeleted: (String) -> Unit = {},
     onRecoverAllDeleted: () -> Unit = {},
     onPermanentlyRemoveSingleDeleted: (String) -> Unit = {},
-    onClearAllDeleted: () -> Unit = {}
+    onClearAllDeleted: () -> Unit = {},
+    remoteUiState: RemoteControlUiState = RemoteControlUiState()
 ) {
     val context = LocalContext.current
+    val screenProfile = rememberZingScreenProfile()
 
     val deleteSenderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -351,6 +355,31 @@ fun HomeScreen(
     val settingsListState = rememberLazyListState()
     val deletedListState = rememberLazyListState()
 
+    LaunchedEffect(
+        remoteUiState.isRemoteModeActive,
+        remoteUiState.isFocusInPageContent,
+        remoteUiState.pageFocusIndex,
+        uiState.activeBottomTab
+    ) {
+        if (remoteUiState.isRemoteModeActive && remoteUiState.isFocusInPageContent) {
+            when (uiState.activeBottomTab) {
+                BottomNavTab.HOME -> {
+                    val target = (remoteUiState.pageFocusIndex + 1).coerceAtLeast(0)
+                    runCatching { homeListState.animateScrollToItem(target.coerceAtMost(5)) }
+                }
+                BottomNavTab.VIDEOS -> {
+                    runCatching { videosListState.animateScrollToItem(remoteUiState.pageFocusIndex.coerceAtLeast(0)) }
+                }
+                BottomNavTab.FOLDERS -> {
+                    if (uiState.selectedFolderName == null) {
+                        runCatching { foldersListState.animateScrollToItem(remoteUiState.pageFocusIndex.coerceAtLeast(0)) }
+                    }
+                }
+                BottomNavTab.SHORTS -> Unit
+            }
+        }
+    }
+
     val backgroundBrush = remember {
         Brush.verticalGradient(
             colors = listOf(MidnightTop, Color(0xFF0D0B1E), ObsidianBase)
@@ -420,27 +449,27 @@ fun HomeScreen(
                         .fillMaxWidth(),
                     contentAlignment = Alignment.TopCenter
                 ) {
-                    val containerWidth = maxWidth.coerceAtMost(900.dp)
+                    val containerWidth = maxWidth.coerceAtMost(screenProfile.maxContentWidth)
                     val sliderCardWidth = if (maxWidth >= 600.dp) {
-                        (containerWidth * 0.56f).coerceIn(340.dp, 420.dp)
+                        (containerWidth * 0.44f).coerceIn(320.dp, 420.dp)
                     } else {
                         (containerWidth * 0.93f).coerceAtLeast(240.dp)
                     }
-                    val sliderThumbHeight = (sliderCardWidth * 9f / 16f).coerceIn(200.dp, 220.dp)
+                    val sliderThumbHeight = (sliderCardWidth * 9f / 16f).coerceIn(190.dp, 220.dp)
 
                     val feedCardWidth = if (maxWidth >= 600.dp) {
-                        (containerWidth * 0.72f).coerceIn(420.dp, 560.dp)
+                        (containerWidth * 0.68f).coerceIn(420.dp, 600.dp)
                     } else {
                         (containerWidth - 28.dp).coerceAtLeast(240.dp)
                     }
                     val feedThumbHeight = if (maxWidth >= 600.dp) {
-                        (feedCardWidth * 9f / 16f).coerceIn(220.dp, 280.dp)
+                        (feedCardWidth * 9f / 16f).coerceIn(220.dp, 300.dp)
                     } else {
                         (feedCardWidth * 9f / 16f).coerceIn(200.dp, 220.dp)
                     }
 
                     val contentWidthMod = Modifier
-                        .widthIn(max = 900.dp)
+                        .widthIn(max = screenProfile.maxContentWidth)
                         .fillMaxSize()
 
                     val handleCardTap: (VideoItem) -> Unit = { video ->
@@ -488,6 +517,7 @@ fun HomeScreen(
                                     feedThumbHeight = feedThumbHeight,
                                     isScanning = uiState.isScanningDeviceMedia,
                                     isSearching = isSearching,
+                                    remoteUiState = remoteUiState,
                                     onOpenZingTv = onOpenZingTv,
                                     onOpenCategory = onOpenHomeCategory,
                                     onCloseCategory = onCloseHomeCategory,
@@ -506,6 +536,11 @@ fun HomeScreen(
                                 feedThumbHeight = feedThumbHeight,
                                 isScanning = uiState.isScanningDeviceMedia,
                                 isSearching = isSearching,
+                                remoteFocusedIndex = if (remoteUiState.isRemoteModeActive && remoteUiState.isFocusInPageContent) {
+                                    remoteUiState.pageFocusIndex
+                                } else {
+                                    -1
+                                },
                                 onOpenVideo = handleCardTap,
                                 onLongClickVideo = { video -> onToggleVideoSelection(video.id) },
                                 modifier = contentWidthMod
@@ -521,6 +556,11 @@ fun HomeScreen(
                                 feedThumbHeight = feedThumbHeight,
                                 isScanning = uiState.isScanningDeviceMedia,
                                 isSearching = isSearching,
+                                remoteFocusedIndex = if (remoteUiState.isRemoteModeActive && remoteUiState.isFocusInPageContent) {
+                                    remoteUiState.pageFocusIndex
+                                } else {
+                                    -1
+                                },
                                 onOpenFolder = onOpenFolder,
                                 onCloseFolder = onCloseFolder,
                                 onOpenVideo = handleCardTap,
@@ -640,7 +680,8 @@ fun HomeScreen(
                 onClose = onCloseTvChannelSchedule,
                 onImportGalleryUri = onImportGalleryVideoForSchedule,
                 onScheduleVideo = onScheduleCustomZingTvVideo,
-                onRemoveScheduledSlot = onRemoveScheduledZingTvSlot
+                onRemoveScheduledSlot = onRemoveScheduledZingTvSlot,
+                remoteUiState = remoteUiState
             )
         }
 
@@ -712,6 +753,7 @@ fun HomeScreen(
         if (uiState.showDeleteSelectedDialog) {
             HomeDeleteConfirmDialog(
                 count = uiState.selectedVideoIds.size,
+                remoteFocusIndex = if (remoteUiState.isRemoteModeActive) remoteUiState.popupFocusIndex else -1,
                 onConfirm = onConfirmDeleteSelected,
                 onCancel = onCancelDeleteSelected
             )
@@ -723,6 +765,7 @@ fun HomeScreen(
             ResumePlaybackDialog(
                 video = resumeVideo,
                 positionSec = uiState.resumePromptPositionSec,
+                remoteFocusIndex = if (remoteUiState.isRemoteModeActive) remoteUiState.popupFocusIndex else -1,
                 onConfirmResume = onConfirmResumePlayback,
                 onCancelStartOver = onCancelResumePlayback,
                 onDismiss = onDismissResumePrompt
@@ -1438,6 +1481,7 @@ private fun HomeTabContent(
     feedThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
+    remoteUiState: RemoteControlUiState = RemoteControlUiState(),
     onOpenZingTv: () -> Unit,
     onOpenCategory: (HomeVideoCategory) -> Unit,
     onCloseCategory: () -> Unit,
@@ -1544,11 +1588,15 @@ private fun HomeTabContent(
             }
 
             item(key = "home_zing_tv_box", contentType = "zing_tv_box") {
+                val isZingTvFocused = remoteUiState.isRemoteModeActive &&
+                    remoteUiState.isFocusInPageContent &&
+                    remoteUiState.pageFocusIndex == 0
                 Box(modifier = Modifier.padding(horizontal = 14.dp)) {
                     ZingTvEntryBox(
                         snapshot = zingTvSnapshot,
                         tvShowsCount = tvLibraryCount,
                         moviesCount = movieLibraryCount,
+                        isRemoteFocused = isZingTvFocused,
                         onClick = onOpenZingTv
                     )
                 }
@@ -1730,6 +1778,7 @@ private fun VideosTabContent(
     feedThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
+    remoteFocusedIndex: Int = -1,
     onOpenVideo: (VideoItem) -> Unit,
     onLongClickVideo: (VideoItem) -> Unit,
     modifier: Modifier = Modifier
@@ -1760,10 +1809,12 @@ private fun VideosTabContent(
             }
         } else {
             items(
-                items = videos,
-                key = { "videos_feed_${it.id}" },
+                items = videos.indices.toList(),
+                key = { idx -> "videos_feed_${videos[idx].id}" },
                 contentType = { "large_feed_card" }
-            ) { video ->
+            ) { idx ->
+                val video = videos[idx]
+                val isFocused = idx == remoteFocusedIndex
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
@@ -1772,7 +1823,15 @@ private fun VideosTabContent(
                         video = video,
                         thumbHeight = feedThumbHeight,
                         onPlay = { onOpenVideo(video) },
-                        modifier = Modifier.width(feedCardWidth),
+                        modifier = Modifier
+                            .width(feedCardWidth)
+                            .then(
+                                if (isFocused) {
+                                    Modifier.border(2.5.dp, CyanAccent, RoundedCornerShape(16.dp))
+                                } else {
+                                    Modifier
+                                }
+                            ),
                         cardTestTag = "video_card_${video.id}",
                         isSelected = video.id in selectedVideoIds,
                         onLongClick = { onLongClickVideo(video) }
@@ -1793,6 +1852,7 @@ private fun FoldersTabContent(
     feedThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
+    remoteFocusedIndex: Int = -1,
     onOpenFolder: (String) -> Unit,
     onCloseFolder: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
@@ -1806,6 +1866,11 @@ private fun FoldersTabContent(
     if (activeFolder != null) {
         val folderVideosState = rememberLazyListState()
         val parentBusy = LocalIsScrollBusy.current
+        LaunchedEffect(remoteFocusedIndex, activeFolder.videos.size) {
+            if (remoteFocusedIndex in activeFolder.videos.indices) {
+                runCatching { folderVideosState.animateScrollToItem(remoteFocusedIndex) }
+            }
+        }
         CompositionLocalProvider(
             LocalIsScrollBusy provides { parentBusy() || folderVideosState.isScrollInProgress }
         ) {
@@ -1848,10 +1913,12 @@ private fun FoldersTabContent(
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
                     items(
-                        items = activeFolder.videos,
-                        key = { "folder_detail_${activeFolder.name}_${it.id}" },
+                        items = activeFolder.videos.indices.toList(),
+                        key = { idx -> "folder_detail_${activeFolder.name}_${activeFolder.videos[idx].id}" },
                         contentType = { "large_feed_card" }
-                    ) { video ->
+                    ) { idx ->
+                        val video = activeFolder.videos[idx]
+                        val isFocused = idx == remoteFocusedIndex
                         Box(
                             modifier = Modifier.fillMaxWidth(),
                             contentAlignment = Alignment.Center
@@ -1860,7 +1927,15 @@ private fun FoldersTabContent(
                                 video = video,
                                 thumbHeight = feedThumbHeight,
                                 onPlay = { onOpenVideo(video) },
-                                modifier = Modifier.width(feedCardWidth),
+                                modifier = Modifier
+                                    .width(feedCardWidth)
+                                    .then(
+                                        if (isFocused) {
+                                            Modifier.border(2.5.dp, CyanAccent, RoundedCornerShape(16.dp))
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
                                 cardTestTag = "video_card_${video.id}",
                                 isSelected = video.id in selectedVideoIds,
                                 onLongClick = { onLongClickVideo(video) }
@@ -1898,12 +1973,14 @@ private fun FoldersTabContent(
                 }
             } else {
                 items(
-                    items = folderGroups,
-                    key = { "folder_item_${it.name}" },
+                    items = folderGroups.indices.toList(),
+                    key = { idx -> "folder_item_${folderGroups[idx].name}" },
                     contentType = { "folder_card" }
-                ) { group ->
+                ) { idx ->
+                    val group = folderGroups[idx]
                     FolderItemCard(
                         group = group,
+                        isRemoteFocused = idx == remoteFocusedIndex,
                         onClick = { onOpenFolder(group.name) }
                     )
                 }
@@ -1915,6 +1992,7 @@ private fun FoldersTabContent(
 @Composable
 private fun FolderItemCard(
     group: FolderGroup,
+    isRemoteFocused: Boolean = false,
     onClick: () -> Unit
 ) {
     val countLabel = if (group.videos.size == 1) "1 video" else "${group.videos.size} videos"
@@ -1923,8 +2001,12 @@ private fun FolderItemCard(
             .fillMaxWidth()
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(14.dp))
-            .background(CardSlate)
-            .border(1.dp, SubtleStroke, RoundedCornerShape(14.dp))
+            .background(if (isRemoteFocused) Color(0xFF1F2A56) else CardSlate)
+            .border(
+                width = if (isRemoteFocused) 2.dp else 1.dp,
+                color = if (isRemoteFocused) CyanAccent else SubtleStroke,
+                shape = RoundedCornerShape(14.dp)
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 14.dp)
             .testTag("folder_card_${group.name}"),
@@ -2046,6 +2128,7 @@ private fun ZingTvEntryBox(
     snapshot: ZingTvBroadcastSnapshot?,
     tvShowsCount: Int,
     moviesCount: Int,
+    isRemoteFocused: Boolean = false,
     onClick: () -> Unit
 ) {
     val badgeLabel = when (snapshot) {
@@ -2082,7 +2165,11 @@ private fun ZingTvEntryBox(
                     )
                 )
             )
-            .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .border(
+                width = if (isRemoteFocused) 2.5.dp else 1.dp,
+                color = if (isRemoteFocused) CyanAccent else CyanAccent.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(16.dp)
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag("home_zing_tv_box"),
@@ -2873,6 +2960,7 @@ private fun DeletedVideosOverlay(
 @Composable
 private fun HomeDeleteConfirmDialog(
     count: Int,
+    remoteFocusIndex: Int = -1,
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -2937,7 +3025,11 @@ private fun HomeDeleteConfirmDialog(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(CardDark)
-                        .border(1.dp, SubtleStroke, RoundedCornerShape(10.dp))
+                        .border(
+                            width = if (remoteFocusIndex == 1) 2.dp else 1.dp,
+                            color = if (remoteFocusIndex == 1) CyanAccent else SubtleStroke,
+                            shape = RoundedCornerShape(10.dp)
+                        )
                         .clickable(onClick = onCancel)
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                         .testTag("home_delete_cancel_button"),
@@ -2956,6 +3048,13 @@ private fun HomeDeleteConfirmDialog(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                        .then(
+                            if (remoteFocusIndex == 0) {
+                                Modifier.border(2.dp, CyanAccent, RoundedCornerShape(10.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clickable(onClick = onConfirm)
                         .padding(horizontal = 20.dp, vertical = 9.dp)
                         .testTag("home_delete_ok_button"),
@@ -3328,6 +3427,7 @@ private fun VideoDownloaderDialog(
 private fun ResumePlaybackDialog(
     video: VideoItem,
     positionSec: Long,
+    remoteFocusIndex: Int = -1,
     onConfirmResume: () -> Unit,
     onCancelStartOver: () -> Unit,
     onDismiss: () -> Unit
@@ -3374,7 +3474,11 @@ private fun ResumePlaybackDialog(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(CardDark)
-                        .border(1.dp, SubtleStroke, RoundedCornerShape(10.dp))
+                        .border(
+                            width = if (remoteFocusIndex == 1) 2.dp else 1.dp,
+                            color = if (remoteFocusIndex == 1) CyanAccent else SubtleStroke,
+                            shape = RoundedCornerShape(10.dp)
+                        )
                         .clickable(onClick = onCancelStartOver)
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                         .testTag("resume_cancel_button"),
@@ -3388,6 +3492,13 @@ private fun ResumePlaybackDialog(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(Brush.horizontalGradient(listOf(IndigoDeep, IndigoCore)))
+                        .then(
+                            if (remoteFocusIndex == 0) {
+                                Modifier.border(2.dp, CyanAccent, RoundedCornerShape(10.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clickable(onClick = onConfirmResume)
                         .padding(horizontal = 20.dp, vertical = 9.dp)
                         .testTag("resume_ok_button"),

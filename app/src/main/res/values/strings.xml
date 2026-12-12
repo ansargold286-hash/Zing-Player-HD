@@ -54,4 +54,12 @@
     <string name="zing_tv_rotate_to_portrait">Rotate to 9:16 portrait</string>
     <string name="zing_short_watermark_desc">Zing Short channel logo watermark</string>
     <string name="tv_channel_schedule_title">TV Channel Schedule</string>
+    <string name="cd_volume_up">Increase volume</string>
+    <string name="cd_volume_down">Decrease volume</string>
+    <string name="zing_tv_fullscreen_toggle">Toggle full-screen TV view</string>
+    <string name="remote_mode_on">Remote Control Mode ON • Touch locked (000 to exit)</string>
+    <string name="remote_mode_off">Touch Mode Restored</string>
+    <string name="tv_schedule_promo_toggle_label">Show Promo &amp; Countdown</string>
+    <string name="tv_schedule_promo_toggle_desc">Display corner preview clips, title badge &amp; live countdown on Zing TV until broadcast begins</string>
+    <string name="zing_tv_promo_coming_up">COMING UP</string>
 </resources>

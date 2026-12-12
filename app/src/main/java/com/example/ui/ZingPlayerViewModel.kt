@@ -60,11 +60,16 @@ import com.example.model.ProceduralScene
 import com.example.model.SelectionClipboardMode
 import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
+import android.content.Intent
+import androidx.media3.exoplayer.DefaultLoadControl
 import com.example.model.ZingTvActiveWindow
 import com.example.model.ZingTvBroadcastSnapshot
+import com.example.model.ZingTvGuideEntry
 import com.example.model.ZingTvLibrary
+import com.example.model.ZingTvPromoOverlayState
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
+import com.example.ui.remote.RemoteControlController
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
 import com.example.model.nextNonRepeatingShortIndex
@@ -223,6 +228,9 @@ data class ZingUiState(
     val zingTvLibrary: ZingTvLibrary = ZingTvLibrary(emptyList(), emptyList()),
     val zingTvSnapshot: ZingTvBroadcastSnapshot? = null,
     val zingTvActiveWindow: ZingTvActiveWindow? = null,
+    val zingTvGuideEntries: List<ZingTvGuideEntry> = emptyList(),
+    val zingTvPromoOverlay: ZingTvPromoOverlayState? = null,
+    val zingTvPrebufferedSlotId: String? = null,
     val showTvChannelScheduleDialog: Boolean = false
 )
 
@@ -248,6 +256,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     .build()
             }
         }
+    ).setLoadControl(
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                2_000,
+                30_000,
+                250,
+                500
+            )
+            .build()
     ).build().apply {
         setSeekParameters(SeekParameters.CLOSEST_SYNC)
         setAudioAttributes(
@@ -264,6 +281,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _playbackProgress = MutableStateFlow(PlaybackProgress())
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
+    val remoteController: RemoteControlController = RemoteControlController()
 
     private val downloadController = DownloadQueueController.getInstance(appContext)
     private var downloadControllerJob: Job? = null
@@ -313,6 +332,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var zingTvLoadedVideoId: String? = null
     private var zingTvWasInBreak: Boolean = false
     private var lastHomeTvSummaryTickMs: Long = 0L
+    private var zingTvPrebufferJob: Job? = null
+    private var zingTvLastPrebufferedKey: String? = null
+    private var zingTvBufferingStallMs: Long = 0L
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -382,16 +404,19 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val isTv = _uiState.value.isZingTvActive
             _uiState.update {
                 it.copy(
                     isBuffering = false,
                     isPreviewFallbackMode = true,
-                    isPlaying = false,
-                    isPlayWhenReady = false,
+                    isPlaying = isTv,
+                    isPlayWhenReady = isTv,
                     playbackErrorMessage = error.localizedMessage ?: "Unable to play video"
                 )
             }
-            showToast("Unable to decode video format")
+            if (!isTv) {
+                showToast("Unable to decode video format")
+            }
         }
     }
 
@@ -432,6 +457,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 val updatedTvWin = if (schedulesChanged || firstLoad) {
                     ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLibNow, prefs.zingTvScheduledSlots, zingTvTimeZone)
                 } else null
+                val updatedTvGuide = if (schedulesChanged || firstLoad) {
+                    ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLibNow, prefs.zingTvScheduledSlots, zingTvTimeZone)
+                } else null
+                val updatedTvPromo = if (schedulesChanged || firstLoad) {
+                    ZingTvScheduler.resolveActivePromoOverlay(nowMs, prefs.zingTvScheduledSlots)
+                } else null
                 _uiState.update { state ->
                     if (firstLoad) {
                         appliedInitialPrefs = true
@@ -451,14 +482,18 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             shortsAutoScroll = prefs.shortsAutoScroll,
                             shouldAutoRestoreShortsOnLaunch = prefs.lastActiveRouteIsShorts,
                             zingTvSnapshot = updatedTvSnap ?: state.zingTvSnapshot,
-                            zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow
+                            zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow,
+                            zingTvGuideEntries = updatedTvGuide ?: state.zingTvGuideEntries,
+                            zingTvPromoOverlay = updatedTvPromo
                         )
                     } else {
                         state.copy(
                             preferences = prefs,
                             prefsLoaded = true,
                             zingTvSnapshot = updatedTvSnap ?: state.zingTvSnapshot,
-                            zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow
+                            zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow,
+                            zingTvGuideEntries = updatedTvGuide ?: state.zingTvGuideEntries,
+                            zingTvPromoOverlay = if (schedulesChanged) updatedTvPromo else state.zingTvPromoOverlay
                         )
                     }
                 }
@@ -684,6 +719,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val zingTvSnap = ZingTvScheduler.resolveAt(nowMs, zingTvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
         val zingTvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, zingTvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
+        val zingTvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, zingTvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update {
             it.copy(
                 videos = split.active,
@@ -699,7 +735,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 cacheInitialized = true,
                 zingTvLibrary = zingTvLib,
                 zingTvSnapshot = zingTvSnap,
-                zingTvActiveWindow = zingTvWin
+                zingTvActiveWindow = zingTvWin,
+                zingTvGuideEntries = zingTvGuide
             )
         }
         reconcileActiveShortsAfterLibraryChange()
@@ -889,7 +926,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val nowMs = zingTvTimeProvider()
             val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
             val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
-            listOf(split, projections, filteredDeleted, tvLib, tvSnap, tvWin)
+            val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
+            listOf(split, projections, filteredDeleted, tvLib, tvSnap, tvWin, tvGuide)
         }
         val split = result[0] as ActiveDeletedSplit
         val computed = result[1] as VideoProjections
@@ -898,6 +936,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val tvLib = result[3] as ZingTvLibrary
         val tvSnap = result[4] as ZingTvBroadcastSnapshot
         val tvWin = result[5] as ZingTvActiveWindow?
+        @Suppress("UNCHECKED_CAST")
+        val tvGuide = result[6] as List<ZingTvGuideEntry>
 
         _uiState.update { state ->
             val updatedCurrent = state.currentVideo?.let { cur ->
@@ -929,7 +969,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     cacheInitialized = cacheReady,
                     zingTvLibrary = tvLib,
                     zingTvSnapshot = tvSnap,
-                    zingTvActiveWindow = tvWin
+                    zingTvActiveWindow = tvWin,
+                    zingTvGuideEntries = tvGuide
                 )
             } else {
                 state.copy(
@@ -944,7 +985,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     cacheInitialized = cacheReady,
                     zingTvLibrary = tvLib,
                     zingTvSnapshot = tvSnap,
-                    zingTvActiveWindow = tvWin
+                    zingTvActiveWindow = tvWin,
+                    zingTvGuideEntries = tvGuide
                 )
             }
         }
@@ -1244,8 +1286,29 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             customSchedules = customSlots,
                             timeZone = zingTvTimeZone
                         )
-                        if (homeSnap != state.zingTvSnapshot || homeWin != state.zingTvActiveWindow) {
-                            _uiState.update { it.copy(zingTvSnapshot = homeSnap, zingTvActiveWindow = homeWin) }
+                        val homeGuide = ZingTvScheduler.buildNineItemScheduleBar(
+                            nowEpochMs = nowMs,
+                            library = state.zingTvLibrary,
+                            customSchedules = customSlots,
+                            timeZone = zingTvTimeZone
+                        )
+                        val homePromo = ZingTvScheduler.resolveActivePromoOverlay(
+                            nowEpochMs = nowMs,
+                            customSchedules = customSlots
+                        )
+                        if (homeSnap != state.zingTvSnapshot ||
+                            homeWin != state.zingTvActiveWindow ||
+                            homeGuide != state.zingTvGuideEntries ||
+                            homePromo != state.zingTvPromoOverlay
+                        ) {
+                            _uiState.update {
+                                it.copy(
+                                    zingTvSnapshot = homeSnap,
+                                    zingTvActiveWindow = homeWin,
+                                    zingTvGuideEntries = homeGuide,
+                                    zingTvPromoOverlay = homePromo
+                                )
+                            }
                         }
                     }
                 }
@@ -1376,13 +1439,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val customSlots = state.preferences.zingTvScheduledSlots
         val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
         _uiState.update {
             it.copy(
                 showSettingsDialog = false,
                 showTvChannelScheduleDialog = true,
                 zingTvLibrary = library,
                 zingTvSnapshot = snap,
-                zingTvActiveWindow = win
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide
             )
         }
     }
@@ -1397,7 +1462,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun scheduleCustomZingTvVideo(
         video: VideoItem,
-        requestedStartEpochMs: Long
+        requestedStartEpochMs: Long,
+        showPromoAndCountdown: Boolean = false
     ): ZingTvScheduledSlot? {
         val state = _uiState.value
         val library = if (state.zingTvLibrary.tvShows.isNotEmpty() || state.zingTvLibrary.movies.isNotEmpty()) {
@@ -1424,32 +1490,38 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             contentType = contentType,
             requestedStartEpochMs = requestedStartEpochMs,
             alignedStartEpochMs = alignedStartMs,
-            totalBroadcastDurationMs = slotDurMs
+            totalBroadcastDurationMs = slotDurMs,
+            showPromoAndCountdown = showPromoAndCountdown
         )
         val updatedSlots = (existing + slot).sortedBy { it.alignedStartEpochMs }
         val updatedPrefs = state.preferences.copy(zingTvScheduledSlots = updatedSlots)
         val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedSlots, zingTvTimeZone)
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedSlots, zingTvTimeZone)
+        val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, updatedSlots)
         _uiState.update {
             it.copy(
                 preferences = updatedPrefs,
                 zingTvLibrary = library,
                 zingTvSnapshot = snap,
-                zingTvActiveWindow = win
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide,
+                zingTvPromoOverlay = promo
             )
         }
         viewModelScope.launch {
             prefsRepo.saveZingTvScheduledSlots(updatedSlots)
         }
+        prebufferUpcomingCustomSlotIfDue(nowMs, updatedSlots)
         if (state.isZingTvActive) {
             syncZingTvScheduleNow()
         }
-        val fmt = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).apply {
+        val fmt = SimpleDateFormat("MMM d, h:mm:ss a", Locale.getDefault()).apply {
             timeZone = zingTvTimeZone
         }
         val timeText = fmt.format(Date(alignedStartMs))
-        val msg = if (alignedStartMs > requestedStartEpochMs + 60_000L) {
-            "Scheduled ${video.title} for $timeText (aligned after active broadcast)"
+        val msg = if (alignedStartMs > requestedStartEpochMs + 1_000L) {
+            "Scheduled ${video.title} for $timeText (aligned after busy slot)"
         } else {
             "Scheduled ${video.title} on Zing TV for $timeText"
         }
@@ -1470,15 +1542,24 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val library = state.zingTvLibrary
         val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedSlots, zingTvTimeZone)
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedSlots, zingTvTimeZone)
+        val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, updatedSlots)
         _uiState.update {
             it.copy(
                 preferences = updatedPrefs,
                 zingTvSnapshot = snap,
-                zingTvActiveWindow = win
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide,
+                zingTvPromoOverlay = promo,
+                zingTvPrebufferedSlotId = if (it.zingTvPrebufferedSlotId == slotId) null else it.zingTvPrebufferedSlotId
             )
+        }
+        if (zingTvLastPrebufferedKey == slotId) {
+            zingTvLastPrebufferedKey = null
         }
         viewModelScope.launch {
             prefsRepo.saveZingTvScheduledSlots(updatedSlots)
+            cleanupUnusedScheduledCacheFile(target.video.mediaUrl, updatedSlots)
         }
         if (state.isZingTvActive) {
             syncZingTvScheduleNow()
@@ -1486,16 +1567,28 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         showToast("Removed scheduled broadcast")
     }
 
+    private fun cleanupUnusedScheduledCacheFile(mediaUrl: String, remainingSlots: List<ZingTvScheduledSlot>) {
+        if (remainingSlots.any { it.video.mediaUrl == mediaUrl }) return
+        val cacheDir = File(appContext.filesDir, "zing_tv_scheduled_media")
+        val parsed = runCatching { Uri.parse(mediaUrl) }.getOrNull() ?: return
+        if (parsed.scheme != "file") return
+        val file = parsed.path?.let { File(it) } ?: return
+        if (file.parentFile?.absolutePath == cacheDir.absolutePath && file.exists()) {
+            runCatching { file.delete() }
+        }
+    }
+
     fun importPickedGalleryVideoForSchedule(uri: Uri, onImported: (VideoItem) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+            val persistedPermissionOk = runCatching {
                 appContext.contentResolver.takePersistableUriPermission(
                     uri,
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            }
+                appContext.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+            }.getOrDefault(false)
+
             var displayName: String? = null
-            var sizeBytes = 0L
             runCatching {
                 appContext.contentResolver.query(
                     uri,
@@ -1506,18 +1599,38 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 )?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                         if (nameIdx >= 0) displayName = cursor.getString(nameIdx)
-                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
                     }
                 }
             }
+
+            val effectiveUri: Uri = if (persistedPermissionOk || uri.scheme == "file") {
+                uri
+            } else {
+                // Photo Picker or temporary provider URIs can lose access across restart or delayed air times;
+                // persist a clean local broadcast copy inside app storage so playback never breaks.
+                val cacheDir = File(appContext.filesDir, "zing_tv_scheduled_media").apply { mkdirs() }
+                val ext = displayName?.substringAfterLast('.', "")
+                    ?.takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
+                    ?: "mp4"
+                val destFile = File(cacheDir, "sched_${uri.toString().hashCode().toUInt()}.$ext")
+                val copied = runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    }
+                    destFile.exists() && destFile.length() > 0L
+                }.getOrDefault(false)
+                if (copied) Uri.fromFile(destFile) else uri
+            }
+
             var durationMs = 0L
             var width = 0
             var height = 0
             val retriever = MediaMetadataRetriever()
             runCatching {
-                retriever.setDataSource(appContext, uri)
+                retriever.setDataSource(appContext, effectiveUri)
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
@@ -1528,7 +1641,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val titleClean = (displayName ?: uri.lastPathSegment ?: "Gallery Video")
                 .substringBeforeLast('.')
                 .ifBlank { "Gallery Video" }
-            val uriStr = uri.toString()
+            val uriStr = effectiveUri.toString()
             val durText = if (durSec > 0L) formatDurationClock(durSec) else "--:--"
             val item = VideoItem(
                 id = "gallery_${uriStr.hashCode().toUInt()}",
@@ -1539,7 +1652,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 durationText = durText,
                 aspectHintPortrait = height > width && width > 0,
                 mediaUrl = uriStr,
-                thumbnail = ThumbnailSource.LocalVideoUri(uri),
+                thumbnail = ThumbnailSource.LocalVideoUri(effectiveUri),
                 fallbackCaption = titleClean,
                 isDeviceVideo = true,
                 hasKnownDuration = durSec > 0L
@@ -2320,6 +2433,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
+        val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
             state.copy(
                 preferences = prefs,
@@ -2336,7 +2450,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 },
                 zingTvLibrary = tvLib,
                 zingTvSnapshot = tvSnap,
-                zingTvActiveWindow = tvWin
+                zingTvActiveWindow = tvWin,
+                zingTvGuideEntries = tvGuide
             )
         }
         if (_uiState.value.isZingTvActive) {
@@ -2354,6 +2469,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
+        val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
             state.copy(
                 preferences = prefs,
@@ -2370,7 +2486,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 },
                 zingTvLibrary = tvLib,
                 zingTvSnapshot = tvSnap,
-                zingTvActiveWindow = tvWin
+                zingTvActiveWindow = tvWin,
+                zingTvGuideEntries = tvGuide
             )
         }
         if (_uiState.value.isZingTvActive) {
@@ -2394,6 +2511,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
+        val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
             state.copy(
                 preferences = prefs,
@@ -2410,7 +2528,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 },
                 zingTvLibrary = tvLib,
                 zingTvSnapshot = tvSnap,
-                zingTvActiveWindow = tvWin
+                zingTvActiveWindow = tvWin,
+                zingTvGuideEntries = tvGuide
             )
         }
         if (_uiState.value.isZingTvActive) {
@@ -2901,6 +3020,20 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         loadShortInPlayer(target, startPositionMs = 0L)
     }
 
+    fun stepShortPage(delta: Int) {
+        val state = _uiState.value
+        if (!state.isShortsActive || state.shortVideos.isEmpty()) return
+        val nextIdx = (state.shortsCurrentIndex + delta).coerceIn(0, state.shortVideos.lastIndex)
+        if (nextIdx == state.shortsCurrentIndex) return
+        _uiState.update {
+            it.copy(
+                shortsTargetPage = nextIdx,
+                shortsScrollTrigger = it.shortsScrollTrigger + 1
+            )
+        }
+        selectShortPage(nextIdx)
+    }
+
     fun handleShortVideoEnded() {
         val state = _uiState.value
         if (!state.isShortsActive) return
@@ -3139,9 +3272,64 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
-        _uiState.update { it.copy(zingTvLibrary = library, zingTvSnapshot = snap, zingTvActiveWindow = win) }
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
+        val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, customSlots)
+        _uiState.update {
+            it.copy(
+                zingTvLibrary = library,
+                zingTvSnapshot = snap,
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide,
+                zingTvPromoOverlay = promo
+            )
+        }
+        prebufferUpcomingCustomSlotIfDue(nowMs, customSlots)
         if (state.isZingTvActive) {
             syncZingTvScheduleNow()
+        }
+    }
+
+    private fun prebufferUpcomingCustomSlotIfDue(
+        nowMs: Long,
+        customSlots: List<ZingTvScheduledSlot>
+    ) {
+        val nextDue = customSlots
+            .filter { it.alignedStartEpochMs > nowMs && (it.alignedStartEpochMs - nowMs) <= 25_000L }
+            .minByOrNull { it.alignedStartEpochMs }
+            ?: return
+        if (zingTvLastPrebufferedKey == nextDue.id) return
+        zingTvLastPrebufferedKey = nextDue.id
+        _uiState.update { it.copy(zingTvPrebufferedSlotId = nextDue.id) }
+
+        zingTvPrebufferJob?.cancel()
+        zingTvPrebufferJob = viewModelScope.launch(Dispatchers.IO) {
+            val targetUri = runCatching { Uri.parse(nextDue.video.mediaUrl) }.getOrNull() ?: return@launch
+            runCatching {
+                if (targetUri.scheme == "file") {
+                    val file = targetUri.path?.let { File(it) }
+                    if (file != null && file.exists() && file.canRead()) {
+                        file.inputStream().use { stream ->
+                            val buf = ByteArray(64 * 1024)
+                            var total = 0
+                            while (total < 1024 * 1024) {
+                                val read = stream.read(buf)
+                                if (read <= 0) break
+                                total += read
+                            }
+                        }
+                    }
+                } else {
+                    appContext.contentResolver.openInputStream(targetUri)?.use { stream ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0
+                        while (total < 1024 * 1024) {
+                            val read = stream.read(buf)
+                            if (read <= 0) break
+                            total += read
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3157,9 +3345,26 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val snapshot = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
         val activeWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
+        val guideEntries = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
+        val promoOverlay = ZingTvScheduler.resolveActivePromoOverlay(nowMs, customSlots)
+        prebufferUpcomingCustomSlotIfDue(nowMs, customSlots)
+
         if (!state.isZingTvActive) {
-            if (snapshot != state.zingTvSnapshot || library != state.zingTvLibrary || activeWin != state.zingTvActiveWindow) {
-                _uiState.update { it.copy(zingTvLibrary = library, zingTvSnapshot = snapshot, zingTvActiveWindow = activeWin) }
+            if (snapshot != state.zingTvSnapshot ||
+                library != state.zingTvLibrary ||
+                activeWin != state.zingTvActiveWindow ||
+                guideEntries != state.zingTvGuideEntries ||
+                promoOverlay != state.zingTvPromoOverlay
+            ) {
+                _uiState.update {
+                    it.copy(
+                        zingTvLibrary = library,
+                        zingTvSnapshot = snapshot,
+                        zingTvActiveWindow = activeWin,
+                        zingTvGuideEntries = guideEntries,
+                        zingTvPromoOverlay = promoOverlay
+                    )
+                }
             }
             return
         }
@@ -3168,6 +3373,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.NoTvShows -> {
                 zingTvLoadedVideoId = null
                 zingTvWasInBreak = false
+                zingTvBufferingStallMs = 0L
                 if (exoPlayer.playbackState != Player.STATE_IDLE) {
                     exoPlayer.playWhenReady = false
                     exoPlayer.stop()
@@ -3177,6 +3383,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     it.copy(
                         zingTvLibrary = library,
                         zingTvSnapshot = snapshot,
+                        zingTvActiveWindow = activeWin,
+                        zingTvGuideEntries = guideEntries,
+                        zingTvPromoOverlay = promoOverlay,
                         currentVideo = null,
                         isPlaying = false,
                         isPlayWhenReady = false,
@@ -3188,6 +3397,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.CommercialBreak -> {
                 val program = snapshot.program
                 val pausedMs = snapshot.pausedContentPositionMs
+                zingTvBufferingStallMs = 0L
                 if (zingTvLoadedVideoId == program.id) {
                     if (!zingTvWasInBreak) {
                         exoPlayer.playWhenReady = false
@@ -3203,6 +3413,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     it.copy(
                         zingTvLibrary = library,
                         zingTvSnapshot = snapshot,
+                        zingTvActiveWindow = activeWin,
+                        zingTvGuideEntries = guideEntries,
+                        zingTvPromoOverlay = promoOverlay,
                         currentVideo = program,
                         isPlaying = false,
                         isPlayWhenReady = false,
@@ -3218,15 +3431,20 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.Playing -> {
                 val program = snapshot.program
                 val targetPosMs = snapshot.contentPositionMs
-                val needsLoad = zingTvLoadedVideoId != program.id || forcePrepare ||
+                val isNewProgram = zingTvLoadedVideoId != program.id
+                val needsLoad = isNewProgram || forcePrepare ||
                     (!_uiState.value.isPreviewFallbackMode && exoPlayer.playbackState == Player.STATE_IDLE)
                 if (needsLoad) {
                     zingTvLoadedVideoId = program.id
                     zingTvWasInBreak = false
+                    zingTvBufferingStallMs = 0L
                     _uiState.update {
                         it.copy(
                             zingTvLibrary = library,
                             zingTvSnapshot = snapshot,
+                            zingTvActiveWindow = activeWin,
+                            zingTvGuideEntries = guideEntries,
+                            zingTvPromoOverlay = promoOverlay,
                             currentVideo = program,
                             detectedPortrait = program.aspectHintPortrait,
                             detectedAspectRatio = if (program.aspectHintPortrait) 9f / 16f else 16f / 9f,
@@ -3243,6 +3461,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 } else if (zingTvWasInBreak) {
                     zingTvWasInBreak = false
+                    zingTvBufferingStallMs = 0L
                     if (!_uiState.value.isPreviewFallbackMode) {
                         exoPlayer.seekTo(targetPosMs)
                         exoPlayer.playWhenReady = true
@@ -3252,6 +3471,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         it.copy(
                             zingTvLibrary = library,
                             zingTvSnapshot = snapshot,
+                            zingTvActiveWindow = activeWin,
+                            zingTvGuideEntries = guideEntries,
+                            zingTvPromoOverlay = promoOverlay,
                             currentVideo = program,
                             isPlaying = if (it.isPreviewFallbackMode) true else it.isPlaying,
                             isPlayWhenReady = true
@@ -3259,6 +3481,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 } else {
                     if (!_uiState.value.isPreviewFallbackMode && exoPlayer.playbackState == Player.STATE_READY) {
+                        zingTvBufferingStallMs = 0L
                         val driftMs = abs(exoPlayer.currentPosition - targetPosMs)
                         if (driftMs > 4_000L) {
                             exoPlayer.seekTo(targetPosMs)
@@ -3267,11 +3490,24 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             exoPlayer.playWhenReady = true
                             exoPlayer.play()
                         }
+                    } else if (!_uiState.value.isPreviewFallbackMode && exoPlayer.playbackState == Player.STATE_BUFFERING) {
+                        zingTvBufferingStallMs += 250L
+                        if (zingTvBufferingStallMs >= 8_000L) {
+                            zingTvBufferingStallMs = 0L
+                            prepareZingTvMedia(
+                                url = program.mediaUrl,
+                                positionMs = targetPosMs,
+                                playWhenReady = true
+                            )
+                        }
                     }
                     _uiState.update {
                         it.copy(
                             zingTvLibrary = library,
                             zingTvSnapshot = snapshot,
+                            zingTvActiveWindow = activeWin,
+                            zingTvGuideEntries = guideEntries,
+                            zingTvPromoOverlay = promoOverlay,
                             currentVideo = program,
                             isPlaying = if (it.isPreviewFallbackMode) true else it.isPlaying,
                             isPlayWhenReady = true
@@ -3716,6 +3952,20 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         setSystemVolumeFraction(percent.coerceIn(0, 200) / 100f)
     }
 
+    fun stepVolume(deltaPercent: Int) {
+        val state = _uiState.value
+        if (state.controlsLocked && !state.isZingTvActive) {
+            showToast("Screen locked — tap unlock button")
+            return
+        }
+        val next = (state.volumePercent + deltaPercent).coerceIn(0, 200)
+        if (deltaPercent > 0 && state.isShortsActive && state.shortsAudioMuted) {
+            _uiState.update { it.copy(shortsAudioMuted = false) }
+        }
+        setVolume(next)
+        showToast("Volume $next%")
+    }
+
     fun toggleFavorite(videoId: String?) {
         if (videoId.isNullOrBlank()) return
         val wasFavorite = _uiState.value.preferences.favoriteIds.contains(videoId)
@@ -3767,6 +4017,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         filterJob?.cancel()
         seekDebounceJob?.cancel()
         inspectQualitiesJob?.cancel()
+        zingTvPrebufferJob?.cancel()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

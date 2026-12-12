@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -13,11 +14,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
@@ -26,6 +33,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
@@ -46,6 +54,7 @@ import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.ZingUiState
+import com.example.ui.components.computeZingScreenProfile
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
@@ -3648,7 +3657,8 @@ class ExampleRobolectricTest {
                             ),
                             onBack = { backCalled = true },
                             onAppBackgrounded = {},
-                            onAppForegrounded = {}
+                            onAppForegrounded = {},
+                            initialFullScreen = true
                         )
                     }
                 }
@@ -4022,6 +4032,544 @@ class ExampleRobolectricTest {
             }
         }
     }
+
+    @Test
+    fun `zing tv guide screen renders header back button, live video frame, fullscreen toggle, and 9-slot schedule centered on LIVE`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val daytimeMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            viewModel.setZingTvClockForTest({ daytimeMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openZingTv()
+
+            val entries = viewModel.uiState.value.zingTvGuideEntries
+            assertEquals("Expected 4 past + 1 LIVE + 4 upcoming = 9 guide rows", 9, entries.size)
+            assertEquals(4, entries.indexOfFirst { it.isLiveNow })
+            assertEquals(4, entries.count { it.isPast })
+            assertEquals(1, entries.count { it.isLiveNow })
+            assertEquals(4, entries.count { !it.isPast && !it.isLiveNow })
+
+            var backCalled = false
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = { backCalled = true },
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = false,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_header_back_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_header_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_preview_frame").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_channel_heading").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_active_program_title").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_live_item").assertIsDisplayed()
+
+            // Expand into Full-Screen / Rotate mode
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+
+            // Tap to reveal exit fullscreen & rotate controls, then exit back to Guide Mode
+            composeTestRule.onNodeWithTag("zing_tv_screen").performTouchInput {
+                down(center)
+                up()
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_rotate_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_exit_fullscreen_button").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+
+            // Tap header back arrow -> invokes onBack cleanly
+            composeTestRule.onNodeWithTag("zing_tv_header_back_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(backCalled)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `screen adaptation detects phone vs android tv box and computes responsive scales`() {
+        val phoneProfile = computeZingScreenProfile(
+            widthDp = 390,
+            heightDp = 844,
+            smallestWidthDp = 390,
+            densityDpi = 420,
+            isTelevision = false
+        )
+        assertFalse(phoneProfile.isTelevision)
+        assertFalse(phoneProfile.isTvOrWideLandscape)
+        assertEquals(1.0f, phoneProfile.textScale)
+        assertEquals(900.dp, phoneProfile.maxContentWidth)
+
+        val tvProfile = computeZingScreenProfile(
+            widthDp = 1280,
+            heightDp = 720,
+            smallestWidthDp = 720,
+            densityDpi = 320,
+            isTelevision = true
+        )
+        assertTrue(tvProfile.isTelevision)
+        assertTrue(tvProfile.isLandscape)
+        assertTrue(tvProfile.isLargeScreen)
+        assertTrue(tvProfile.isTvOrWideLandscape)
+        assertTrue(tvProfile.textScale > phoneProfile.textScale)
+        assertTrue(tvProfile.iconScale > phoneProfile.iconScale)
+        assertEquals(1280.dp, tvProfile.maxContentWidth)
+    }
+
+    @Test
+    fun `player screen quick menu bar volume plus and minus buttons step volume percent accurately`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openVideo(sampleVideos().first())
+            val startVol = viewModel.uiState.value.volumePercent
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    PlayerScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        playbackProgressFlow = viewModel.playbackProgress,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        onToggleControlsVisibility = viewModel::toggleControlsVisibility,
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onStepVideo = viewModel::stepVideo,
+                        onSeekStart = viewModel::onSeekStarted,
+                        onSeekPreview = viewModel::onSeekPreview,
+                        onSeekFinish = viewModel::onSeekFinished,
+                        onSeekBySeconds = viewModel::seekBySeconds,
+                        onToggleLock = viewModel::toggleLock,
+                        onCycleBrightness = viewModel::cycleBrightness,
+                        onBrightnessPercentChanged = viewModel::setBrightnessPercent,
+                        onToggleSubtitles = viewModel::toggleSubtitles,
+                        onCycleSpeed = viewModel::cycleSpeed,
+                        onLongPressSpeedBoost = viewModel::setTemporarySpeedBoost,
+                        onCaptureFrame = viewModel::captureCurrentFrame,
+                        onToggleHeadphoneMode = viewModel::toggleHeadphoneMode,
+                        onToggleAudioOnlyMode = viewModel::toggleAudioOnlyMode,
+                        onToggleBackgroundPlay = viewModel::toggleBackgroundPlay,
+                        onToggleRotationLock = viewModel::toggleRotationLock,
+                        onCycleRepeatMode = viewModel::cycleRepeatMode,
+                        onToggleQuickRowExpanded = viewModel::toggleQuickRowExpanded,
+                        onCycleAspectMode = viewModel::cycleAspectMode,
+                        onVolumeChange = viewModel::setVolume,
+                        onReadSystemVolumeFraction = viewModel::readSystemVolumeFraction,
+                        onSetSystemVolumeFraction = viewModel::setSystemVolumeFraction,
+                        onToggleFavorite = {},
+                        onRetryStream = {},
+                        onShowToast = viewModel::showToast,
+                        onStepVolume = viewModel::stepVolume
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("quick_volume_up").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            val raisedVol = viewModel.uiState.value.volumePercent
+            assertEquals((startVol + 10).coerceIn(0, 100), raisedVol)
+
+            composeTestRule.onNodeWithTag("quick_volume_down").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            assertEquals((raisedVol - 10).coerceIn(0, 100), viewModel.uiState.value.volumePercent)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `triple zero 000 activates remote strip locks touch navigates menu schedule zing tv and second 000 unlocks touch`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val daytimeMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 5, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            viewModel.setZingTvClockForTest({ daytimeMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    ZingAppRoot(viewModel = viewModel)
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Initially Remote Strip and Touch Blocker are NOT shown
+            composeTestRule.onNodeWithTag("remote_control_strip").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("remote_touch_blocker").assertDoesNotExist()
+
+            // Press 000 -> activates Remote Mode + persistent Strip + Touch Lock
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.Zero)
+                pressKey(Key.Zero)
+                pressKey(Key.Zero)
+            }
+            composeTestRule.waitForIdle()
+
+            assertTrue(viewModel.remoteController.state.value.isRemoteModeActive)
+            composeTestRule.onNodeWithTag("remote_control_strip").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("remote_touch_locked_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("remote_touch_blocker").assertIsDisplayed()
+
+            // Touch interaction while Remote Mode ON is blocked (tapping Home Zing TV box does NOT open Zing TV)
+            composeTestRule.onNodeWithTag("home_zing_tv_box").performTouchInput {
+                down(center)
+                up()
+            }
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.isZingTvActive)
+
+            // Use DPAD Right x5 to select Menu (index 5: Home, Videos, Folders, Shorts, Zing TV, Menu) -> Center opens Remote Menu
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                repeat(5) { pressKey(Key.DirectionRight) }
+            }
+            composeTestRule.waitForIdle()
+            assertEquals(5, viewModel.remoteController.state.value.stripSelectedIndex)
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.DirectionCenter)
+            }
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.remoteController.state.value.showRemoteMenu)
+            composeTestRule.onNodeWithTag("remote_home_menu_modal").assertIsDisplayed()
+
+            // Down to "TV Channel Schedule" (index 1) -> Center opens TV Channel Schedule modal
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.DirectionDown)
+                pressKey(Key.DirectionCenter)
+            }
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.showTvChannelScheduleDialog)
+            composeTestRule.onNodeWithTag("tv_channel_schedule_overlay").assertIsDisplayed()
+
+            // Back closes Schedule modal cleanly
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.Back)
+            }
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.showTvChannelScheduleDialog)
+
+            // Back from Menu (if open) and open Zing TV via Strip (Home strip: 0=Home..4=Zing TV)
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.DirectionLeft) // from Menu (5) -> Zing TV (4)
+                pressKey(Key.DirectionCenter)
+            }
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.isZingTvActive)
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+
+            // On Zing TV strip: 0=LIVE, 1=Full Screen, 2=16:9/9:16, 3=Vol -, 4=Vol +
+            val beforeVol = viewModel.uiState.value.volumePercent
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.DirectionRight) // index 1 = Full Screen
+                pressKey(Key.DirectionCenter)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertDoesNotExist()
+
+            // Move right from Exit FullScreen (1) -> Rotate (2) -> Vol - (3) -> Vol + (4) and press Center
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                repeat(3) { pressKey(Key.DirectionRight) }
+                pressKey(Key.DirectionCenter)
+            }
+            composeTestRule.waitForIdle()
+            assertEquals((beforeVol + 10).coerceIn(0, 100), viewModel.uiState.value.volumePercent)
+
+            // Press Back twice: FullScreen -> Guide -> Home
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.Back)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.Back)
+            }
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.isZingTvActive)
+
+            // Press 000 again -> turns Remote Mode OFF, hides strip & touch blocker, restores touch
+            composeTestRule.onNodeWithTag("zing_app_root").performKeyInput {
+                pressKey(Key.Zero)
+                pressKey(Key.Zero)
+                pressKey(Key.Zero)
+            }
+            composeTestRule.waitForIdle()
+
+            assertFalse(viewModel.remoteController.state.value.isRemoteModeActive)
+            composeTestRule.onNodeWithTag("remote_control_strip").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("remote_touch_blocker").assertDoesNotExist()
+
+            // Touch works again now that Remote Mode is OFF
+            composeTestRule.onNodeWithTag("home_zing_tv_box").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.isZingTvActive)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `tv schedule screen hides prebuilt future slots, supports custom HHMMSS time, and keeps promo checkbox unchecked by default`() {
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val daytimeMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 5, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                viewModel.setZingTvClockForTest({ daytimeMs }, tz)
+                viewModel.applyScannedVideosForTest(sampleVideos())
+                mountHomeScreen(viewModel)
+                composeTestRule.waitForIdle()
+
+                viewModel.openTvChannelScheduleDialog()
+                composeTestRule.waitForIdle()
+
+                composeTestRule.onNodeWithTag("tv_channel_schedule_overlay").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("tv_schedule_active_lock_card").assertIsDisplayed()
+                // Pre-built future slot chips must NOT be displayed anymore
+                composeTestRule.onNodeWithTag("tv_schedule_slot_chip_0").assertDoesNotExist()
+                composeTestRule.onNodeWithTag("tv_schedule_slot_chip_1").assertDoesNotExist()
+
+                // Select video, scroll to HH:MM:SS controls
+                composeTestRule.onNodeWithTag("tv_schedule_video_item_tv1").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_hour_input"))
+                composeTestRule.onNodeWithTag("tv_schedule_hour_input").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("tv_schedule_minute_input").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("tv_schedule_second_input").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("tv_schedule_ampm_toggle").assertIsDisplayed()
+
+                // Verify promo checkbox exists and defaults to OFF (unchecked)
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_promo_checkbox"))
+                composeTestRule.onNodeWithTag("tv_schedule_promo_checkbox").assertIsOff()
+
+                // Set custom time 04:45:15 PM (16:45:15 UTC)
+                composeTestRule.onNodeWithTag("tv_schedule_hour_input").performTextReplacement("04")
+                composeTestRule.onNodeWithTag("tv_schedule_minute_input").performTextReplacement("45")
+                composeTestRule.onNodeWithTag("tv_schedule_second_input").performTextReplacement("15")
+                composeTestRule.waitForIdle()
+
+                // Schedule FIRST item WITHOUT checking promo
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_confirm_button"))
+                composeTestRule.onNodeWithTag("tv_schedule_confirm_button").performClick()
+                composeTestRule.waitForIdle()
+
+                val firstSlot = viewModel.uiState.value.preferences.zingTvScheduledSlots.single()
+                assertFalse(firstSlot.showPromoAndCountdown)
+                val firstCal = java.util.Calendar.getInstance(tz).apply {
+                    timeInMillis = firstSlot.alignedStartEpochMs
+                }
+                assertEquals(16, firstCal.get(java.util.Calendar.HOUR_OF_DAY))
+                assertEquals(45, firstCal.get(java.util.Calendar.MINUTE))
+                assertEquals(15, firstCal.get(java.util.Calendar.SECOND))
+                // No promo overlay should be active because checkbox was unticked
+                assertNull(viewModel.uiState.value.zingTvPromoOverlay)
+
+                // Now pick movie1, set 06:30:05 PM, TICK Show Promo & Countdown, and schedule second item
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_video_item_movie1"))
+                composeTestRule.onNodeWithTag("tv_schedule_video_item_movie1").performClick()
+                composeTestRule.waitForIdle()
+
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_hour_input"))
+                composeTestRule.onNodeWithTag("tv_schedule_hour_input").performTextReplacement("06")
+                composeTestRule.onNodeWithTag("tv_schedule_minute_input").performTextReplacement("30")
+                composeTestRule.onNodeWithTag("tv_schedule_second_input").performTextReplacement("05")
+
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_promo_checkbox"))
+                composeTestRule.onNodeWithTag("tv_schedule_promo_checkbox").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("tv_schedule_promo_checkbox").assertIsOn()
+
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_schedule_confirm_button"))
+                composeTestRule.onNodeWithTag("tv_schedule_confirm_button").performClick()
+                composeTestRule.waitForIdle()
+
+                val allSlots = viewModel.uiState.value.preferences.zingTvScheduledSlots
+                assertEquals(2, allSlots.size)
+                val secondSlot = allSlots.last()
+                assertTrue(secondSlot.showPromoAndCountdown)
+                val secondCal = java.util.Calendar.getInstance(tz).apply {
+                    timeInMillis = secondSlot.alignedStartEpochMs
+                }
+                assertEquals(18, secondCal.get(java.util.Calendar.HOUR_OF_DAY))
+                assertEquals(30, secondCal.get(java.util.Calendar.MINUTE))
+                assertEquals(5, secondCal.get(java.util.Calendar.SECOND))
+
+                // Promo overlay now points ONLY to the opted-in secondSlot
+                val activePromo = viewModel.uiState.value.zingTvPromoOverlay
+                assertNotNull(activePromo)
+                assertEquals(secondSlot.id, activePromo!!.slotId)
+                assertEquals("movie1", activePromo.video.id)
+            } finally {
+                disposeViewModelForTest(viewModel)
+            }
+        }
+    }
+
+    @Test
+    fun `zing tv corner promo box shows clips title badge and countdown only when ticked, prebuffers ahead, and auto-hides on air`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            // Clock starts at 16:30:00 UTC -> pick a custom time 15m30s after the active show finishes
+            var mockNowMs = dayStartMs + (16 * 3600 + 30 * 60) * 1000L
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+
+            val earliestMs = ZingTvScheduler.earliestSchedulableEpochMs(
+                nowEpochMs = mockNowMs,
+                library = viewModel.uiState.value.zingTvLibrary,
+                customSchedules = emptyList(),
+                timeZone = tz
+            )
+            val targetAirMs = earliestMs + (15 * 60 + 30) * 1000L
+
+            val customVideo = sampleVideos().first { it.id == "movie1" }
+            val untickedSlot = viewModel.scheduleCustomZingTvVideo(
+                video = customVideo,
+                requestedStartEpochMs = targetAirMs,
+                showPromoAndCountdown = false
+            )!!
+            assertEquals(targetAirMs, untickedSlot.alignedStartEpochMs)
+            assertFalse(untickedSlot.showPromoAndCountdown)
+            assertNull(viewModel.uiState.value.zingTvPromoOverlay)
+
+            viewModel.openZingTv()
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = false,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Unticked -> completely clean screen, NO promo box & NO countdown timer
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_promo_countdown").assertDoesNotExist()
+
+            // Remove unticked slot and re-schedule WITH Show Promo & Countdown ticked
+            viewModel.removeScheduledZingTvSlot(untickedSlot.id)
+            val tickedSlot = viewModel.scheduleCustomZingTvVideo(
+                video = customVideo,
+                requestedStartEpochMs = targetAirMs,
+                showPromoAndCountdown = true
+            )!!
+            assertEquals(targetAirMs, tickedSlot.alignedStartEpochMs)
+            composeTestRule.waitForIdle()
+
+            // Ticked -> Corner Promo Box, clip stage, title badge, and countdown ARE displayed
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_promo_clip_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_promo_title_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_promo_countdown").assertIsDisplayed()
+            assertEquals(
+                ZingTvScheduler.formatPromoCountdown(targetAirMs - mockNowMs),
+                ZingTvScheduler.formatPromoCountdown(viewModel.uiState.value.zingTvPromoOverlay!!.remainingMs)
+            )
+            // Regular TV 9-item guide bar also auto-adjusted cleanly around custom slot
+            val liveBefore = viewModel.uiState.value.zingTvGuideEntries.first { it.isLiveNow }
+            val nextAfterLive = viewModel.uiState.value.zingTvGuideEntries[
+                viewModel.uiState.value.zingTvGuideEntries.indexOfFirst { it.isLiveNow } + 1
+            ]
+            assertTrue(liveBefore.endEpochMs <= tickedSlot.alignedStartEpochMs)
+            assertTrue(
+                nextAfterLive.startEpochMs <= tickedSlot.alignedStartEpochMs &&
+                    viewModel.uiState.value.zingTvGuideEntries.any {
+                        it.program.id == customVideo.id && it.startEpochMs == tickedSlot.alignedStartEpochMs
+                    }
+            )
+
+            // Advance clock to 10s before airtime -> pre-buffer marks upcoming slot ready
+            mockNowMs = tickedSlot.alignedStartEpochMs - 10_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            assertEquals(tickedSlot.id, viewModel.uiState.value.zingTvPrebufferedSlotId)
+            assertEquals(
+                "00:00:10",
+                ZingTvScheduler.formatPromoCountdown(viewModel.uiState.value.zingTvPromoOverlay!!.remainingMs)
+            )
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed()
+
+            // Advance clock to exact start time -> scheduled video airs at 0:00 and promo box auto-hides!
+            mockNowMs = tickedSlot.alignedStartEpochMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            assertNull(viewModel.uiState.value.zingTvPromoOverlay)
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_promo_countdown").assertDoesNotExist()
+            val liveSnap = viewModel.uiState.value.zingTvSnapshot as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertEquals(customVideo.id, liveSnap.program.id)
+            assertEquals(0L, liveSnap.contentPositionMs)
+
+            // Verify serialization round-trip preserves showPromoAndCountdown flag
+            val json = ZingTvScheduler.serializeScheduledSlots(listOf(tickedSlot))
+            val decoded = ZingTvScheduler.deserializeScheduledSlots(json).single()
+            assertTrue(decoded.showPromoAndCountdown)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
 }
+
 
 

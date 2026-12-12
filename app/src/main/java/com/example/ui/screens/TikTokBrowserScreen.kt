@@ -103,6 +103,7 @@ import com.example.data.VideoDownloadManager
 import com.example.ui.ZingUiState
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
+import com.example.ui.remote.RemoteControlUiState
 import com.example.ui.theme.CardDark
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.CardSlate
@@ -218,7 +219,8 @@ fun TikTokBrowserScreen(
     onOpenDownloader: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
-    initialPageUrl: String = TIKTOK_HOME_URL
+    initialPageUrl: String = TIKTOK_HOME_URL,
+    remoteUiState: RemoteControlUiState = RemoteControlUiState()
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
     var currentUrl by remember { mutableStateOf(initialPageUrl) }
@@ -240,6 +242,12 @@ fun TikTokBrowserScreen(
     KeepScreenAwakeEffect(keepAwake = isVideoPlaying)
 
     val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+
+    androidx.compose.runtime.LaunchedEffect(remoteUiState.browserScrollTrigger) {
+        if (remoteUiState.browserScrollTrigger > 0 && remoteUiState.browserScrollSignal != 0) {
+            webViewHolder[0]?.scrollBy(0, remoteUiState.browserScrollSignal * 420)
+        }
+    }
 
     val submitSearchOrUrl: () -> Unit = {
         val raw = searchQueryText.trim()

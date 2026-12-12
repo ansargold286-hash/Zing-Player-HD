@@ -109,6 +109,7 @@ import com.example.data.YouTubeQualityOption
 import com.example.ui.ZingUiState
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
+import com.example.ui.remote.RemoteControlUiState
 import com.example.ui.theme.CardDark
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.CardSlate
@@ -304,7 +305,8 @@ fun YouTubeBrowserScreen(
     onClearPlaylistState: () -> Unit = {},
     initialPageUrl: String = YOUTUBE_MOBILE_URL,
     initialVideoPlaying: Boolean = false,
-    initialCapturedPlayerJson: String? = null
+    initialCapturedPlayerJson: String? = null,
+    remoteUiState: RemoteControlUiState = RemoteControlUiState()
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
     var currentUrl by remember { mutableStateOf(initialPageUrl) }
@@ -348,6 +350,12 @@ fun YouTubeBrowserScreen(
     KeepScreenAwakeEffect(keepAwake = isVideoPlaying)
 
     val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+
+    LaunchedEffect(remoteUiState.browserScrollTrigger) {
+        if (remoteUiState.browserScrollTrigger > 0 && remoteUiState.browserScrollSignal != 0) {
+            webViewHolder[0]?.scrollBy(0, remoteUiState.browserScrollSignal * 420)
+        }
+    }
 
     val submitSearchOrUrl: () -> Unit = {
         val raw = searchQueryText.trim()

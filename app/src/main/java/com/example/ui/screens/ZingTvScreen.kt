@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -15,6 +17,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -45,13 +49,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,16 +101,25 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.example.R
 import com.example.model.ZingTvBroadcastSnapshot
+import com.example.model.ZingTvGuideEntry
+import com.example.model.ZingTvPromoOverlayState
 import com.example.model.ZingTvScheduler
 import com.example.ui.ZingUiState
 import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
+import com.example.ui.components.ZingScreenProfile
+import com.example.ui.components.rememberZingScreenProfile
+import com.example.ui.remote.RemoteControlUiState
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.GoldHdLight
 import com.example.ui.theme.IndigoCore
@@ -110,8 +129,20 @@ import com.example.ui.theme.TextSlate
 import com.example.ui.theme.TextWhite
 import com.example.ui.theme.VioletBright
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 const val ZING_TV_LIVE_OVERLAY_TIMEOUT_MS = 5_000L
+
+private val HeaderBlueTop = Color(0xFF040B26)
+private val HeaderBlueBottom = Color(0xFF0B2268)
+private val HeaderGlowAccent = Color(0xFF1543A8)
+private val GuideDarkTop = Color(0xFF060B1E)
+private val GuideDarkBottom = Color(0xFF0A1130)
+private val GuideLiveVioletStart = Color(0xFF5B14F5)
+private val GuideLiveVioletEnd = Color(0xFF7B2FF7)
 
 private tailrec fun Context.findZingTvActivity(): Activity? = when (this) {
     is Activity -> this
@@ -127,27 +158,49 @@ fun ZingTvScreen(
     onBack: () -> Unit,
     onAppBackgrounded: (Boolean) -> Unit,
     onAppForegrounded: () -> Unit,
-    onLiveTouchInteraction: () -> Unit = {}
+    onLiveTouchInteraction: () -> Unit = {},
+    initialFullScreen: Boolean = false,
+    zingTvTimeZone: TimeZone = TimeZone.getDefault(),
+    remoteUiState: RemoteControlUiState = RemoteControlUiState(),
+    onFullScreenModeChanged: (Boolean) -> Unit = {},
+    onSyncGuideFocusToLive: (Int) -> Unit = {}
 ) {
-    ImmersivePlaybackEffect(enabled = true)
-    KeepScreenAwakeEffect(keepAwake = uiState.isZingTvActive)
-
+    val profile = rememberZingScreenProfile()
     val context = LocalContext.current
     val activity = remember(context) { context.findZingTvActivity() }
     val configuration = LocalConfiguration.current
+
+    var isFullScreen by remember(initialFullScreen) { mutableStateOf(initialFullScreen) }
     var isLandscapeOrientation by remember {
         mutableStateOf(configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
     }
+
+    ImmersivePlaybackEffect(enabled = isFullScreen)
+    KeepScreenAwakeEffect(keepAwake = uiState.isZingTvActive)
+
     LaunchedEffect(configuration.orientation) {
         isLandscapeOrientation = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
-    val handleBack = {
+    LaunchedEffect(isFullScreen) {
+        onFullScreenModeChanged(isFullScreen)
+    }
+
+    val handleExitScreen: () -> Unit = {
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         onBack()
     }
 
-    BackHandler(onBack = handleBack)
+    val handleBackNavigation: () -> Unit = {
+        if (isFullScreen && !initialFullScreen) {
+            isFullScreen = false
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            handleExitScreen()
+        }
+    }
+
+    BackHandler(onBack = handleBackNavigation)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -164,6 +217,7 @@ fun ZingTvScreen(
     }
 
     val snapshot = uiState.zingTvSnapshot
+    val guideEntries = uiState.zingTvGuideEntries
     var showLiveOverlay by remember { mutableStateOf(false) }
     var isTouchingScreen by remember { mutableStateOf(false) }
     var liveOverlayInteractionTick by remember { mutableIntStateOf(0) }
@@ -190,6 +244,31 @@ fun ZingTvScreen(
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         registerTouchInteraction()
+    }
+
+    val toggleFullScreenMode: () -> Unit = {
+        val nextFs = !isFullScreen
+        isFullScreen = nextFs
+        if (!nextFs) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        registerTouchInteraction()
+    }
+
+    LaunchedEffect(remoteUiState.zingTvLiveOverlaySignalTick) {
+        if (remoteUiState.zingTvLiveOverlaySignalTick > 0) {
+            registerTouchInteraction()
+        }
+    }
+    LaunchedEffect(remoteUiState.zingTvFullscreenSignalTick) {
+        if (remoteUiState.zingTvFullscreenSignalTick > 0) {
+            toggleFullScreenMode()
+        }
+    }
+    LaunchedEffect(remoteUiState.zingTvRotateSignalTick) {
+        if (remoteUiState.zingTvRotateSignalTick > 0) {
+            toggleOrientation()
+        }
     }
 
     val resolvedAspectRatio: Float = (
@@ -229,133 +308,773 @@ fun ZingTvScreen(
             }
             .testTag("zing_tv_screen")
     ) {
-        when (snapshot) {
-            is ZingTvBroadcastSnapshot.NoTvShows -> {
-                NoTvShowsBroadcastScreen(
-                    moviesAvailableCount = snapshot.moviesAvailableCount,
-                    onBack = handleBack
-                )
-            }
+        if (snapshot is ZingTvBroadcastSnapshot.NoTvShows) {
+            NoTvShowsBroadcastScreen(
+                moviesAvailableCount = snapshot.moviesAvailableCount,
+                profile = profile,
+                promoOverlay = uiState.zingTvPromoOverlay,
+                isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                onBack = handleExitScreen
+            )
+        } else if (isFullScreen) {
+            // Full-Screen Live Broadcast Mode
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
+                    CommercialBreakBumperScreen(
+                        snapshot = snapshot,
+                        compactInPreview = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(3f)
+                    )
+                } else {
+                    ZingTvLiveVideoStageBox(
+                        player = player,
+                        uiState = uiState,
+                        snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
+                        resolvedAspectRatio = resolvedAspectRatio,
+                        profile = profile,
+                        compactHeaderMode = false,
+                        showFullscreenToggle = false,
+                        showLiveOverlay = showLiveOverlay,
+                        isLandscapeOrientation = isLandscapeOrientation,
+                        onLiveClick = registerTouchInteraction,
+                        onToggleFullScreen = toggleFullScreenMode,
+                        onToggleRotate = toggleOrientation,
+                        onBack = handleBackNavigation,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
 
-            is ZingTvBroadcastSnapshot.CommercialBreak -> {
-                CommercialBreakBumperScreen(
-                    snapshot = snapshot,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(3f)
-                )
+                uiState.zingTvPromoOverlay?.let { promo ->
+                    ZingTvCornerPromoOverlay(
+                        promo = promo,
+                        compact = false,
+                        isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .zIndex(5f)
+                            .navigationBarsPadding()
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.End))
+                            .padding(end = 14.dp, bottom = 14.dp)
+                    )
+                }
             }
+        } else {
+            // Sample-Aligned Guide Layout: Top Blue Header + Live Video Frame + Channel Heading + 9-Slot Schedule Bar
+            ZingTvGuideBroadcastLayout(
+                player = player,
+                uiState = uiState,
+                snapshot = snapshot,
+                guideEntries = guideEntries,
+                resolvedAspectRatio = resolvedAspectRatio,
+                profile = profile,
+                zingTvTimeZone = zingTvTimeZone,
+                showLiveOverlay = showLiveOverlay,
+                isLandscapeOrientation = isLandscapeOrientation,
+                remoteUiState = remoteUiState,
+                onBack = handleExitScreen,
+                onLiveClick = registerTouchInteraction,
+                onToggleFullScreen = toggleFullScreenMode,
+                onToggleRotate = toggleOrientation,
+                onSyncGuideFocusToLive = onSyncGuideFocusToLive
+            )
+        }
+    }
+}
 
-            is ZingTvBroadcastSnapshot.Playing, null -> {
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .zIndex(0f),
-                    contentAlignment = Alignment.Center
+@Composable
+private fun ZingTvGuideBroadcastLayout(
+    player: Player,
+    uiState: ZingUiState,
+    snapshot: ZingTvBroadcastSnapshot?,
+    guideEntries: List<ZingTvGuideEntry>,
+    resolvedAspectRatio: Float,
+    profile: ZingScreenProfile,
+    zingTvTimeZone: TimeZone,
+    showLiveOverlay: Boolean,
+    isLandscapeOrientation: Boolean,
+    remoteUiState: RemoteControlUiState,
+    onBack: () -> Unit,
+    onLiveClick: () -> Unit,
+    onToggleFullScreen: () -> Unit,
+    onToggleRotate: () -> Unit,
+    onSyncGuideFocusToLive: (Int) -> Unit
+) {
+    val guideListState = rememberLazyListState()
+    val liveIndex = remember(guideEntries) { guideEntries.indexOfFirst { it.isLiveNow } }
+
+    LaunchedEffect(guideEntries.size, liveIndex, profile.heightDp) {
+        if (liveIndex >= 0) {
+            onSyncGuideFocusToLive(liveIndex)
+            val pastContextRows = if (profile.heightDp < 600.dp) 1 else 2
+            val scrollTarget = (liveIndex - pastContextRows).coerceAtLeast(0)
+            guideListState.scrollToItem(scrollTarget)
+        }
+    }
+
+    LaunchedEffect(remoteUiState.isRemoteModeActive, remoteUiState.zingTvGuideFocusIndex, guideEntries.size) {
+        if (remoteUiState.isRemoteModeActive && remoteUiState.zingTvGuideFocusIndex in guideEntries.indices) {
+            guideListState.animateScrollToItem(remoteUiState.zingTvGuideFocusIndex)
+        }
+    }
+
+    val timeFormat = remember(zingTvTimeZone) {
+        SimpleDateFormat("h:mm a", Locale.getDefault()).apply { timeZone = zingTvTimeZone }
+    }
+
+    val activeTitle = when (snapshot) {
+        is ZingTvBroadcastSnapshot.Playing -> snapshot.program.title
+        is ZingTvBroadcastSnapshot.CommercialBreak -> "Commercial Break • ${snapshot.program.title}"
+        is ZingTvBroadcastSnapshot.NoTvShows -> stringResource(R.string.zing_tv_no_shows)
+        null -> stringResource(R.string.zing_tv_title)
+    }
+    val upNextTitle = (snapshot as? ZingTvBroadcastSnapshot.Playing)?.upNextTitle
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(GuideDarkTop, GuideDarkBottom)))
+            .navigationBarsPadding()
+    ) {
+        // Royal-Blue Top Header with Back Arrow & Zing TV Logo
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(HeaderBlueTop, HeaderBlueBottom, HeaderGlowAccent)
+                    )
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("zing_tv_top_header")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val targetW = maxHeight * resolvedAspectRatio
-                    val stageModifier = if (targetW <= maxWidth) {
-                        Modifier
-                            .fillMaxHeight()
-                            .aspectRatio(resolvedAspectRatio)
-                    } else {
-                        Modifier
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("zing_tv_header_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.cd_back),
+                            tint = TextWhite,
+                            modifier = Modifier.size((24f * profile.iconScale).dp)
+                        )
+                    }
+                    Image(
+                        painter = painterResource(id = R.drawable.zing_tv_logo),
+                        contentDescription = stringResource(R.string.zing_tv_title),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .height((34f * profile.iconScale).dp)
+                            .width((96f * profile.iconScale).dp)
+                            .testTag("zing_tv_header_logo")
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0x33FFFFFF))
+                        .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (snapshot?.isMovieSlot == true) "8 PM MOVIE" else "24/7 CHANNEL",
+                        color = if (snapshot?.isMovieSlot == true) GoldHdLight else TextWhite,
+                        fontSize = (10.5f * profile.textScale).sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+            }
+        }
+
+        if (profile.isTvOrWideLandscape) {
+            // Android TV / Wide Tablet Landscape: Live video on left, channel info + 9-item schedule on right
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = profile.horizontalPadding, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(0.58f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(resolvedAspectRatio)
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
+                            .background(Color.Black)
+                    ) {
+                        if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
+                            CommercialBreakBumperScreen(
+                                snapshot = snapshot,
+                                compactInPreview = true,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            ZingTvLiveVideoStageBox(
+                                player = player,
+                                uiState = uiState,
+                                snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
+                                resolvedAspectRatio = resolvedAspectRatio,
+                                profile = profile,
+                                compactHeaderMode = true,
+                                showFullscreenToggle = true,
+                                showLiveOverlay = showLiveOverlay,
+                                isLandscapeOrientation = isLandscapeOrientation,
+                                onLiveClick = onLiveClick,
+                                onToggleFullScreen = onToggleFullScreen,
+                                onToggleRotate = onToggleRotate,
+                                onBack = onBack,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        uiState.zingTvPromoOverlay?.let { promo ->
+                            ZingTvCornerPromoOverlay(
+                                promo = promo,
+                                compact = true,
+                                isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .zIndex(5f)
+                                    .padding(top = 8.dp, end = 8.dp)
+                            )
+                        }
                     }
 
-                    if (uiState.isPreviewFallbackMode) {
+                    ZingTvChannelSummaryHeader(
+                        activeTitle = activeTitle,
+                        upNextTitle = upNextTitle,
+                        isMovieSlot = snapshot?.isMovieSlot == true,
+                        isBreak = snapshot is ZingTvBroadcastSnapshot.CommercialBreak,
+                        profile = profile
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(0.42f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x990C153A))
+                        .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(12.dp))
+                ) {
+                    Text(
+                        text = "TV Schedule Guide",
+                        color = CyanAccent,
+                        fontSize = (13f * profile.textScale).sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                    ZingTvScheduleBarList(
+                        entries = guideEntries,
+                        listState = guideListState,
+                        timeFormat = timeFormat,
+                        profile = profile,
+                        remoteFocusedIndex = if (remoteUiState.isRemoteModeActive) {
+                            remoteUiState.zingTvGuideFocusIndex
+                        } else {
+                            -1
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        } else {
+            // Mobile Portrait / Compact Layout matching Sample Screenshot:
+            // Top Header -> 16:9 Live Preview Frame -> Zing TV + Program Heading -> 9-Slot Schedule List
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(Color.Black)
+                    .testTag("zing_tv_preview_frame")
+            ) {
+                if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
+                    CommercialBreakBumperScreen(
+                        snapshot = snapshot,
+                        compactInPreview = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    ZingTvLiveVideoStageBox(
+                        player = player,
+                        uiState = uiState,
+                        snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
+                        resolvedAspectRatio = resolvedAspectRatio,
+                        profile = profile,
+                        compactHeaderMode = true,
+                        showFullscreenToggle = true,
+                        showLiveOverlay = showLiveOverlay,
+                        isLandscapeOrientation = isLandscapeOrientation,
+                        onLiveClick = onLiveClick,
+                        onToggleFullScreen = onToggleFullScreen,
+                        onToggleRotate = onToggleRotate,
+                        onBack = onBack,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                uiState.zingTvPromoOverlay?.let { promo ->
+                    ZingTvCornerPromoOverlay(
+                        promo = promo,
+                        compact = true,
+                        isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .zIndex(5f)
+                            .padding(top = 8.dp, end = 8.dp)
+                    )
+                }
+            }
+
+            ZingTvChannelSummaryHeader(
+                activeTitle = activeTitle,
+                upNextTitle = upNextTitle,
+                isMovieSlot = snapshot?.isMovieSlot == true,
+                isBreak = snapshot is ZingTvBroadcastSnapshot.CommercialBreak,
+                profile = profile,
+                modifier = Modifier.padding(
+                    horizontal = 16.dp,
+                    vertical = if (profile.heightDp < 600.dp) 8.dp else 12.dp
+                )
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0x1EFFFFFF))
+            )
+
+            ZingTvScheduleBarList(
+                entries = guideEntries,
+                listState = guideListState,
+                timeFormat = timeFormat,
+                profile = profile,
+                remoteFocusedIndex = if (remoteUiState.isRemoteModeActive) {
+                    remoteUiState.zingTvGuideFocusIndex
+                } else {
+                    -1
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZingTvChannelSummaryHeader(
+    activeTitle: String,
+    upNextTitle: String?,
+    isMovieSlot: Boolean,
+    isBreak: Boolean,
+    profile: ZingScreenProfile,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.zing_tv_title),
+                fontFamily = OutfitFontFamily,
+                fontSize = (21f * profile.textScale).sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = TextWhite,
+                modifier = Modifier.testTag("zing_tv_channel_heading")
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        when {
+                            isBreak -> VioletBright
+                            isMovieSlot -> GoldHdLight
+                            else -> Color(0xFFE11D48)
+                        }
+                    )
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = when {
+                        isBreak -> "AD BREAK"
+                        isMovieSlot -> "8 PM MOVIE"
+                        else -> "ON AIR"
+                    },
+                    color = if (isMovieSlot && !isBreak) Color(0xFF140D26) else TextWhite,
+                    fontSize = (9.5f * profile.textScale).sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.5.sp
+                )
+            }
+        }
+        Text(
+            text = activeTitle,
+            color = Color(0xFFE2E8F0),
+            fontSize = (14.5f * profile.textScale).sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("zing_tv_active_program_title")
+        )
+        if (!upNextTitle.isNullOrBlank() && !isBreak) {
+            Text(
+                text = "Up Next: $upNextTitle",
+                color = TextSlate,
+                fontSize = (11.5f * profile.textScale).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZingTvScheduleBarList(
+    entries: List<ZingTvGuideEntry>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    timeFormat: SimpleDateFormat,
+    profile: ZingScreenProfile,
+    remoteFocusedIndex: Int,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        state = listState,
+        modifier = modifier.testTag("zing_tv_schedule_bar"),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        itemsIndexed(
+            items = entries,
+            key = { idx, item -> "${idx}_${item.id}" }
+        ) { idx, entry ->
+            val timeRange = "${timeFormat.format(Date(entry.startEpochMs))} – ${timeFormat.format(Date(entry.endEpochMs))}"
+            val isRemoteFocused = remoteFocusedIndex == idx
+            val rowBackground = when {
+                entry.isLiveNow -> Brush.horizontalGradient(
+                    colors = listOf(GuideLiveVioletStart, GuideLiveVioletEnd)
+                )
+                else -> Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.Transparent)
+                )
+            }
+            val textAlpha = when {
+                entry.isLiveNow -> 1f
+                entry.isPast -> 0.58f
+                else -> 0.92f
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(rowBackground)
+                    .then(
+                        if (isRemoteFocused) {
+                            Modifier.border(2.dp, CyanAccent, RoundedCornerShape(10.dp))
+                        } else if (entry.isLiveNow) {
+                            Modifier.border(1.dp, Color(0x66FFFFFF), RoundedCornerShape(10.dp))
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .testTag("zing_tv_schedule_item_$idx")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (entry.isLiveNow) Modifier.testTag("zing_tv_schedule_live_item") else Modifier
+                        )
+                        .padding(
+                            horizontal = 12.dp,
+                            vertical = if (profile.heightDp < 600.dp) 7.dp else 10.dp
+                        )
+                        .alpha(textAlpha),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = timeRange,
+                        color = TextWhite,
+                        fontSize = (12.5f * profile.textScale).sp,
+                        fontWeight = if (entry.isLiveNow) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(min = 122.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(1.5.dp)
+                            .height(16.dp)
+                            .background(Color(0x66FFFFFF))
+                    )
+                    Text(
+                        text = entry.program.title,
+                        color = TextWhite,
+                        fontSize = (13f * profile.textScale).sp,
+                        fontWeight = if (entry.isLiveNow) FontWeight.Bold else FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (entry.isLiveNow) {
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        listOf(Color(0xFF0A0D1E), Color(0xFF13193B), Color(0xFF090B16))
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFE11D48))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.LiveTv,
-                                    contentDescription = null,
-                                    tint = CyanAccent,
-                                    modifier = Modifier.size(44.dp)
-                                )
-                                Text(
-                                    text = snapshot?.program?.title ?: "Zing TV Live Broadcast",
-                                    color = TextWhite,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(horizontal = 24.dp)
-                                )
-                            }
+                            Text(
+                                text = "LIVE",
+                                color = TextWhite,
+                                fontSize = (9.5f * profile.textScale).sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         }
-                    } else {
-                        Box(
-                            modifier = stageModifier
-                                .clipToBounds()
-                                .testTag("zing_tv_video_stage"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            key(snapshot?.program?.id) {
-                                ContentFrame(
-                                    player = player,
-                                    modifier = Modifier.fillMaxSize(),
-                                    surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-                                    contentScale = ContentScale.Fit
-                                )
-                            }
-                        }
-                    }
-
-                    if (uiState.isBuffering && !uiState.isPreviewFallbackMode) {
-                        CircularProgressIndicator(
+                    } else if (entry.isCustomScheduled) {
+                        Text(
+                            text = "SCHEDULED",
                             color = CyanAccent,
-                            modifier = Modifier.size(38.dp)
+                            fontSize = (9.5f * profile.textScale).sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    } else if (entry.isMovieSlot) {
+                        Text(
+                            text = "MOVIE",
+                            color = GoldHdLight,
+                            fontSize = (9.5f * profile.textScale).sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun ZingTvLiveVideoStageBox(
+    player: Player,
+    uiState: ZingUiState,
+    snapshot: ZingTvBroadcastSnapshot.Playing?,
+    resolvedAspectRatio: Float,
+    profile: ZingScreenProfile,
+    compactHeaderMode: Boolean,
+    showFullscreenToggle: Boolean,
+    showLiveOverlay: Boolean,
+    isLandscapeOrientation: Boolean,
+    onLiveClick: () -> Unit,
+    onToggleFullScreen: () -> Unit,
+    onToggleRotate: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .background(Color.Black)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .zIndex(0f),
+            contentAlignment = Alignment.Center
+        ) {
+            val targetW = maxHeight * resolvedAspectRatio
+            val stageModifier = if (targetW <= maxWidth) {
+                Modifier
+                    .fillMaxHeight()
+                    .aspectRatio(resolvedAspectRatio)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(resolvedAspectRatio)
+            }
+
+            if (uiState.isPreviewFallbackMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xFF0A0D1E), Color(0xFF13193B), Color(0xFF090B16))
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.LiveTv,
+                            contentDescription = null,
+                            tint = CyanAccent,
+                            modifier = Modifier.size((36f * profile.iconScale).dp)
+                        )
+                        Text(
+                            text = snapshot?.program?.title ?: "Zing TV Live Broadcast",
+                            color = TextWhite,
+                            fontSize = (15f * profile.textScale).sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 24.dp)
+                        )
+                    }
+                }
+            } else {
+                Box(
+                    modifier = stageModifier
+                        .clipToBounds()
+                        .testTag("zing_tv_video_stage"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    key(snapshot?.program?.id) {
+                        ContentFrame(
+                            player = player,
+                            modifier = Modifier.fillMaxSize(),
+                            surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                            contentScale = ContentScale.Fit
+                        )
+                    }
+                }
+            }
+
+            if (uiState.isBuffering && !uiState.isPreviewFallbackMode) {
+                CircularProgressIndicator(
+                    color = CyanAccent,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+        }
+
+        // Permanent VIP Top-Left ZING TV channel logo watermark (always visible during broadcast)
+        Image(
+            painter = painterResource(id = R.drawable.zing_tv_logo),
+            contentDescription = stringResource(R.string.zing_tv_watermark_desc),
+            contentScale = ContentScale.Fit,
+            alpha = 0.92f,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .zIndex(2f)
+                .then(
+                    if (compactHeaderMode) {
+                        Modifier.padding(start = 10.dp, top = 8.dp)
+                    } else {
+                        Modifier
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
+                            .padding(start = 14.dp, top = 12.dp)
+                    }
+                )
+                .width(if (compactHeaderMode) (88f * profile.iconScale).dp else (116f * profile.iconScale).dp)
+                .wrapContentHeight()
+                .testTag("zing_tv_watermark_logo")
+        )
+
+        if (showFullscreenToggle) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .zIndex(4f)
+                    .padding(end = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AnimatedVisibility(
+                    visible = showLiveOverlay,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(240))
+                ) {
+                    val infiniteTransition = rememberInfiniteTransition(label = "previewLivePulse")
+                    val dotAlpha by infiniteTransition.animateFloat(
+                        initialValue = 1f,
+                        targetValue = 0.35f,
+                        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+                        label = "previewLiveDotAlpha"
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LiveBadgePill(
+                            dotAlpha = dotAlpha,
+                            isMovieSlot = snapshot?.isMovieSlot == true,
+                            onClick = onLiveClick
+                        )
+                        ZingTvRotatePill(
+                            isLandscapeOrientation = isLandscapeOrientation,
+                            onClick = onToggleRotate
                         )
                     }
                 }
 
-                // Permanent VIP Top-Left ZING TV channel logo watermark (always visible during broadcast)
-                Image(
-                    painter = painterResource(id = R.drawable.zing_tv_logo),
-                    contentDescription = stringResource(R.string.zing_tv_watermark_desc),
-                    contentScale = ContentScale.Fit,
-                    alpha = 0.92f,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .zIndex(2f)
-                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
-                        .padding(start = 14.dp, top = 12.dp)
-                        .width(116.dp)
-                        .wrapContentHeight()
-                        .testTag("zing_tv_watermark_logo")
-                )
-
-                // Top "LIVE" indicator & 16:9 / 9:16 Rotate overlay — hidden by default during clean broadcast;
-                // reveals on screen touch and auto-hides after 5 seconds of inactivity.
-                AnimatedVisibility(
-                    visible = showLiveOverlay,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(240)),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .zIndex(4f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xB80A0D1C))
+                        .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(10.dp))
+                        .clickable(onClick = onToggleFullScreen)
+                        .padding(8.dp)
+                        .testTag("zing_tv_fullscreen_button"),
+                    contentAlignment = Alignment.Center
                 ) {
-                    ZingTvTopLiveOverlay(
-                        isMovieSlot = snapshot?.isMovieSlot == true,
-                        isLandscapeOrientation = isLandscapeOrientation,
-                        onLiveClick = registerTouchInteraction,
-                        onRotateClick = toggleOrientation,
-                        onBack = handleBack
+                    Icon(
+                        imageVector = Icons.Filled.Fullscreen,
+                        contentDescription = stringResource(R.string.zing_tv_fullscreen_toggle),
+                        tint = TextWhite,
+                        modifier = Modifier.size((22f * profile.iconScale).dp)
                     )
                 }
+            }
+        } else {
+            // Full-Screen Mode Overlay: hidden by default, shows on tap and auto-hides after 5 seconds.
+            AnimatedVisibility(
+                visible = showLiveOverlay,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(240)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(4f)
+            ) {
+                ZingTvTopLiveOverlay(
+                    isMovieSlot = snapshot?.isMovieSlot == true,
+                    isLandscapeOrientation = isLandscapeOrientation,
+                    showExitFullscreenButton = true,
+                    onLiveClick = onLiveClick,
+                    onRotateClick = onToggleRotate,
+                    onExitFullscreen = onToggleFullScreen,
+                    onBack = onBack
+                )
             }
         }
     }
@@ -365,8 +1084,10 @@ fun ZingTvScreen(
 private fun ZingTvTopLiveOverlay(
     isMovieSlot: Boolean,
     isLandscapeOrientation: Boolean,
+    showExitFullscreenButton: Boolean,
     onLiveClick: () -> Unit,
     onRotateClick: () -> Unit,
+    onExitFullscreen: () -> Unit,
     onBack: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "liveDotPulse")
@@ -405,6 +1126,9 @@ private fun ZingTvTopLiveOverlay(
                     isLandscapeOrientation = isLandscapeOrientation,
                     onClick = onRotateClick
                 )
+                if (showExitFullscreenButton) {
+                    ZingTvExitFullscreenButton(onClick = onExitFullscreen)
+                }
                 ZingTvBackIconButton(onBack = onBack)
             }
         } else {
@@ -426,6 +1150,9 @@ private fun ZingTvTopLiveOverlay(
                         isLandscapeOrientation = isLandscapeOrientation,
                         onClick = onRotateClick
                     )
+                    if (showExitFullscreenButton) {
+                        ZingTvExitFullscreenButton(onClick = onExitFullscreen)
+                    }
                     ZingTvBackIconButton(onBack = onBack)
                 }
 
@@ -538,6 +1265,23 @@ private fun ZingTvRotatePill(
 }
 
 @Composable
+private fun ZingTvExitFullscreenButton(onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(Color(0xA6101325))
+            .testTag("zing_tv_exit_fullscreen_button")
+    ) {
+        Icon(
+            imageVector = Icons.Filled.FullscreenExit,
+            contentDescription = stringResource(R.string.zing_tv_fullscreen_toggle),
+            tint = TextWhite
+        )
+    }
+}
+
+@Composable
 private fun ZingTvBackIconButton(onBack: () -> Unit) {
     IconButton(
         onClick = onBack,
@@ -557,6 +1301,7 @@ private fun ZingTvBackIconButton(onBack: () -> Unit) {
 @Composable
 private fun CommercialBreakBumperScreen(
     snapshot: ZingTvBroadcastSnapshot.CommercialBreak,
+    compactInPreview: Boolean,
     modifier: Modifier = Modifier
 ) {
     val countdownText = ZingTvScheduler.formatBreakCountdown(snapshot.remainingBreakMs)
@@ -576,9 +1321,10 @@ private fun CommercialBreakBumperScreen(
                     )
                 )
             )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 20.dp)
+            .then(
+                if (compactInPreview) Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                else Modifier.statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 20.dp)
+            )
             .testTag("zing_tv_commercial_break_screen")
     ) {
         Row(
@@ -587,7 +1333,7 @@ private fun CommercialBreakBumperScreen(
                 .clip(RoundedCornerShape(999.dp))
                 .background(Color(0x88161C38))
                 .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .padding(horizontal = 12.dp, vertical = 5.dp)
                 .testTag("zing_tv_break_badge"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -596,20 +1342,20 @@ private fun CommercialBreakBumperScreen(
                 imageVector = Icons.Filled.LiveTv,
                 contentDescription = null,
                 tint = CyanAccent,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = stringResource(R.string.zing_tv_break_headline),
                 color = CyanAccent,
-                fontSize = 11.5.sp,
+                fontSize = if (compactInPreview) 10.5.sp else 11.5.sp,
                 fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 1.1.sp
+                letterSpacing = 1.sp
             )
             if (snapshot.totalBreaksInProgram > 1) {
                 Text(
                     text = "• ${snapshot.breakNumber}/${snapshot.totalBreaksInProgram}",
                     color = TextSlate,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -618,50 +1364,51 @@ private fun CommercialBreakBumperScreen(
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
-                .widthIn(max = 420.dp),
+                .widthIn(max = if (compactInPreview) 280.dp else 420.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(if (compactInPreview) 8.dp else 16.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.zing_tv_logo),
                 contentDescription = stringResource(R.string.zing_tv_title),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
-                    .fillMaxWidth(0.66f)
-                    .widthIn(max = 320.dp)
+                    .fillMaxWidth(if (compactInPreview) 0.50f else 0.66f)
+                    .widthIn(max = if (compactInPreview) 180.dp else 320.dp)
                     .wrapContentHeight()
                     .testTag("zing_tv_break_logo")
             )
 
-            Text(
-                text = stringResource(R.string.zing_tv_break_subtext),
-                color = TextWhite.copy(alpha = 0.9f),
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center
-            )
-
-            Text(
-                text = snapshot.program.title,
-                color = TextSlate,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
+            if (!compactInPreview) {
+                Text(
+                    text = stringResource(R.string.zing_tv_break_subtext),
+                    color = TextWhite.copy(alpha = 0.9f),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = snapshot.program.title,
+                    color = TextSlate,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
 
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .widthIn(max = 360.dp)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
+                .fillMaxWidth(if (compactInPreview) 0.85f else 1f)
+                .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xA60E1228))
-                .border(1.dp, VioletBright.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .border(1.dp, VioletBright.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = if (compactInPreview) 8.dp else 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(if (compactInPreview) 6.dp else 10.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -670,7 +1417,7 @@ private fun CommercialBreakBumperScreen(
                 Text(
                     text = "BACK IN",
                     color = TextSlate,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.sp
                 )
@@ -678,7 +1425,7 @@ private fun CommercialBreakBumperScreen(
                     text = countdownText,
                     color = GoldHdLight,
                     fontFamily = OutfitFontFamily,
-                    fontSize = 24.sp,
+                    fontSize = if (compactInPreview) 18.sp else 24.sp,
                     fontWeight = FontWeight.Black,
                     modifier = Modifier.testTag("zing_tv_break_countdown")
                 )
@@ -690,8 +1437,232 @@ private fun CommercialBreakBumperScreen(
                 trackColor = Color(0xFF1D2345),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(6.dp)
+                    .height(5.dp)
                     .clip(RoundedCornerShape(999.dp))
+            )
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun ZingTvCornerPromoOverlay(
+    promo: ZingTvPromoOverlayState,
+    compact: Boolean,
+    isPreviewFallbackMode: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var promoPlayerHasError by remember(promo.slotId, promo.video.mediaUrl) {
+        mutableStateOf(false)
+    }
+
+    val promoPlayer: ExoPlayer? = remember(context, promo.slotId, promo.video.mediaUrl, isPreviewFallbackMode) {
+        if (isPreviewFallbackMode) {
+            null
+        } else {
+            runCatching {
+                val promoLoadControl = DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(1_500, 12_000, 200, 400)
+                    .build()
+                ExoPlayer.Builder(context)
+                    .setLoadControl(promoLoadControl)
+                    .build().apply {
+                        volume = 0f
+                        repeatMode = Player.REPEAT_MODE_ALL
+                        setMediaItem(MediaItem.fromUri(Uri.parse(promo.video.mediaUrl)))
+                        prepare()
+                        if (promo.clipOffsetsMs.isNotEmpty()) {
+                            seekTo(promo.clipOffsetsMs.first())
+                        }
+                        playWhenReady = true
+                    }
+            }.getOrNull()
+        }
+    }
+
+    DisposableEffect(promoPlayer) {
+        if (promoPlayer != null) {
+            val listener = object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    promoPlayerHasError = true
+                }
+            }
+            promoPlayer.addListener(listener)
+            onDispose {
+                runCatching {
+                    promoPlayer.removeListener(listener)
+                    promoPlayer.stop()
+                    promoPlayer.clearMediaItems()
+                    promoPlayer.release()
+                }
+            }
+        } else {
+            onDispose {}
+        }
+    }
+
+    // Cycle short preview clips from the scheduled video alternating with a compact title spotlight
+    var cycleStep by remember(promo.slotId) { mutableIntStateOf(0) }
+    val showTitleSlate = (cycleStep % 2) == 1
+    val clipOffsets = promo.clipOffsetsMs.ifEmpty { listOf(0L) }
+    val currentClipIdx = (cycleStep / 2) % clipOffsets.size
+
+    LaunchedEffect(promo.slotId, clipOffsets) {
+        while (true) {
+            delay(if ((cycleStep % 2) == 0) 3_600L else 2_000L)
+            cycleStep += 1
+            val nextClipMode = (cycleStep % 2) == 0
+            if (nextClipMode && promoPlayer != null && !promoPlayerHasError) {
+                val offset = clipOffsets[(cycleStep / 2) % clipOffsets.size]
+                runCatching {
+                    promoPlayer.seekTo(offset)
+                    promoPlayer.playWhenReady = true
+                }
+            }
+        }
+    }
+
+    val cardWidth = if (compact) 128.dp else 166.dp
+    val countdownText = ZingTvScheduler.formatPromoCountdown(promo.remainingMs)
+
+    Column(
+        modifier = modifier
+            .width(cardWidth)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xE00A0F24))
+            .border(1.dp, CyanAccent.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
+            .testTag("zing_tv_corner_promo_box"),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // 16:9 Mini Preview Viewport cycling short video clips <-> title badge slate
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(Color.Black)
+                .clipToBounds()
+                .testTag("zing_tv_promo_clip_stage"),
+            contentAlignment = Alignment.Center
+        ) {
+            AnimatedContent(
+                targetState = showTitleSlate || promoPlayer == null || promoPlayerHasError,
+                transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(260)) },
+                label = "promoClipTitleCycle"
+            ) { renderTitleSlate ->
+                if (renderTitleSlate || promoPlayer == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0xFF141B4D), Color(0xFF0A0E26))
+                                )
+                            )
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.zing_tv_promo_coming_up),
+                                color = GoldHdLight,
+                                fontSize = if (compact) 8.sp else 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp
+                            )
+                            Text(
+                                text = promo.video.title,
+                                color = TextWhite,
+                                fontSize = if (compact) 9.5.sp else 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    key(promo.slotId) {
+                        ContentFrame(
+                            player = promoPlayer,
+                            modifier = Modifier.fillMaxSize(),
+                            surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                }
+            }
+
+            // Small corner micro-pill indicating Coming Up / Clip index
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xBF080C1C))
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(GoldHdLight)
+                )
+                Text(
+                    text = if (showTitleSlate) "NEXT" else "CLIP ${currentClipIdx + 1}",
+                    color = TextWhite,
+                    fontSize = 7.5.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+
+        // Small Title Badge below clip frame
+        Text(
+            text = promo.video.title,
+            color = TextWhite,
+            fontSize = if (compact) 9.5.sp else 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF121A3D))
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+                .testTag("zing_tv_promo_title_badge")
+        )
+
+        // Live Countdown Timer strictly below the Corner Promo Box
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF070B19))
+                .padding(horizontal = 6.dp, vertical = if (compact) 4.dp else 5.dp)
+                .testTag("zing_tv_promo_countdown"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Timer,
+                contentDescription = null,
+                tint = GoldHdLight,
+                modifier = Modifier.size(if (compact) 11.dp else 13.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "STARTS IN $countdownText",
+                color = GoldHdLight,
+                fontFamily = OutfitFontFamily,
+                fontSize = if (compact) 9.5.sp else 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.4.sp,
+                maxLines = 1
             )
         }
     }
@@ -700,6 +1671,9 @@ private fun CommercialBreakBumperScreen(
 @Composable
 private fun NoTvShowsBroadcastScreen(
     moviesAvailableCount: Int,
+    profile: ZingScreenProfile,
+    promoOverlay: ZingTvPromoOverlayState? = null,
+    isPreviewFallbackMode: Boolean = false,
     onBack: () -> Unit
 ) {
     Box(
@@ -710,12 +1684,23 @@ private fun NoTvShowsBroadcastScreen(
             )
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(24.dp)
+            .padding(profile.horizontalPadding)
             .testTag("zing_tv_empty_screen"),
         contentAlignment = Alignment.Center
     ) {
+        promoOverlay?.let { promo ->
+            ZingTvCornerPromoOverlay(
+                promo = promo,
+                compact = false,
+                isPreviewFallbackMode = isPreviewFallbackMode,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .zIndex(4f)
+            )
+        }
+
         Column(
-            modifier = Modifier.widthIn(max = 380.dp),
+            modifier = Modifier.widthIn(max = 420.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -724,13 +1709,13 @@ private fun NoTvShowsBroadcastScreen(
                 contentDescription = stringResource(R.string.zing_tv_title),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
-                    .width(200.dp)
+                    .width((200f * profile.iconScale).dp)
                     .wrapContentHeight()
             )
             Text(
                 text = stringResource(R.string.zing_tv_no_shows),
                 color = TextWhite,
-                fontSize = 17.sp,
+                fontSize = (17f * profile.textScale).sp,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
             )
@@ -741,7 +1726,7 @@ private fun NoTvShowsBroadcastScreen(
                     "Add TV shows or episodes (15–59 min or in a TV Shows folder) to broadcast 24/7, plus movies for the daily 8:00 PM slot."
                 },
                 color = TextSlate,
-                fontSize = 13.sp,
+                fontSize = (13f * profile.textScale).sp,
                 textAlign = TextAlign.Center,
                 lineHeight = 19.sp
             )
