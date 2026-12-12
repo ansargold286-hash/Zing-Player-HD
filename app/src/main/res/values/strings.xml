@@ -62,4 +62,5 @@
     <string name="tv_schedule_promo_toggle_label">Show Promo &amp; Countdown</string>
     <string name="tv_schedule_promo_toggle_desc">Display corner preview clips, title badge &amp; live countdown on Zing TV until broadcast begins</string>
     <string name="zing_tv_promo_coming_up">COMING UP</string>
+    <string name="zing_tv_coming_up_next_banner_desc">Zing TV Coming Up Next broadcast banner</string>
 </resources>

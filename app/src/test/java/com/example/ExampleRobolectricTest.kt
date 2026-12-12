@@ -4768,7 +4768,218 @@ class ExampleRobolectricTest {
             disposeViewModelForTest(viewModel)
         }
     }
+
+    @Test
+    fun `zing tv pre-break window triggers 12s before every break across tv shows dramas and daily movies`() {
+        val tz = java.util.TimeZone.getTimeZone("UTC")
+        val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val videos = sampleVideos()
+        val library = ZingTvScheduler.extractChannelLibrary(videos)
+
+        // 1) Verify TV show with multiple breaks triggers pre-break bumper BEFORE EVERY break
+        val tvShow = library.tvShows.first { it.id == "tv1" }
+        val tvBreaksSec = ZingTvScheduler.computeBreakPointsSec(tvShow.durationSec)
+        assertTrue("Expected at least 2 breaks in tv1", tvBreaksSec.size >= 2)
+
+        val daytimeLoopStartMs = dayStartMs + (14 * 3600) * 1000L
+        var tvCursorMs = daytimeLoopStartMs
+        // Advance until tv1 starts playing cleanly
+        while (true) {
+            val snap = ZingTvScheduler.resolveAt(tvCursorMs, library, tz)
+            if (snap is com.example.model.ZingTvBroadcastSnapshot.Playing &&
+                snap.program.id == tvShow.id &&
+                snap.contentPositionMs == 0L
+            ) {
+                break
+            }
+            tvCursorMs += 1_000L
+            if (tvCursorMs > daytimeLoopStartMs + 4_000_000L) break
+        }
+        val tvWindow = ZingTvScheduler.resolveActiveWindowAt(daytimeLoopStartMs, library, emptyList(), tz)!!
+        val tvProgramStartMs = tvWindow.startEpochMs
+        assertEquals(tvShow.id, tvWindow.program.id)
+
+        tvBreaksSec.forEachIndexed { idx, breakContentSec ->
+            val slotOffsetMs = breakContentSec * 1000L + idx * ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
+            val breakEpochMs = tvProgramStartMs + slotOffsetMs
+
+            // 18s before break -> outside 12s pre-break window
+            val outsideSnap = ZingTvScheduler.resolveAt(breakEpochMs - 18_000L, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertFalse("Should not activate pre-break bumper 18s early", outsideSnap.isPreBreakBumperActive)
+            assertEquals(18_000L, outsideSnap.msUntilNextBreak)
+            assertEquals(idx + 1, outsideSnap.upcomingBreakIndex)
+
+            // 12s and 3s before break -> inside pre-break window (10–15s closing clip)
+            val entrySnap = ZingTvScheduler.resolveAt(breakEpochMs - 12_000L, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertTrue("Should activate pre-break bumper at 12s before break #${idx + 1}", entrySnap.isPreBreakBumperActive)
+            assertEquals(12_000L, entrySnap.msUntilNextBreak)
+            assertEquals(idx + 1, entrySnap.upcomingBreakIndex)
+
+            val closingSnap = ZingTvScheduler.resolveAt(breakEpochMs - 3_000L, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertTrue("Should stay active at 3s before break #${idx + 1}", closingSnap.isPreBreakBumperActive)
+            assertEquals(3_000L, closingSnap.msUntilNextBreak)
+
+            // At exact break timestamp -> transitions into CommercialBreak
+            val breakSnap = ZingTvScheduler.resolveAt(breakEpochMs, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.CommercialBreak
+            assertEquals(idx + 1, breakSnap.breakNumber)
+        }
+
+        // 2) Verify Daily 8:00 PM Movie triggers pre-break bumper BEFORE EVERY movie break
+        val movie = library.movies.first { it.id == "movie1" }
+        val movieBreaksSec = ZingTvScheduler.computeBreakPointsSec(movie.durationSec)
+        assertTrue("Expected multiple breaks in feature movie", movieBreaksSec.size >= 3)
+        val movieStartMs = dayStartMs + (20 * 3600) * 1000L
+
+        movieBreaksSec.forEachIndexed { idx, breakContentSec ->
+            val breakEpochMs = movieStartMs + breakContentSec * 1000L + idx * ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
+            val preBreakMovie = ZingTvScheduler.resolveAt(breakEpochMs - 10_000L, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertTrue(preBreakMovie.isMovieSlot)
+            assertEquals(movie.id, preBreakMovie.program.id)
+            assertTrue(
+                "Expected pre-break bumper 10s before movie break #${idx + 1}",
+                preBreakMovie.isPreBreakBumperActive
+            )
+            assertEquals(idx + 1, preBreakMovie.upcomingBreakIndex)
+        }
+
+        // After all breaks in movie finish -> final segment has no upcoming break
+        val lastMovieBreakSec = movieBreaksSec.last()
+        val afterAllMovieBreaksMs = movieStartMs +
+            lastMovieBreakSec * 1000L +
+            movieBreaksSec.size * ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS +
+            15_000L
+        val finalMovieSnap = ZingTvScheduler.resolveAt(afterAllMovieBreaksMs, library, tz)
+            as com.example.model.ZingTvBroadcastSnapshot.Playing
+        assertFalse(finalMovieSnap.isPreBreakBumperActive)
+        assertNull(finalMovieSnap.msUntilNextBreak)
+    }
+
+    @Test
+    fun `zing tv pre-break Coming Up Next banner and transition fx trigger before multiple breaks on shows and movies without blocking fullscreen button`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val videos = sampleVideos()
+            val library = ZingTvScheduler.extractChannelLibrary(videos)
+            val tvWindow = ZingTvScheduler.resolveActiveWindowAt(
+                nowEpochMs = dayStartMs + (14 * 3600) * 1000L,
+                library = library,
+                customSchedules = emptyList(),
+                timeZone = tz
+            )!!
+            val tvBreaksSec = ZingTvScheduler.computeBreakPointsSec(tvWindow.program.durationSec)
+            assertTrue(tvBreaksSec.size >= 2)
+
+            val break1Ms = tvWindow.startEpochMs + tvBreaksSec[0] * 1000L
+            val break2Ms = tvWindow.startEpochMs +
+                tvBreaksSec[1] * 1000L +
+                ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
+
+            // Daily 8:00 PM Movie Break #1
+            val movie = library.movies.first { it.id == "movie1" }
+            val movieBreaksSec = ZingTvScheduler.computeBreakPointsSec(movie.durationSec)
+            val movieBreak1Ms = dayStartMs + (20 * 3600) * 1000L + movieBreaksSec[0] * 1000L
+
+            var mockNowMs = break1Ms - 20_000L
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(videos)
+            viewModel.openZingTv()
+
+            var fullScreenState by mutableStateOf(false)
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = fullScreenState,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // 1) Outside 12s pre-break window -> Coming Up Next banner & transition fx hidden
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertDoesNotExist()
+
+            // 2) Enter 11s before Break #1 in Guide Preview -> banner, artwork, countdown & transition fx appear,
+            //    and fullscreen button remains completely clear & visible
+            mockNowMs = break1Ms - 11_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed().getBoundsInRoot()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_countdown_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("BREAK IN 11s", substring = true).assertIsDisplayed()
+            val fsBtnBounds = composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(
+                "Pre-break banner right edge (${bannerBounds.right}) must not overlap fullscreen button (${fsBtnBounds.left})",
+                bannerBounds.right <= fsBtnBounds.left + 4.dp
+            )
+
+            // 3) Timer reaches 0 -> cuts smoothly into Commercial Break #1 and hides pre-break bumper
+            mockNowMs = break1Ms
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertDoesNotExist()
+
+            // 4) Advance to 10s before Break #2 of same program -> automatically re-triggers!
+            mockNowMs = break2Ms - 10_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
+            composeTestRule.onNodeWithText("BREAK IN 10s", substring = true).assertIsDisplayed()
+
+            // 5) Full-Screen Daily 8 PM Movie at 11s before Break #1 -> triggers on movies too!
+            fullScreenState = true
+            mockNowMs = movieBreak1Ms - 11_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
+            composeTestRule.onNodeWithText("BREAK IN 11s", substring = true).assertIsDisplayed()
+
+            // And hides seamlessly when the movie enters Commercial Break
+            mockNowMs = movieBreak1Ms
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
 }
+
 
 
 

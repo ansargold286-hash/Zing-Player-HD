@@ -68,7 +68,10 @@ sealed interface ZingTvBroadcastSnapshot {
         val contentDurationMs: Long,
         val upNextTitle: String?,
         val totalBreaksInProgram: Int,
-        val completedBreaksInProgram: Int
+        val completedBreaksInProgram: Int,
+        val msUntilNextBreak: Long? = null,
+        val upcomingBreakIndex: Int? = null,
+        val isPreBreakBumperActive: Boolean = false
     ) : ZingTvBroadcastSnapshot
 
     data class CommercialBreak(
@@ -93,6 +96,7 @@ object ZingTvScheduler {
 
     const val COMMERCIAL_BREAK_DURATION_SEC: Long = 120L
     const val COMMERCIAL_BREAK_DURATION_MS: Long = COMMERCIAL_BREAK_DURATION_SEC * 1000L
+    const val PRE_BREAK_BUMPER_WINDOW_MS: Long = 12_000L // Triggers 12s (within 10–15s) before every commercial break
     private const val TARGET_CONTENT_CHUNK_SEC: Long = 540L // ~9 minutes between commercial breaks
     private const val DEFAULT_TV_FALLBACK_SEC: Long = 1800L
     private const val DEFAULT_MOVIE_FALLBACK_SEC: Long = 5400L
@@ -820,6 +824,8 @@ object ZingTvScheduler {
             val chunkMs = (breakContentMs - cursorContentMs).coerceAtLeast(0L)
             if (elapsedInSlotMs < cursorSlotMs + chunkMs) {
                 val contentOffsetMs = cursorContentMs + (elapsedInSlotMs - cursorSlotMs)
+                val msToBreak = (breakContentMs - contentOffsetMs).coerceAtLeast(0L)
+                val effectivePreBreakWindowMs = minOf(PRE_BREAK_BUMPER_WINDOW_MS, chunkMs)
                 return ZingTvBroadcastSnapshot.Playing(
                     program = program,
                     contentType = contentType,
@@ -828,7 +834,10 @@ object ZingTvScheduler {
                     contentDurationMs = contentDurationMs,
                     upNextTitle = upNextTitle,
                     totalBreaksInProgram = breakPointsMs.size,
-                    completedBreaksInProgram = completedBreaks
+                    completedBreaksInProgram = completedBreaks,
+                    msUntilNextBreak = msToBreak,
+                    upcomingBreakIndex = index + 1,
+                    isPreBreakBumperActive = msToBreak in 1L..effectivePreBreakWindowMs
                 )
             }
             cursorSlotMs += chunkMs

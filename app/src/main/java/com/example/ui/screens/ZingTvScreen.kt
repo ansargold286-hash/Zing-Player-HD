@@ -10,14 +10,22 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -84,8 +92,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -129,6 +140,7 @@ import com.example.ui.theme.TextSlate
 import com.example.ui.theme.TextWhite
 import com.example.ui.theme.VioletBright
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -319,32 +331,22 @@ fun ZingTvScreen(
         } else if (isFullScreen) {
             // Full-Screen Live Broadcast Mode
             Box(modifier = Modifier.fillMaxSize()) {
-                if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
-                    CommercialBreakBumperScreen(
-                        snapshot = snapshot,
-                        compactInPreview = false,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .zIndex(3f)
-                    )
-                } else {
-                    ZingTvLiveVideoStageBox(
-                        player = player,
-                        uiState = uiState,
-                        snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
-                        resolvedAspectRatio = resolvedAspectRatio,
-                        profile = profile,
-                        compactHeaderMode = false,
-                        showFullscreenToggle = false,
-                        showLiveOverlay = showLiveOverlay,
-                        isLandscapeOrientation = isLandscapeOrientation,
-                        onLiveClick = registerTouchInteraction,
-                        onToggleFullScreen = toggleFullScreenMode,
-                        onToggleRotate = toggleOrientation,
-                        onBack = handleBackNavigation,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                ZingTvStageOrBreakContent(
+                    player = player,
+                    uiState = uiState,
+                    snapshot = snapshot,
+                    resolvedAspectRatio = resolvedAspectRatio,
+                    profile = profile,
+                    compactInPreview = false,
+                    showLiveOverlay = showLiveOverlay,
+                    isLandscapeOrientation = isLandscapeOrientation,
+                    onLiveClick = registerTouchInteraction,
+                    onToggleFullScreen = toggleFullScreenMode,
+                    onToggleRotate = toggleOrientation,
+                    onBack = handleBackNavigation,
+                    label = "fullScreenBreakTransition",
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 if (snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
                     uiState.zingTvPromoOverlay?.let { promo ->
@@ -530,30 +532,22 @@ private fun ZingTvGuideBroadcastLayout(
                             .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
                             .background(Color.Black)
                     ) {
-                        if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
-                            CommercialBreakBumperScreen(
-                                snapshot = snapshot,
-                                compactInPreview = true,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            ZingTvLiveVideoStageBox(
-                                player = player,
-                                uiState = uiState,
-                                snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
-                                resolvedAspectRatio = resolvedAspectRatio,
-                                profile = profile,
-                                compactHeaderMode = true,
-                                showFullscreenToggle = false,
-                                showLiveOverlay = showLiveOverlay,
-                                isLandscapeOrientation = isLandscapeOrientation,
-                                onLiveClick = onLiveClick,
-                                onToggleFullScreen = onToggleFullScreen,
-                                onToggleRotate = onToggleRotate,
-                                onBack = onBack,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
+                        ZingTvStageOrBreakContent(
+                            player = player,
+                            uiState = uiState,
+                            snapshot = snapshot,
+                            resolvedAspectRatio = resolvedAspectRatio,
+                            profile = profile,
+                            compactInPreview = true,
+                            showLiveOverlay = showLiveOverlay,
+                            isLandscapeOrientation = isLandscapeOrientation,
+                            onLiveClick = onLiveClick,
+                            onToggleFullScreen = onToggleFullScreen,
+                            onToggleRotate = onToggleRotate,
+                            onBack = onBack,
+                            label = "wideGuideBreakTransition",
+                            modifier = Modifier.fillMaxSize()
+                        )
 
                         ZingTvPreviewFrameControls(
                             profile = profile,
@@ -635,30 +629,22 @@ private fun ZingTvGuideBroadcastLayout(
                     .background(Color.Black)
                     .testTag("zing_tv_preview_frame")
             ) {
-                if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
-                    CommercialBreakBumperScreen(
-                        snapshot = snapshot,
-                        compactInPreview = true,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    ZingTvLiveVideoStageBox(
-                        player = player,
-                        uiState = uiState,
-                        snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
-                        resolvedAspectRatio = resolvedAspectRatio,
-                        profile = profile,
-                        compactHeaderMode = true,
-                        showFullscreenToggle = false,
-                        showLiveOverlay = showLiveOverlay,
-                        isLandscapeOrientation = isLandscapeOrientation,
-                        onLiveClick = onLiveClick,
-                        onToggleFullScreen = onToggleFullScreen,
-                        onToggleRotate = onToggleRotate,
-                        onBack = onBack,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                ZingTvStageOrBreakContent(
+                    player = player,
+                    uiState = uiState,
+                    snapshot = snapshot,
+                    resolvedAspectRatio = resolvedAspectRatio,
+                    profile = profile,
+                    compactInPreview = true,
+                    showLiveOverlay = showLiveOverlay,
+                    isLandscapeOrientation = isLandscapeOrientation,
+                    onLiveClick = onLiveClick,
+                    onToggleFullScreen = onToggleFullScreen,
+                    onToggleRotate = onToggleRotate,
+                    onBack = onBack,
+                    label = "compactGuideBreakTransition",
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 // Expand / Full-screen button stays permanently visible during portrait playback AND breaks
                 ZingTvPreviewFrameControls(
@@ -924,6 +910,67 @@ private fun ZingTvScheduleBarList(
     }
 }
 
+@Composable
+private fun ZingTvStageOrBreakContent(
+    player: Player,
+    uiState: ZingUiState,
+    snapshot: ZingTvBroadcastSnapshot?,
+    resolvedAspectRatio: Float,
+    profile: ZingScreenProfile,
+    compactInPreview: Boolean,
+    showLiveOverlay: Boolean,
+    isLandscapeOrientation: Boolean,
+    onLiveClick: () -> Unit,
+    onToggleFullScreen: () -> Unit,
+    onToggleRotate: () -> Unit,
+    onBack: () -> Unit,
+    label: String,
+    modifier: Modifier = Modifier
+) {
+    var lastBreakSnapshot by remember { mutableStateOf<ZingTvBroadcastSnapshot.CommercialBreak?>(null) }
+    if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
+        lastBreakSnapshot = snapshot
+    }
+
+    AnimatedContent(
+        targetState = snapshot is ZingTvBroadcastSnapshot.CommercialBreak,
+        transitionSpec = {
+            fadeIn(tween(340, easing = FastOutSlowInEasing)) togetherWith
+                fadeOut(tween(320, easing = FastOutSlowInEasing))
+        },
+        label = label,
+        modifier = modifier
+    ) { inBreak ->
+        val breakSnapshot = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak) ?: lastBreakSnapshot
+        if (inBreak && breakSnapshot != null) {
+            CommercialBreakBumperScreen(
+                snapshot = breakSnapshot,
+                compactInPreview = compactInPreview,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (!compactInPreview) Modifier.zIndex(3f) else Modifier)
+            )
+        } else {
+            ZingTvLiveVideoStageBox(
+                player = player,
+                uiState = uiState,
+                snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
+                resolvedAspectRatio = resolvedAspectRatio,
+                profile = profile,
+                compactHeaderMode = compactInPreview,
+                showFullscreenToggle = false,
+                showLiveOverlay = showLiveOverlay,
+                isLandscapeOrientation = isLandscapeOrientation,
+                onLiveClick = onLiveClick,
+                onToggleFullScreen = onToggleFullScreen,
+                onToggleRotate = onToggleRotate,
+                onBack = onBack,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun ZingTvLiveVideoStageBox(
@@ -942,6 +989,63 @@ private fun ZingTvLiveVideoStageBox(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isPreBreakActive = snapshot?.isPreBreakBumperActive == true
+    val msUntilNextBreak = snapshot?.msUntilNextBreak
+    val preBreakTriggerKey = "${snapshot?.program?.id.orEmpty()}_${snapshot?.upcomingBreakIndex ?: 0}"
+
+    val impactPulse = remember(preBreakTriggerKey) { Animatable(0f) }
+    val lightSweepProgress = remember(preBreakTriggerKey) { Animatable(-0.35f) }
+    val stageLiftFraction = remember { Animatable(0f) }
+
+    LaunchedEffect(isPreBreakActive, preBreakTriggerKey) {
+        if (isPreBreakActive) {
+            impactPulse.snapTo(0f)
+            lightSweepProgress.snapTo(-0.35f)
+            launch {
+                // Star Plus / Star Utsav style broadcast stinger punch: crisp zoom hit + elastic settle
+                impactPulse.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                )
+                impactPulse.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                )
+            }
+            launch {
+                lightSweepProgress.animateTo(
+                    targetValue = 1.45f,
+                    animationSpec = tween(durationMillis = 820, easing = FastOutSlowInEasing)
+                )
+            }
+            launch {
+                stageLiftFraction.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                )
+            }
+        } else {
+            impactPulse.snapTo(0f)
+            lightSweepProgress.snapTo(-0.35f)
+            stageLiftFraction.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+            )
+        }
+    }
+
+    val cutFlashAlpha = if (isPreBreakActive && msUntilNextBreak != null && msUntilNextBreak in 1L..700L) {
+        ((700L - msUntilNextBreak) / 700f).coerceIn(0f, 1f) * 0.48f
+    } else {
+        0f
+    }
+
     Box(
         modifier = modifier
             .clipToBounds()
@@ -951,6 +1055,15 @@ private fun ZingTvLiveVideoStageBox(
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
+                .graphicsLayer {
+                    val pulse = impactPulse.value
+                    val lift = stageLiftFraction.value
+                    val punchScale = 1f + (0.055f * pulse) - (0.018f * lift * (1f - pulse))
+                    scaleX = punchScale
+                    scaleY = punchScale
+                    rotationZ = -0.85f * pulse
+                    translationY = -lift * (if (compactHeaderMode) 5.dp.toPx() else 10.dp.toPx())
+                }
                 .zIndex(0f),
             contentAlignment = Alignment.Center
         ) {
@@ -1022,6 +1135,19 @@ private fun ZingTvLiveVideoStageBox(
             }
         }
 
+        // Star Plus / Star Utsav style pre-break stinger light-sweep + broadcast cut flash overlay
+        if (isPreBreakActive) {
+            ZingTvPreBreakTransitionOverlay(
+                impactPulse = impactPulse.value,
+                lightSweepProgress = lightSweepProgress.value,
+                cutFlashAlpha = cutFlashAlpha,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1.8f)
+                    .testTag("zing_tv_pre_break_transition_fx")
+            )
+        }
+
         // Permanent VIP Top-Left ZING TV channel logo watermark (always visible during broadcast)
         Image(
             painter = painterResource(id = R.drawable.zing_tv_logo),
@@ -1044,6 +1170,51 @@ private fun ZingTvLiveVideoStageBox(
                 .wrapContentHeight()
                 .testTag("zing_tv_watermark_logo")
         )
+
+        // Animated Lower "Zing TV Coming Up Next" Banner (last 10–15s clip before EVERY break)
+        var lastBannerTitle by remember { mutableStateOf("") }
+        if (snapshot != null && isPreBreakActive) {
+            lastBannerTitle = snapshot.program.title
+        }
+        AnimatedVisibility(
+            visible = isPreBreakActive,
+            enter = slideInVertically(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                initialOffsetY = { fullHeight -> fullHeight + (fullHeight / 2) }
+            ) + fadeIn(tween(220)),
+            exit = slideOutVertically(
+                animationSpec = tween(240, easing = FastOutSlowInEasing),
+                targetOffsetY = { fullHeight -> fullHeight }
+            ) + fadeOut(tween(220)),
+            modifier = if (compactHeaderMode) {
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .zIndex(3f)
+                    .padding(start = 8.dp, end = 64.dp, bottom = 6.dp)
+            } else {
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .zIndex(3f)
+                    .navigationBarsPadding()
+                    .windowInsetsPadding(
+                        WindowInsets.displayCutout.only(
+                            WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal
+                        )
+                    )
+                    .padding(start = 20.dp, end = 20.dp, bottom = 12.dp)
+            }
+        ) {
+            ZingTvPreBreakComingUpBanner(
+                programTitle = snapshot?.program?.title ?: lastBannerTitle,
+                msUntilBreak = snapshot?.msUntilNextBreak ?: 0L,
+                compact = compactHeaderMode,
+                isLandscape = isLandscapeOrientation || profile.isLandscape,
+                profile = profile
+            )
+        }
 
         if (!showFullscreenToggle && !compactHeaderMode) {
             // Full-Screen Mode Overlay: hidden by default, shows on tap and auto-hides after 5 seconds.
@@ -1079,6 +1250,248 @@ private fun ZingTvLiveVideoStageBox(
                     .align(Alignment.BottomEnd)
                     .zIndex(4f)
                     .padding(end = 10.dp, bottom = 10.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZingTvPreBreakTransitionOverlay(
+    impactPulse: Float,
+    lightSweepProgress: Float,
+    cutFlashAlpha: Float,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        // Bottom broadcast aura for lower Coming Up Next banner separation
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color.Transparent,
+                    Color(0x880B1033),
+                    Color(0xCC06091F)
+                ),
+                startY = h * 0.42f,
+                endY = h
+            )
+        )
+
+        // Impact pulse neon-violet edge flash on stinger hit
+        if (impactPulse > 0.01f) {
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.22f * impactPulse),
+                        CyanAccent.copy(alpha = 0.16f * impactPulse),
+                        VioletBright.copy(alpha = 0.12f * impactPulse),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.5f, h * 0.6f),
+                    radius = maxOf(w, h) * 0.78f
+                )
+            )
+        }
+
+        // Diagonal Star-Plus style prism sweep across frame
+        if (lightSweepProgress in -0.3f..1.42f) {
+            val beamWidth = w * 0.22f
+            val slant = w * 0.18f
+            val centerX = w * lightSweepProgress
+            val path = Path().apply {
+                moveTo(centerX - beamWidth * 0.5f, 0f)
+                lineTo(centerX + beamWidth * 0.5f, 0f)
+                lineTo(centerX + beamWidth * 0.5f - slant, h)
+                lineTo(centerX - beamWidth * 0.5f - slant, h)
+                close()
+            }
+            drawPath(
+                path = path,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        CyanAccent.copy(alpha = 0.34f),
+                        Color.White.copy(alpha = 0.54f),
+                        VioletBright.copy(alpha = 0.32f),
+                        Color.Transparent
+                    ),
+                    start = Offset(centerX - beamWidth * 0.6f, 0f),
+                    end = Offset(centerX + beamWidth * 0.6f, h)
+                )
+            )
+        }
+
+        // Final-moment cut glow right before commercial break starts
+        if (cutFlashAlpha > 0.005f) {
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        VioletBright.copy(alpha = cutFlashAlpha * 0.75f),
+                        Color.White.copy(alpha = cutFlashAlpha),
+                        CyanAccent.copy(alpha = cutFlashAlpha * 0.8f)
+                    )
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZingTvPreBreakComingUpBanner(
+    programTitle: String,
+    msUntilBreak: Long,
+    compact: Boolean,
+    isLandscape: Boolean,
+    profile: ZingScreenProfile,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "preBreakBannerMotion")
+    val bobY by infiniteTransition.animateFloat(
+        initialValue = -2.5f,
+        targetValue = 2.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bannerBobY"
+    )
+    val glideX by infiniteTransition.animateFloat(
+        initialValue = -4f,
+        targetValue = 4f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bannerGlideX"
+    )
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 0.99f,
+        targetValue = 1.032f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bannerPulseScale"
+    )
+    val tiltDeg by infiniteTransition.animateFloat(
+        initialValue = -0.65f,
+        targetValue = 0.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bannerTiltDeg"
+    )
+    val sheenOffset by infiniteTransition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "bannerSheen"
+    )
+
+    val countdownSec = ((msUntilBreak + 999L) / 1000L).coerceAtLeast(1L)
+    val maxBannerWidth = when {
+        compact -> (235f * profile.iconScale).dp
+        isLandscape -> (380f * profile.iconScale).dp
+        else -> (330f * profile.iconScale).dp
+    }
+
+    Column(
+        modifier = modifier
+            .widthIn(max = maxBannerWidth)
+            .graphicsLayer {
+                translationX = glideX * density
+                translationY = bobY * density
+                scaleX = pulseScale
+                scaleY = pulseScale
+                rotationZ = tiltDeg
+            }
+            .testTag("zing_tv_pre_break_banner"),
+        horizontalAlignment = if (compact) Alignment.Start else Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1200f / 308f)
+                .clip(RoundedCornerShape(if (compact) 8.dp else 12.dp))
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.zing_tv_coming_up_next_banner),
+                contentDescription = stringResource(R.string.zing_tv_coming_up_next_banner_desc),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("zing_tv_pre_break_banner_image")
+            )
+
+            // Glossy sweeping light highlight across the banner artwork
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                if (w > 0f && h > 0f) {
+                    val beamW = w * 0.16f
+                    val slant = w * 0.12f
+                    val cx = w * sheenOffset
+                    val sheenPath = Path().apply {
+                        moveTo(cx - beamW * 0.5f, 0f)
+                        lineTo(cx + beamW * 0.5f, 0f)
+                        lineTo(cx + beamW * 0.5f - slant, h)
+                        lineTo(cx - beamW * 0.5f - slant, h)
+                        close()
+                    }
+                    drawPath(
+                        path = sheenPath,
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color.White.copy(alpha = 0.24f),
+                                GoldHdLight.copy(alpha = 0.20f),
+                                Color.Transparent
+                            ),
+                            start = Offset(cx - beamW * 0.5f, 0f),
+                            end = Offset(cx + beamW * 0.5f, h)
+                        )
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0xD90A0F26))
+                .border(0.8.dp, CyanAccent.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
+                .padding(
+                    horizontal = if (compact) 8.dp else 12.dp,
+                    vertical = if (compact) 2.5.dp else 4.dp
+                )
+                .testTag("zing_tv_pre_break_countdown_badge"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 5.dp else 6.dp)
+                    .clip(CircleShape)
+                    .background(GoldHdLight)
+            )
+            Text(
+                text = "BREAK IN ${countdownSec}s • $programTitle",
+                color = TextWhite,
+                fontFamily = OutfitFontFamily,
+                fontSize = if (compact) (8.5f * profile.textScale).sp else (10.5f * profile.textScale).sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.3.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
