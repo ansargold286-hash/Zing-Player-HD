@@ -346,18 +346,24 @@ fun ZingTvScreen(
                     )
                 }
 
-                uiState.zingTvPromoOverlay?.let { promo ->
-                    ZingTvCornerPromoOverlay(
-                        promo = promo,
-                        compact = false,
-                        isPreviewFallbackMode = uiState.isPreviewFallbackMode,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .zIndex(5f)
-                            .navigationBarsPadding()
-                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.End))
-                            .padding(end = 14.dp, bottom = 14.dp)
-                    )
+                if (snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                    uiState.zingTvPromoOverlay?.let { promo ->
+                        ZingTvCornerPromoOverlay(
+                            promo = promo,
+                            compact = false,
+                            isLandscape = isLandscapeOrientation || profile.isLandscape,
+                            profile = profile,
+                            isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .zIndex(5f)
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                                .padding(
+                                    top = if (showLiveOverlay) 62.dp else 12.dp,
+                                    end = 14.dp
+                                )
+                        )
+                    }
                 }
             }
         } else {
@@ -538,7 +544,7 @@ private fun ZingTvGuideBroadcastLayout(
                                 resolvedAspectRatio = resolvedAspectRatio,
                                 profile = profile,
                                 compactHeaderMode = true,
-                                showFullscreenToggle = true,
+                                showFullscreenToggle = false,
                                 showLiveOverlay = showLiveOverlay,
                                 isLandscapeOrientation = isLandscapeOrientation,
                                 onLiveClick = onLiveClick,
@@ -549,16 +555,35 @@ private fun ZingTvGuideBroadcastLayout(
                             )
                         }
 
-                        uiState.zingTvPromoOverlay?.let { promo ->
-                            ZingTvCornerPromoOverlay(
-                                promo = promo,
-                                compact = true,
-                                isPreviewFallbackMode = uiState.isPreviewFallbackMode,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .zIndex(5f)
-                                    .padding(top = 8.dp, end = 8.dp)
-                            )
+                        ZingTvPreviewFrameControls(
+                            profile = profile,
+                            showLiveOverlay = showLiveOverlay,
+                            isLandscapeOrientation = isLandscapeOrientation,
+                            isMovieSlot = snapshot?.isMovieSlot == true,
+                            showLiveAndRotate = snapshot !is ZingTvBroadcastSnapshot.CommercialBreak,
+                            onLiveClick = onLiveClick,
+                            onToggleRotate = onToggleRotate,
+                            onToggleFullScreen = onToggleFullScreen,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .zIndex(4f)
+                                .padding(end = 10.dp, bottom = 10.dp)
+                        )
+
+                        if (snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                            uiState.zingTvPromoOverlay?.let { promo ->
+                                ZingTvCornerPromoOverlay(
+                                    promo = promo,
+                                    compact = true,
+                                    isLandscape = isLandscapeOrientation || profile.isLandscape,
+                                    profile = profile,
+                                    isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .zIndex(5f)
+                                        .padding(top = 8.dp, end = 10.dp)
+                                )
+                            }
                         }
                     }
 
@@ -624,7 +649,7 @@ private fun ZingTvGuideBroadcastLayout(
                         resolvedAspectRatio = resolvedAspectRatio,
                         profile = profile,
                         compactHeaderMode = true,
-                        showFullscreenToggle = true,
+                        showFullscreenToggle = false,
                         showLiveOverlay = showLiveOverlay,
                         isLandscapeOrientation = isLandscapeOrientation,
                         onLiveClick = onLiveClick,
@@ -635,16 +660,36 @@ private fun ZingTvGuideBroadcastLayout(
                     )
                 }
 
-                uiState.zingTvPromoOverlay?.let { promo ->
-                    ZingTvCornerPromoOverlay(
-                        promo = promo,
-                        compact = true,
-                        isPreviewFallbackMode = uiState.isPreviewFallbackMode,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .zIndex(5f)
-                            .padding(top = 8.dp, end = 8.dp)
-                    )
+                // Expand / Full-screen button stays permanently visible during portrait playback AND breaks
+                ZingTvPreviewFrameControls(
+                    profile = profile,
+                    showLiveOverlay = showLiveOverlay,
+                    isLandscapeOrientation = isLandscapeOrientation,
+                    isMovieSlot = snapshot?.isMovieSlot == true,
+                    showLiveAndRotate = snapshot !is ZingTvBroadcastSnapshot.CommercialBreak,
+                    onLiveClick = onLiveClick,
+                    onToggleRotate = onToggleRotate,
+                    onToggleFullScreen = onToggleFullScreen,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .zIndex(4f)
+                        .padding(end = 10.dp, bottom = 10.dp)
+                )
+
+                if (snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                    uiState.zingTvPromoOverlay?.let { promo ->
+                        ZingTvCornerPromoOverlay(
+                            promo = promo,
+                            compact = true,
+                            isLandscape = isLandscapeOrientation || profile.isLandscape,
+                            profile = profile,
+                            isPreviewFallbackMode = uiState.isPreviewFallbackMode,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .zIndex(5f)
+                                .padding(top = 8.dp, end = 10.dp)
+                        )
+                    }
                 }
             }
 
@@ -1000,63 +1045,7 @@ private fun ZingTvLiveVideoStageBox(
                 .testTag("zing_tv_watermark_logo")
         )
 
-        if (showFullscreenToggle) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .zIndex(4f)
-                    .padding(end = 10.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AnimatedVisibility(
-                    visible = showLiveOverlay,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(240))
-                ) {
-                    val infiniteTransition = rememberInfiniteTransition(label = "previewLivePulse")
-                    val dotAlpha by infiniteTransition.animateFloat(
-                        initialValue = 1f,
-                        targetValue = 0.35f,
-                        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
-                        label = "previewLiveDotAlpha"
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        LiveBadgePill(
-                            dotAlpha = dotAlpha,
-                            isMovieSlot = snapshot?.isMovieSlot == true,
-                            onClick = onLiveClick
-                        )
-                        ZingTvRotatePill(
-                            isLandscapeOrientation = isLandscapeOrientation,
-                            onClick = onToggleRotate
-                        )
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xB80A0D1C))
-                        .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onToggleFullScreen)
-                        .padding(8.dp)
-                        .testTag("zing_tv_fullscreen_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Fullscreen,
-                        contentDescription = stringResource(R.string.zing_tv_fullscreen_toggle),
-                        tint = TextWhite,
-                        modifier = Modifier.size((22f * profile.iconScale).dp)
-                    )
-                }
-            }
-        } else {
+        if (!showFullscreenToggle && !compactHeaderMode) {
             // Full-Screen Mode Overlay: hidden by default, shows on tap and auto-hides after 5 seconds.
             AnimatedVisibility(
                 visible = showLiveOverlay,
@@ -1076,6 +1065,89 @@ private fun ZingTvLiveVideoStageBox(
                     onBack = onBack
                 )
             }
+        } else if (showFullscreenToggle) {
+            ZingTvPreviewFrameControls(
+                profile = profile,
+                showLiveOverlay = showLiveOverlay,
+                isLandscapeOrientation = isLandscapeOrientation,
+                isMovieSlot = snapshot?.isMovieSlot == true,
+                showLiveAndRotate = true,
+                onLiveClick = onLiveClick,
+                onToggleRotate = onToggleRotate,
+                onToggleFullScreen = onToggleFullScreen,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .zIndex(4f)
+                    .padding(end = 10.dp, bottom = 10.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZingTvPreviewFrameControls(
+    profile: ZingScreenProfile,
+    showLiveOverlay: Boolean,
+    isLandscapeOrientation: Boolean,
+    isMovieSlot: Boolean,
+    showLiveAndRotate: Boolean,
+    onLiveClick: () -> Unit,
+    onToggleRotate: () -> Unit,
+    onToggleFullScreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (showLiveAndRotate) {
+            AnimatedVisibility(
+                visible = showLiveOverlay,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(240))
+            ) {
+                val infiniteTransition = rememberInfiniteTransition(label = "previewLivePulse")
+                val dotAlpha by infiniteTransition.animateFloat(
+                    initialValue = 1f,
+                    targetValue = 0.35f,
+                    animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+                    label = "previewLiveDotAlpha"
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LiveBadgePill(
+                        dotAlpha = dotAlpha,
+                        isMovieSlot = isMovieSlot,
+                        onClick = onLiveClick
+                    )
+                    ZingTvRotatePill(
+                        isLandscapeOrientation = isLandscapeOrientation,
+                        onClick = onToggleRotate
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xB80A0D1C))
+                .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(10.dp))
+                .clickable(onClick = onToggleFullScreen)
+                .padding(8.dp)
+                .testTag("zing_tv_fullscreen_button"),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Fullscreen,
+                contentDescription = stringResource(R.string.zing_tv_fullscreen_toggle),
+                tint = TextWhite,
+                modifier = Modifier.size((22f * profile.iconScale).dp)
+            )
         }
     }
 }
@@ -1401,12 +1473,19 @@ private fun CommercialBreakBumperScreen(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .then(
+                    if (compactInPreview) {
+                        Modifier.padding(horizontal = 54.dp)
+                    } else {
+                        Modifier
+                    }
+                )
                 .widthIn(max = 360.dp)
-                .fillMaxWidth(if (compactInPreview) 0.85f else 1f)
+                .fillMaxWidth(if (compactInPreview) 1f else 1f)
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xA60E1228))
                 .border(1.dp, VioletBright.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = if (compactInPreview) 8.dp else 14.dp),
+                .padding(horizontal = 14.dp, vertical = if (compactInPreview) 7.dp else 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(if (compactInPreview) 6.dp else 10.dp)
         ) {
@@ -1449,6 +1528,8 @@ private fun CommercialBreakBumperScreen(
 private fun ZingTvCornerPromoOverlay(
     promo: ZingTvPromoOverlayState,
     compact: Boolean,
+    isLandscape: Boolean,
+    profile: ZingScreenProfile,
     isPreviewFallbackMode: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -1523,19 +1604,24 @@ private fun ZingTvCornerPromoOverlay(
         }
     }
 
-    val cardWidth = if (compact) 128.dp else 166.dp
+    // Match the compact footprint of the opposite Zing TV channel logo in both portrait and landscape/tilted views
+    val cardWidth = when {
+        compact -> (78f * profile.iconScale).dp
+        isLandscape -> (88f * profile.iconScale).dp
+        else -> (96f * profile.iconScale).dp
+    }
     val countdownText = ZingTvScheduler.formatPromoCountdown(promo.remainingMs)
 
     Column(
         modifier = modifier
             .width(cardWidth)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xE00A0F24))
-            .border(1.dp, CyanAccent.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(7.dp))
+            .background(Color(0xDB0A0F24))
+            .border(0.8.dp, CyanAccent.copy(alpha = 0.72f), RoundedCornerShape(7.dp))
             .testTag("zing_tv_corner_promo_box"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // 16:9 Mini Preview Viewport cycling short video clips <-> title badge slate
+        // Compact 16:9 Mini Preview Viewport cycling short video clips <-> title badge slate
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1559,26 +1645,26 @@ private fun ZingTvCornerPromoOverlay(
                                     colors = listOf(Color(0xFF141B4D), Color(0xFF0A0E26))
                                 )
                             )
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
                         ) {
                             Text(
                                 text = stringResource(R.string.zing_tv_promo_coming_up),
                                 color = GoldHdLight,
-                                fontSize = if (compact) 8.sp else 9.sp,
+                                fontSize = if (compact || isLandscape) 6.5.sp else 7.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.8.sp
+                                letterSpacing = 0.5.sp
                             )
                             Text(
                                 text = promo.video.title,
                                 color = TextWhite,
-                                fontSize = if (compact) 9.5.sp else 11.sp,
+                                fontSize = if (compact || isLandscape) 7.5.sp else 8.sp,
                                 fontWeight = FontWeight.Bold,
-                                maxLines = 2,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 textAlign = TextAlign.Center
                             )
@@ -1596,27 +1682,27 @@ private fun ZingTvCornerPromoOverlay(
                 }
             }
 
-            // Small corner micro-pill indicating Coming Up / Clip index
+            // Tiny corner micro-pill indicating Coming Up / Clip index
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(4.dp)
+                    .padding(2.5.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0xBF080C1C))
-                    .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.5.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(5.dp)
+                        .size(4.dp)
                         .clip(CircleShape)
                         .background(GoldHdLight)
                 )
                 Text(
                     text = if (showTitleSlate) "NEXT" else "CLIP ${currentClipIdx + 1}",
                     color = TextWhite,
-                    fontSize = 7.5.sp,
+                    fontSize = 6.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
             }
@@ -1626,7 +1712,7 @@ private fun ZingTvCornerPromoOverlay(
         Text(
             text = promo.video.title,
             color = TextWhite,
-            fontSize = if (compact) 9.5.sp else 11.sp,
+            fontSize = if (compact || isLandscape) 7.5.sp else 8.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1634,16 +1720,16 @@ private fun ZingTvCornerPromoOverlay(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF121A3D))
-                .padding(horizontal = 6.dp, vertical = 3.dp)
+                .padding(horizontal = 4.dp, vertical = 1.5.dp)
                 .testTag("zing_tv_promo_title_badge")
         )
 
-        // Live Countdown Timer strictly below the Corner Promo Box
+        // Compact Countdown Timer strictly below the Corner Promo Box
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF070B19))
-                .padding(horizontal = 6.dp, vertical = if (compact) 4.dp else 5.dp)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
                 .testTag("zing_tv_promo_countdown"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
@@ -1652,17 +1738,18 @@ private fun ZingTvCornerPromoOverlay(
                 imageVector = Icons.Filled.Timer,
                 contentDescription = null,
                 tint = GoldHdLight,
-                modifier = Modifier.size(if (compact) 11.dp else 13.dp)
+                modifier = Modifier.size(if (compact || isLandscape) 9.dp else 10.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(3.dp))
             Text(
-                text = "STARTS IN $countdownText",
+                text = "IN $countdownText",
                 color = GoldHdLight,
                 fontFamily = OutfitFontFamily,
-                fontSize = if (compact) 9.5.sp else 11.sp,
+                fontSize = if (compact || isLandscape) 7.5.sp else 8.sp,
                 fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.4.sp,
-                maxLines = 1
+                letterSpacing = 0.2.sp,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -1691,7 +1778,9 @@ private fun NoTvShowsBroadcastScreen(
         promoOverlay?.let { promo ->
             ZingTvCornerPromoOverlay(
                 promo = promo,
-                compact = false,
+                compact = true,
+                isLandscape = profile.isLandscape,
+                profile = profile,
                 isPreviewFallbackMode = isPreviewFallbackMode,
                 modifier = Modifier
                     .align(Alignment.TopEnd)

@@ -4569,6 +4569,205 @@ class ExampleRobolectricTest {
             disposeViewModelForTest(viewModel)
         }
     }
+
+    @Test
+    fun `zing tv promo box stays tiny at top-right, hides during commercial breaks in portrait and landscape, and keeps fullscreen button visible during upright break`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val videos = sampleVideos()
+            val library = ZingTvScheduler.extractChannelLibrary(videos)
+            // Find an exact moment during normal playback right before a commercial break in tv1/tv2 loop
+            var playingMs = dayStartMs + (14 * 3600) * 1000L
+            var breakMs: Long? = null
+            for (stepSec in 0..3600 step 30) {
+                val probe = playingMs + stepSec * 1000L
+                val snap = ZingTvScheduler.resolveAt(probe, library, tz)
+                if (snap is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak) {
+                    breakMs = probe
+                    playingMs = probe - 120_000L
+                    break
+                }
+            }
+            assertNotNull("Expected a commercial break window in test fixtures", breakMs)
+            val confirmedBreakMs = breakMs!!
+            val resumedAfterBreakMs = confirmedBreakMs + ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS + 5_000L
+
+            var mockNowMs = playingMs
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(videos)
+
+            // Schedule a custom slot AFTER the break with Show Promo & Countdown ticked
+            val customAirMs = resumedAfterBreakMs + 900_000L
+            val customMovie = videos.first { it.id == "movie1" }
+            val slot = viewModel.scheduleCustomZingTvVideo(
+                video = customMovie,
+                requestedStartEpochMs = customAirMs,
+                showPromoAndCountdown = true
+            )!!
+            assertTrue(slot.alignedStartEpochMs >= resumedAfterBreakMs)
+
+            viewModel.openZingTv()
+
+            var fullScreenState by mutableStateOf(true)
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = fullScreenState,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // 1) In Full-Screen Playback: promo box MUST be tiny and in TOP-RIGHT corner (not bottom-right!)
+            val rootBounds = composeTestRule.onNodeWithTag("zing_tv_screen").getBoundsInRoot()
+            val logoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").getBoundsInRoot()
+            val promoBounds = composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed().getBoundsInRoot()
+
+            val promoWidthDp = promoBounds.right - promoBounds.left
+            val logoWidthDp = logoBounds.right - logoBounds.left
+            val rootMidY = rootBounds.top + (rootBounds.bottom - rootBounds.top) / 2f
+            val rootMidX = rootBounds.left + (rootBounds.right - rootBounds.left) / 2f
+
+            assertTrue(
+                "Promo box width ($promoWidthDp) should stay compact at or below logo scale ($logoWidthDp)",
+                promoWidthDp <= logoWidthDp
+            )
+            assertTrue(
+                "Promo box must sit in top-right (left=${promoBounds.left} > midX=$rootMidX, top=${promoBounds.top} < midY=$rootMidY)",
+                promoBounds.left > rootMidX && promoBounds.top < rootMidY
+            )
+
+            // 2) Switch to upright Portrait Guide mode during playback -> promo box visible in top-right, fullscreen button visible
+            fullScreenState = false
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
+
+            // 3) Advance clock into Commercial Break (Portrait Guide mode) ->
+            //    Top promo/schedule box HIDES, while Expand/Full-Screen button STAYS permanently visible!
+            mockNowMs = confirmedBreakMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            assertTrue(viewModel.uiState.value.zingTvSnapshot is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak)
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_promo_countdown").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
+
+            // Also confirm clicking Expand/Full-Screen button during break switches cleanly to Full-Screen break view
+            // and promo box stays hidden there too!
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertDoesNotExist()
+
+            // 4) Advance clock past break end -> normal show resumes and top-right promo box restores cleanly!
+            mockNowMs = resumedAfterBreakMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            assertTrue(viewModel.uiState.value.zingTvSnapshot is com.example.model.ZingTvBroadcastSnapshot.Playing)
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_promo_countdown").assertIsDisplayed()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(qualifiers = "w820dp-h360dp-land")
+    fun `zing tv promo box matches compact logo size in rotated landscape and hides during commercial break`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val videos = sampleVideos()
+            val library = ZingTvScheduler.extractChannelLibrary(videos)
+            var playingMs = dayStartMs + (14 * 3600) * 1000L
+            var breakMs: Long? = null
+            for (stepSec in 0..3600 step 30) {
+                val probe = playingMs + stepSec * 1000L
+                val snap = ZingTvScheduler.resolveAt(probe, library, tz)
+                if (snap is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak) {
+                    breakMs = probe
+                    playingMs = probe - 120_000L
+                    break
+                }
+            }
+            val confirmedBreakMs = breakMs!!
+            val resumedAfterBreakMs = confirmedBreakMs + ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS + 5_000L
+
+            var mockNowMs = playingMs
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(videos)
+            viewModel.scheduleCustomZingTvVideo(
+                video = videos.first { it.id == "movie1" },
+                requestedStartEpochMs = resumedAfterBreakMs + 900_000L,
+                showPromoAndCountdown = true
+            )
+            viewModel.openZingTv()
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = true,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Landscape Full-Screen: compact promo box sits top-right matching logo size
+            val rootBounds = composeTestRule.onNodeWithTag("zing_tv_screen").getBoundsInRoot()
+            val logoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").getBoundsInRoot()
+            val promoBounds = composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed().getBoundsInRoot()
+
+            assertTrue((promoBounds.right - promoBounds.left) <= (logoBounds.right - logoBounds.left))
+            assertTrue(promoBounds.left > (rootBounds.left + (rootBounds.right - rootBounds.left) / 2f))
+            assertTrue(promoBounds.top < (rootBounds.top + (rootBounds.bottom - rootBounds.top) / 2f))
+
+            // Landscape Commercial Break -> top promo hides completely
+            mockNowMs = confirmedBreakMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertDoesNotExist()
+
+            // Break ends in landscape -> promo box restores cleanly
+            mockNowMs = resumedAfterBreakMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_corner_promo_box").assertIsDisplayed()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
 }
 
 
