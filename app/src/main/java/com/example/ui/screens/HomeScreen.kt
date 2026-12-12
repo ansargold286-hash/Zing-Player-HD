@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
@@ -127,6 +128,8 @@ import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
 import com.example.model.SelectionClipboardMode
 import com.example.model.VideoItem
+import com.example.model.ZingTvBroadcastSnapshot
+import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
 import com.example.ui.ActiveDownloadItem
 import com.example.ui.CompletedDownloadItem
@@ -177,6 +180,7 @@ fun HomeScreen(
     onSearchQueryChange: (String) -> Unit,
     onSelectBottomTab: (BottomNavTab) -> Unit,
     onOpenShorts: () -> Unit,
+    onOpenZingTv: () -> Unit = {},
     onOpenHomeCategory: (HomeVideoCategory) -> Unit,
     onCloseHomeCategory: () -> Unit,
     onOpenFolder: (String) -> Unit,
@@ -460,6 +464,9 @@ fun HomeScreen(
                                     shortVideos = uiState.shortVideos,
                                     tvShowVideos = uiState.tvShowVideos,
                                     movieVideos = uiState.movieVideos,
+                                    zingTvSnapshot = uiState.zingTvSnapshot,
+                                    tvLibraryCount = uiState.zingTvLibrary.tvShows.size,
+                                    movieLibraryCount = uiState.zingTvLibrary.movies.size,
                                     selectedCategory = uiState.selectedHomeCategory,
                                     selectedVideoIds = uiState.selectedVideoIds,
                                     sliderCardWidth = sliderCardWidth,
@@ -468,6 +475,7 @@ fun HomeScreen(
                                     feedThumbHeight = feedThumbHeight,
                                     isScanning = uiState.isScanningDeviceMedia,
                                     isSearching = isSearching,
+                                    onOpenZingTv = onOpenZingTv,
                                     onOpenCategory = onOpenHomeCategory,
                                     onCloseCategory = onCloseHomeCategory,
                                     onOpenVideo = handleCardTap,
@@ -1377,6 +1385,9 @@ private fun HomeTabContent(
     shortVideos: List<VideoItem>,
     tvShowVideos: List<VideoItem>,
     movieVideos: List<VideoItem>,
+    zingTvSnapshot: ZingTvBroadcastSnapshot?,
+    tvLibraryCount: Int,
+    movieLibraryCount: Int,
     selectedCategory: HomeVideoCategory?,
     selectedVideoIds: Set<String>,
     sliderCardWidth: Dp,
@@ -1385,6 +1396,7 @@ private fun HomeTabContent(
     feedThumbHeight: Dp,
     isScanning: Boolean,
     isSearching: Boolean,
+    onOpenZingTv: () -> Unit,
     onOpenCategory: (HomeVideoCategory) -> Unit,
     onCloseCategory: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
@@ -1485,6 +1497,17 @@ private fun HomeTabContent(
                                 ?: movieVideos.firstOrNull()
                                 ?: filteredVideos.firstOrNull())?.let(onOpenVideo)
                         }
+                    )
+                }
+            }
+
+            item(key = "home_zing_tv_box", contentType = "zing_tv_box") {
+                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    ZingTvEntryBox(
+                        snapshot = zingTvSnapshot,
+                        tvShowsCount = tvLibraryCount,
+                        moviesCount = movieLibraryCount,
+                        onClick = onOpenZingTv
                     )
                 }
             }
@@ -1972,6 +1995,131 @@ private fun HeroPromoBanner(onClick: () -> Unit) {
                     fontWeight = FontWeight.Medium
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ZingTvEntryBox(
+    snapshot: ZingTvBroadcastSnapshot?,
+    tvShowsCount: Int,
+    moviesCount: Int,
+    onClick: () -> Unit
+) {
+    val badgeLabel = when (snapshot) {
+        is ZingTvBroadcastSnapshot.CommercialBreak -> "AD BREAK • ${ZingTvScheduler.formatBreakCountdown(snapshot.remainingBreakMs)}"
+        is ZingTvBroadcastSnapshot.Playing -> if (snapshot.isMovieSlot) "8 PM MOVIE • LIVE" else "LIVE TV"
+        else -> "24/7 LIVE TV"
+    }
+    val subLine = when (snapshot) {
+        is ZingTvBroadcastSnapshot.Playing -> "On Air: ${snapshot.program.title}"
+        is ZingTvBroadcastSnapshot.CommercialBreak -> "Break • Next up: ${snapshot.program.title}"
+        else -> {
+            val tvLabel = if (tvShowsCount == 1) "1 TV Show" else "$tvShowsCount TV Shows"
+            val mvLabel = if (moviesCount == 1) "1 Movie (8 PM)" else "$moviesCount Movies (8 PM)"
+            if (tvShowsCount > 0 || moviesCount > 0) {
+                "$tvLabel • $mvLabel"
+            } else {
+                stringResource(R.string.zing_tv_subtitle)
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .shadow(10.dp, RoundedCornerShape(16.dp), ambientColor = BannerViolet, spotColor = BannerBlue)
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(
+                        Color(0xFF10132A),
+                        Color(0xFF1E1747),
+                        Color(0xFF132248)
+                    )
+                )
+            )
+            .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("home_zing_tv_box"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.zing_tv_logo),
+            contentDescription = stringResource(R.string.zing_tv_title),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .width(86.dp)
+                .height(54.dp)
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.zing_tv_title),
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 16.sp,
+                    color = TextWhite
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(
+                            if (snapshot is ZingTvBroadcastSnapshot.Playing && snapshot.isMovieSlot) {
+                                GoldHdLight
+                            } else {
+                                Color(0xFFE11D48)
+                            }
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        color = if (snapshot is ZingTvBroadcastSnapshot.Playing && snapshot.isMovieSlot) {
+                            Color(0xFF140D26)
+                        } else {
+                            TextWhite
+                        },
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = subLine,
+                color = Color(0xFFCBD5E1),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(IndigoCore, VioletBright))),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.PlayArrow,
+                contentDescription = "Open Zing TV",
+                tint = TextWhite,
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }

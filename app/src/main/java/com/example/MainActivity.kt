@@ -28,6 +28,7 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.screens.TikTokBrowserScreen
 import com.example.ui.screens.YouTubeBrowserScreen
+import com.example.ui.screens.ZingTvScreen
 import com.example.ui.theme.ZingPlayerTheme
 
 const val ROUTE_HOME = "home"
@@ -35,6 +36,7 @@ const val ROUTE_PLAYER = "player"
 const val ROUTE_SHORTS = "shorts"
 const val ROUTE_YOUTUBE = "youtube"
 const val ROUTE_TIKTOK = "tiktok"
+const val ROUTE_ZING_TV = "zing_tv"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
@@ -151,6 +153,12 @@ class MainActivity : ComponentActivity() {
                             onOpenShorts = {
                                 viewModel.openShortsPlayer(restoreSavedVideoId = true)
                                 navController.navigate(ROUTE_SHORTS) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onOpenZingTv = {
+                                viewModel.openZingTv()
+                                navController.navigate(ROUTE_ZING_TV) {
                                     launchSingleTop = true
                                 }
                             },
@@ -465,6 +473,19 @@ class MainActivity : ComponentActivity() {
                             onToggleFavorite = { viewModel.toggleFavorite(uiState.currentVideo?.id) },
                             onRetryStream = viewModel::retryStream,
                             onShowToast = viewModel::showToast
+                        )
+                    }
+
+                    composable(ROUTE_ZING_TV) {
+                        ZingTvScreen(
+                            player = viewModel.exoPlayer,
+                            uiState = uiState,
+                            onBack = {
+                                viewModel.closeZingTv()
+                                navController.popBackStack()
+                            },
+                            onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                            onAppForegrounded = viewModel::onPlayerForegrounded
                         )
                     }
                 }

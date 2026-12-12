@@ -43,4 +43,11 @@
     <string name="menu_downloads">Downloads</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
+    <string name="zing_tv_title">Zing TV</string>
+    <string name="zing_tv_subtitle">24/7 Live Broadcast • TV Shows All Day &amp; Movies at 8 PM</string>
+    <string name="zing_tv_live_badge">LIVE</string>
+    <string name="zing_tv_watermark_desc">Zing TV channel logo watermark</string>
+    <string name="zing_tv_break_headline">COMMERCIAL BREAK</string>
+    <string name="zing_tv_break_subtext">Your program will resume shortly</string>
+    <string name="zing_tv_no_shows">No TV shows detected on device yet</string>
 </resources>

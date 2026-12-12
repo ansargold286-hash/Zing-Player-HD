@@ -43,6 +43,7 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
 import com.example.ui.screens.TikTokBrowserScreen
 import com.example.ui.screens.YouTubeBrowserScreen
+import com.example.ui.screens.ZingTvScreen
 import com.example.ui.theme.ZingPlayerTheme
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
@@ -3385,6 +3386,209 @@ class ExampleRobolectricTest {
         val tikMp3 = VideoDownloadManager.parseTikWmJsonResponse(tikwmJson, "MP3")!!
         assertEquals("https://cdn.tiktok.example/audio_track.mp3", tikMp3.primaryVideoUrl)
         assertEquals("Viral Dance Song", tikMp3.titleHint)
+    }
+
+    @Test
+    fun `zing tv box on home opens live broadcast ui with no seek controls, top-left watermark, and 5s auto-hide LIVE badge`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val daytimeMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            viewModel.setZingTvClockForTest({ daytimeMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+
+            var showZingTv by mutableStateOf(false)
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    if (showZingTv) {
+                        ZingTvScreen(
+                            player = viewModel.exoPlayer,
+                            uiState = uiState,
+                            onBack = {
+                                viewModel.closeZingTv()
+                                showZingTv = false
+                            },
+                            onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                            onAppForegrounded = viewModel::onPlayerForegrounded
+                        )
+                    } else {
+                        HomeScreen(
+                            uiState = uiState,
+                            requiredPermission = viewModel.requiredVideoPermission(),
+                            onMediaPermissionPromptLaunched = viewModel::onMediaPermissionPromptLaunched,
+                            onMediaPermissionResult = viewModel::onMediaPermissionResult,
+                            onSyncDeviceVideos = viewModel::syncDeviceVideosIfPermitted,
+                            onRefreshVideos = {},
+                            onPullToRefresh = viewModel::refreshHomeContent,
+                            onCheckUpdatesIfDue = {},
+                            onToggleSearch = viewModel::toggleSearch,
+                            onSearchQueryChange = viewModel::updateSearchQuery,
+                            onSelectBottomTab = viewModel::selectBottomTab,
+                            onOpenShorts = {},
+                            onOpenZingTv = {
+                                viewModel.openZingTv()
+                                showZingTv = true
+                            },
+                            onOpenHomeCategory = viewModel::openHomeCategory,
+                            onCloseHomeCategory = viewModel::closeHomeCategory,
+                            onOpenFolder = viewModel::openFolder,
+                            onCloseFolder = viewModel::closeFolder,
+                            onOpenSettings = viewModel::openSettingsDialog,
+                            onCloseSettings = viewModel::closeSettingsDialog,
+                            onOpenDownloader = viewModel::openDownloaderDialog,
+                            onCloseDownloader = viewModel::closeDownloaderDialog,
+                            onStartVideoDownload = { _, _ -> },
+                            onConfirmResumePlayback = {},
+                            onCancelResumePlayback = {},
+                            onDismissResumePrompt = {},
+                            onOpenVideo = {},
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onSetDefaultAspect = viewModel::setDefaultAspectSetting,
+                            onSetDefaultSpeed = viewModel::setDefaultSpeedSetting,
+                            onSetAutoPlayNext = viewModel::setAutoPlayNextSetting,
+                            onSetHwDecoder = viewModel::setHardwareDecoderSetting,
+                            onSetSubtitlesDefault = viewModel::setSubtitlesDefaultSetting,
+                            onSetGithubRepoSlug = viewModel::setGithubRepoSlug,
+                            onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                            onCheckForUpdates = {},
+                            onStartUpdateDownload = {},
+                            onDismissUpdatePopup = {},
+                            onShowToast = viewModel::showToast
+                        )
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Verify Zing TV entry box is visible on Home and tapping opens Live TV
+            composeTestRule.onNodeWithTag("home_zing_tv_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_zing_tv_box").performClick()
+            composeTestRule.waitForIdle()
+
+            assertTrue(viewModel.uiState.value.isZingTvActive)
+            assertEquals("tv1", viewModel.uiState.value.currentVideo?.id)
+
+            // Permanent VIP top-left channel logo watermark must be visible immediately
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+
+            // Standard gallery player seek/skip/bottom-bar controls must NEVER appear inside Zing TV
+            composeTestRule.onNodeWithTag("player_bottom_bar").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("player_timeline_slider").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("player_prev_button").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("player_next_button").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("player_play_pause_button").assertDoesNotExist()
+
+            // LIVE button must be HIDDEN by default during clean playback
+            composeTestRule.onNodeWithTag("zing_tv_live_button").assertDoesNotExist()
+
+            // Tap screen -> reveals top LIVE indicator/button
+            composeTestRule.onNodeWithTag("zing_tv_screen").performTouchInput {
+                down(center)
+                up()
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_live_button").assertIsDisplayed()
+
+            // Advance 3.5 seconds (< 5s): still visible, and touching again resets 5s timer
+            composeTestRule.mainClock.advanceTimeBy(3_500L)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_live_button").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("zing_tv_screen").performTouchInput {
+                down(center)
+                up()
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.mainClock.advanceTimeBy(3_500L)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_live_button").assertIsDisplayed()
+
+            // Advance 2.0 more seconds (total > 5s since last touch) -> LIVE button auto-hides
+            composeTestRule.mainClock.advanceTimeBy(2_000L)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_live_button").assertDoesNotExist()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `zing tv 2-minute commercial break pauses video shows logo countdown and resumes at exact spot plus switches to movie at 8pm`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            // Schedule base for sampleVideos(): tv1 (1320s) has 2 breaks at 440s and 880s (slot = 1560s).
+            // Determine an exact commercial break timestamp right around 14:00+ using loop alignment:
+            val movie = sampleVideos().first { it.id == "movie1" } // 5400s -> 9 breaks -> slot 6480s
+            val eightPm = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 20, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            // 20:09:00 UTC hits Movie break #1 (540s content offset, 120s break)
+            var currentClockMs = eightPm + 540_000L
+            viewModel.setZingTvClockForTest({ currentClockMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openZingTv()
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = viewModel::closeZingTv,
+                        onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                        onAppForegrounded = viewModel::onPlayerForegrounded
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // At 20:09:00 -> movie1 is paused on Commercial Break screen with 02:00 countdown & large centered logo
+            assertEquals(movie.id, viewModel.uiState.value.currentVideo?.id)
+            assertFalse(viewModel.exoPlayer.playWhenReady)
+            assertFalse(viewModel.uiState.value.isPlaying)
+            assertFalse(viewModel.uiState.value.isPlayWhenReady)
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_countdown").assertIsDisplayed()
+            composeTestRule.onNodeWithText("02:00").assertIsDisplayed()
+
+            // Mid-break (+60s) -> 01:00
+            currentClockMs += 60_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithText("01:00").assertIsDisplayed()
+
+            // Break finishes (+60s -> total 120s) -> break screen hides and movie resumes at exact paused 540s mark
+            currentClockMs += 60_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+            assertTrue(viewModel.uiState.value.isPlayWhenReady)
+            assertTrue(viewModel.exoPlayer.playWhenReady)
+            assertEquals(540L, viewModel.playbackProgress.value.currentPositionSec)
+
+            // Verify 19:59:55 -> 20:00:00 transition from TV show (tv1) straight to Movie (movie1)
+            currentClockMs = eightPm - 5_000L
+            viewModel.syncZingTvScheduleNow()
+            assertEquals("tv1", viewModel.uiState.value.currentVideo?.id)
+
+            currentClockMs = eightPm
+            viewModel.syncZingTvScheduleNow()
+            assertEquals("movie1", viewModel.uiState.value.currentVideo?.id)
+            assertTrue(viewModel.uiState.value.zingTvSnapshot?.isMovieSlot == true)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
     }
 }
 

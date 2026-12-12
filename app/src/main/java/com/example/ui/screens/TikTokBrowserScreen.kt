@@ -632,7 +632,7 @@ fun TikTokBrowserScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                            setLayerType(View.LAYER_TYPE_NONE, null)
                             isFocusable = true
                             isFocusableInTouchMode = true
 
