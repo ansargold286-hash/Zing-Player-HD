@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
@@ -129,8 +130,10 @@ import com.example.model.HomeVideoCategory
 import com.example.model.SelectionClipboardMode
 import com.example.model.VideoItem
 import com.example.model.ZingTvBroadcastSnapshot
+import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
+import java.util.TimeZone
 import com.example.ui.ActiveDownloadItem
 import com.example.ui.CompletedDownloadItem
 import com.example.ui.FolderGroup
@@ -187,6 +190,13 @@ fun HomeScreen(
     onCloseFolder: () -> Unit,
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
+    onOpenTvChannelSchedule: () -> Unit = {},
+    onCloseTvChannelSchedule: () -> Unit = {},
+    onImportGalleryVideoForSchedule: (Uri, (VideoItem) -> Unit) -> Unit = { _, _ -> },
+    onScheduleCustomZingTvVideo: (VideoItem, Long) -> ZingTvScheduledSlot? = { _, _ -> null },
+    onRemoveScheduledZingTvSlot: (String) -> Unit = {},
+    zingTvNowEpochMsProvider: () -> Long = { System.currentTimeMillis() },
+    zingTvTimeZone: TimeZone = TimeZone.getDefault(),
     onOpenYouTube: () -> Unit = {},
     onOpenTikTok: () -> Unit = {},
     onOpenDownloader: () -> Unit,
@@ -273,6 +283,7 @@ fun HomeScreen(
             uiState.showDownloadsDialog ||
             uiState.showDownloaderDialog ||
             uiState.showSettingsDialog ||
+            uiState.showTvChannelScheduleDialog ||
             uiState.showDeletedVideosScreen ||
             uiState.selectedVideoIds.isNotEmpty() ||
             uiState.isSearchOpen ||
@@ -285,6 +296,7 @@ fun HomeScreen(
             uiState.showDeleteSelectedDialog -> onCancelDeleteSelected()
             uiState.showDownloadsDialog -> onCloseDownloads()
             uiState.showDownloaderDialog -> onCloseDownloader()
+            uiState.showTvChannelScheduleDialog -> onCloseTvChannelSchedule()
             uiState.showSettingsDialog -> onCloseSettings()
             uiState.showDeletedVideosScreen -> {
                 when {
@@ -371,6 +383,7 @@ fun HomeScreen(
                 onOpenDownloader = onOpenDownloader,
                 onOpenDeletedVideos = onOpenDeletedVideos,
                 onOpenSettings = onOpenSettings,
+                onOpenTvChannelSchedule = onOpenTvChannelSchedule,
                 onShowDecoderStatus = {
                     val status = if (uiState.preferences.hardwareDecoderEnabled) "HW+ Active" else "Software"
                     onShowToast("Zing Player HD • $status")
@@ -596,6 +609,7 @@ fun HomeScreen(
                 listState = settingsListState,
                 uiState = uiState,
                 onClose = onCloseSettings,
+                onOpenTvChannelSchedule = onOpenTvChannelSchedule,
                 onSetDefaultAspect = onSetDefaultAspect,
                 onSetDefaultSpeed = onSetDefaultSpeed,
                 onSetAutoPlayNext = onSetAutoPlayNext,
@@ -609,6 +623,24 @@ fun HomeScreen(
                 onSetAllowWifiDownload = onSetAllowWifiDownload,
                 onSetAllowMobileDataDownload = onSetAllowMobileDataDownload,
                 onSetMaxConcurrentDownloads = onSetMaxConcurrentDownloads
+            )
+        }
+
+        // TV Channel Schedule modal (accessible from 3-line menu or Player Settings)
+        AnimatedVisibility(
+            visible = uiState.showTvChannelScheduleDialog,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            TvChannelScheduleOverlay(
+                uiState = uiState,
+                nowEpochMs = zingTvNowEpochMsProvider(),
+                timeZone = zingTvTimeZone,
+                onClose = onCloseTvChannelSchedule,
+                onImportGalleryUri = onImportGalleryVideoForSchedule,
+                onScheduleVideo = onScheduleCustomZingTvVideo,
+                onRemoveScheduledSlot = onRemoveScheduledZingTvSlot
             )
         }
 
@@ -1109,6 +1141,7 @@ private fun HomeTopBar(
     onOpenDownloader: () -> Unit,
     onOpenDeletedVideos: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenTvChannelSchedule: () -> Unit = {},
     onShowDecoderStatus: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1296,6 +1329,15 @@ private fun HomeTopBar(
                                 onOpenDeletedVideos()
                             },
                             modifier = Modifier.testTag("menu_deleted_videos")
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.tv_channel_schedule_title), color = TextWhite) },
+                            leadingIcon = { Icon(Icons.Filled.LiveTv, contentDescription = null, tint = CyanAccent) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenTvChannelSchedule()
+                            },
+                            modifier = Modifier.testTag("menu_tv_channel_schedule")
                         )
                         DropdownMenuItem(
                             text = { Text("Player Settings", color = TextWhite) },
@@ -2189,6 +2231,7 @@ private fun SettingsModalOverlay(
     listState: LazyListState,
     uiState: ZingUiState,
     onClose: () -> Unit,
+    onOpenTvChannelSchedule: () -> Unit = {},
     onSetDefaultAspect: (AspectMode) -> Unit,
     onSetDefaultSpeed: (Float) -> Unit,
     onSetAutoPlayNext: (Boolean) -> Unit,
@@ -2245,6 +2288,7 @@ private fun SettingsModalOverlay(
         SettingsContent(
             listState = listState,
             uiState = uiState,
+            onOpenTvChannelSchedule = onOpenTvChannelSchedule,
             onSetDefaultAspect = onSetDefaultAspect,
             onSetDefaultSpeed = onSetDefaultSpeed,
             onSetAutoPlayNext = onSetAutoPlayNext,
@@ -2269,6 +2313,7 @@ private fun SettingsModalOverlay(
 private fun SettingsContent(
     listState: LazyListState,
     uiState: ZingUiState,
+    onOpenTvChannelSchedule: () -> Unit = {},
     onSetDefaultAspect: (AspectMode) -> Unit,
     onSetDefaultSpeed: (Float) -> Unit,
     onSetAutoPlayNext: (Boolean) -> Unit,
@@ -2293,6 +2338,57 @@ private fun SettingsContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item(key = "settings_tv_channel_schedule") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardSlate)
+                    .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .clickable(onClick = onOpenTvChannelSchedule)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .testTag("settings_tv_channel_schedule_card"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.LiveTv,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = stringResource(R.string.tv_channel_schedule_title),
+                            color = TextWhite,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = if (prefs.zingTvScheduledSlots.isEmpty()) {
+                                "Schedule gallery movies & TV shows cleanly on Zing TV"
+                            } else {
+                                "${prefs.zingTvScheduledSlots.size} broadcast(s) scheduled"
+                            },
+                            color = TextSlate,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+                Text(
+                    text = "Open",
+                    color = CyanAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
         item(key = "settings_download") {
             DownloadSettingsCard(
                 preferences = prefs,

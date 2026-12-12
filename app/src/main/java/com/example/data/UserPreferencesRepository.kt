@@ -12,6 +12,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AspectMode
+import com.example.model.ZingTvScheduledSlot
+import com.example.model.ZingTvScheduler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
@@ -39,7 +41,8 @@ data class UserPreferences(
     val customDownloadDisplayPath: String? = null,
     val allowWifiDownload: Boolean = true,
     val allowMobileDataDownload: Boolean = true,
-    val maxConcurrentDownloads: Int = 3
+    val maxConcurrentDownloads: Int = 3,
+    val zingTvScheduledSlots: List<ZingTvScheduledSlot> = emptyList()
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -66,6 +69,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ALLOW_WIFI_DOWNLOAD = booleanPreferencesKey("allow_wifi_download")
         val ALLOW_MOBILE_DATA_DOWNLOAD = booleanPreferencesKey("allow_mobile_data_download")
         val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
+        val ZING_TV_SCHEDULED_SLOTS_JSON = stringPreferencesKey("zing_tv_scheduled_slots_json")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -93,6 +97,9 @@ class UserPreferencesRepository(private val context: Context) {
         val allowWifiDownload = prefs[Keys.ALLOW_WIFI_DOWNLOAD] ?: true
         val allowMobileDataDownload = prefs[Keys.ALLOW_MOBILE_DATA_DOWNLOAD] ?: true
         val maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 3).coerceIn(1, 6)
+        val zingTvScheduledSlots = ZingTvScheduler.deserializeScheduledSlots(
+            prefs[Keys.ZING_TV_SCHEDULED_SLOTS_JSON]
+        )
 
         UserPreferences(
             favoriteIds = favorites,
@@ -115,7 +122,8 @@ class UserPreferencesRepository(private val context: Context) {
             customDownloadDisplayPath = customDownloadDisplayPath,
             allowWifiDownload = allowWifiDownload,
             allowMobileDataDownload = allowMobileDataDownload,
-            maxConcurrentDownloads = maxConcurrentDownloads
+            maxConcurrentDownloads = maxConcurrentDownloads,
+            zingTvScheduledSlots = zingTvScheduledSlots
         )
     }
 
@@ -293,6 +301,12 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setMaxConcurrentDownloads(limit: Int) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.MAX_CONCURRENT_DOWNLOADS] = limit.coerceIn(1, 6)
+        }
+    }
+
+    suspend fun saveZingTvScheduledSlots(slots: List<ZingTvScheduledSlot>) {
+        context.zingDataStore.edit { prefs ->
+            prefs[Keys.ZING_TV_SCHEDULED_SLOTS_JSON] = ZingTvScheduler.serializeScheduledSlots(slots)
         }
     }
 

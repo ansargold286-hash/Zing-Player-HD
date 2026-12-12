@@ -168,6 +168,13 @@ class MainActivity : ComponentActivity() {
                             onCloseFolder = viewModel::closeFolder,
                             onOpenSettings = viewModel::openSettingsDialog,
                             onCloseSettings = viewModel::closeSettingsDialog,
+                            onOpenTvChannelSchedule = viewModel::openTvChannelScheduleDialog,
+                            onCloseTvChannelSchedule = viewModel::closeTvChannelScheduleDialog,
+                            onImportGalleryVideoForSchedule = viewModel::importPickedGalleryVideoForSchedule,
+                            onScheduleCustomZingTvVideo = viewModel::scheduleCustomZingTvVideo,
+                            onRemoveScheduledZingTvSlot = viewModel::removeScheduledZingTvSlot,
+                            zingTvNowEpochMsProvider = viewModel::currentZingTvNowEpochMs,
+                            zingTvTimeZone = viewModel.currentZingTvTimeZone(),
                             onOpenYouTube = {
                                 viewModel.openYouTubeWithUrl(null)
                                 navController.navigate(ROUTE_YOUTUBE) {

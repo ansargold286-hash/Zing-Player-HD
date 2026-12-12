@@ -1,5 +1,8 @@
 package com.example.model
 
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Calendar
 import java.util.TimeZone
 
@@ -11,6 +14,26 @@ enum class ZingTvContentType {
 data class ZingTvLibrary(
     val tvShows: List<VideoItem>,
     val movies: List<VideoItem>
+)
+
+data class ZingTvScheduledSlot(
+    val id: String,
+    val video: VideoItem,
+    val contentType: ZingTvContentType,
+    val requestedStartEpochMs: Long,
+    val alignedStartEpochMs: Long,
+    val totalBroadcastDurationMs: Long
+) {
+    val endEpochMs: Long get() = alignedStartEpochMs + totalBroadcastDurationMs
+}
+
+data class ZingTvActiveWindow(
+    val startEpochMs: Long,
+    val endEpochMs: Long,
+    val program: VideoItem,
+    val contentType: ZingTvContentType,
+    val isMovieSlot: Boolean,
+    val isCustomScheduled: Boolean
 )
 
 sealed interface ZingTvBroadcastSnapshot {
@@ -117,6 +140,20 @@ object ZingTvScheduler {
         return null
     }
 
+    /**
+     * Classification specifically for manually user-scheduled videos from gallery
+     * so any user-chosen show, movie, or video receives a concrete slot duration and break cadence.
+     */
+    fun classifyForCustomSchedule(video: VideoItem): ZingTvContentType {
+        classifyChannelContent(video)?.let { return it }
+        val meta = "${video.title} ${video.folderName} ${video.relativePath.orEmpty()}"
+        return if ((video.hasKnownDuration && video.durationSec >= 3000L) || movieCueRegex.containsMatchIn(meta)) {
+            ZingTvContentType.MOVIE
+        } else {
+            ZingTvContentType.TV_SHOW
+        }
+    }
+
     fun extractChannelLibrary(videos: List<VideoItem>): ZingTvLibrary {
         val tvShows = ArrayList<VideoItem>()
         val movies = ArrayList<VideoItem>()
@@ -191,13 +228,253 @@ object ZingTvScheduler {
         return contentSec * 1000L + breakCount * COMMERCIAL_BREAK_DURATION_MS
     }
 
+    fun resolveActiveWindowAt(
+        nowEpochMs: Long,
+        library: ZingTvLibrary,
+        customSchedules: List<ZingTvScheduledSlot> = emptyList(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): ZingTvActiveWindow? {
+        val sortedCustom = if (customSchedules.size <= 1) {
+            customSchedules
+        } else {
+            customSchedules.sortedBy { it.alignedStartEpochMs }
+        }
+
+        val activeCustom = sortedCustom.firstOrNull { slot ->
+            nowEpochMs >= slot.alignedStartEpochMs && nowEpochMs < slot.endEpochMs
+        }
+        if (activeCustom != null) {
+            return ZingTvActiveWindow(
+                startEpochMs = activeCustom.alignedStartEpochMs,
+                endEpochMs = activeCustom.endEpochMs,
+                program = activeCustom.video,
+                contentType = activeCustom.contentType,
+                isMovieSlot = activeCustom.contentType == ZingTvContentType.MOVIE,
+                isCustomScheduled = true
+            )
+        }
+
+        val lastCustomEndAnchorMs = sortedCustom
+            .filter { it.endEpochMs <= nowEpochMs }
+            .maxOfOrNull { it.endEpochMs }
+
+        return resolveBaseWindowAt(
+            nowEpochMs = nowEpochMs,
+            library = library,
+            timeZone = timeZone,
+            lastCustomEndAnchorMs = lastCustomEndAnchorMs
+        )
+    }
+
+    fun earliestSchedulableEpochMs(
+        nowEpochMs: Long,
+        library: ZingTvLibrary,
+        customSchedules: List<ZingTvScheduledSlot> = emptyList(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long {
+        val active = resolveActiveWindowAt(
+            nowEpochMs = nowEpochMs,
+            library = library,
+            customSchedules = customSchedules,
+            timeZone = timeZone
+        )
+        return maxOf(nowEpochMs, active?.endEpochMs ?: nowEpochMs)
+    }
+
+    /**
+     * Aligns a requested schedule timestamp so that:
+     * 1. Past or currently airing live broadcasts (including their commercial breaks) are NEVER cut.
+     * 2. Earlier custom scheduled slots are never overlapped or interrupted.
+     * 3. If the target time falls mid-way through an upcoming regular broadcast, aligns cleanly right
+     *    after that broadcast finishes so nothing plays cut in half.
+     */
+    fun alignCustomSlotStart(
+        requestedStartEpochMs: Long,
+        newSlotDurationMs: Long,
+        nowEpochMs: Long,
+        library: ZingTvLibrary,
+        existingCustomSlots: List<ZingTvScheduledSlot> = emptyList(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long {
+        val sortedCustom = existingCustomSlots.sortedBy { it.alignedStartEpochMs }
+        val earliestAllowedMs = earliestSchedulableEpochMs(
+            nowEpochMs = nowEpochMs,
+            library = library,
+            customSchedules = sortedCustom,
+            timeZone = timeZone
+        )
+        var candidateMs = maxOf(requestedStartEpochMs, earliestAllowedMs)
+        val safeDurationMs = newSlotDurationMs.coerceAtLeast(1_000L)
+
+        for (attempt in 0 until 64) {
+            var shifted = false
+
+            for (existing in sortedCustom) {
+                val existingStart = existing.alignedStartEpochMs
+                val existingEnd = existing.endEpochMs
+                if (candidateMs < existingEnd && (candidateMs + safeDurationMs) > existingStart) {
+                    candidateMs = maxOf(candidateMs, existingEnd)
+                    shifted = true
+                    break
+                }
+            }
+            if (shifted) continue
+
+            val lastCustomEnd = sortedCustom
+                .filter { it.endEpochMs <= candidateMs }
+                .maxOfOrNull { it.endEpochMs }
+
+            val baseWindow = resolveBaseWindowAt(
+                nowEpochMs = candidateMs,
+                library = library,
+                timeZone = timeZone,
+                lastCustomEndAnchorMs = lastCustomEnd
+            )
+            if (baseWindow != null &&
+                baseWindow.startEpochMs < candidateMs &&
+                candidateMs < baseWindow.endEpochMs
+            ) {
+                candidateMs = baseWindow.endEpochMs
+                shifted = true
+            }
+
+            if (!shifted) break
+        }
+        return candidateMs
+    }
+
+    /**
+     * Generates clean upcoming schedule times for a selected calendar day, strictly hiding past
+     * times and any currently airing live slot window.
+     */
+    fun upcomingSchedulableSlotTimesForDay(
+        dayStartEpochMs: Long,
+        newSlotDurationMs: Long,
+        nowEpochMs: Long,
+        library: ZingTvLibrary,
+        existingCustomSlots: List<ZingTvScheduledSlot> = emptyList(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+        maxSlots: Int = 8
+    ): List<Long> {
+        val dayCal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = dayStartEpochMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dayStart = dayCal.timeInMillis
+        val dayEnd = (dayCal.clone() as Calendar).apply {
+            add(Calendar.DAY_OF_YEAR, 1)
+        }.timeInMillis
+
+        val earliestAllowed = earliestSchedulableEpochMs(
+            nowEpochMs = nowEpochMs,
+            library = library,
+            customSchedules = existingCustomSlots,
+            timeZone = timeZone
+        )
+        if (earliestAllowed >= dayEnd) {
+            return emptyList()
+        }
+
+        val candidates = LinkedHashSet<Long>()
+        val seedStart = maxOf(dayStart, earliestAllowed)
+        var cursor = alignCustomSlotStart(
+            requestedStartEpochMs = seedStart,
+            newSlotDurationMs = newSlotDurationMs,
+            nowEpochMs = nowEpochMs,
+            library = library,
+            existingCustomSlots = existingCustomSlots,
+            timeZone = timeZone
+        )
+        if (cursor < dayEnd) {
+            candidates.add(cursor)
+        }
+
+        // Follow consecutive natural program completion boundaries + key daily hours
+        for (i in 0 until maxSlots * 2) {
+            if (candidates.size >= maxSlots || cursor >= dayEnd) break
+            val w = resolveActiveWindowAt(cursor, library, existingCustomSlots, timeZone)
+            val nextProbe = if (w != null && w.endEpochMs > cursor) {
+                w.endEpochMs
+            } else {
+                cursor + 30 * 60_000L
+            }
+            val alignedNext = alignCustomSlotStart(
+                requestedStartEpochMs = nextProbe,
+                newSlotDurationMs = newSlotDurationMs,
+                nowEpochMs = nowEpochMs,
+                library = library,
+                existingCustomSlots = existingCustomSlots,
+                timeZone = timeZone
+            )
+            if (alignedNext in earliestAllowed until dayEnd) {
+                candidates.add(alignedNext)
+            }
+            cursor = maxOf(nextProbe, alignedNext)
+        }
+
+        val milestoneHours = intArrayOf(9, 12, 15, 18, 20, 22)
+        for (hour in milestoneHours) {
+            if (candidates.size >= maxSlots + 2) break
+            val probeMs = (dayCal.clone() as Calendar).apply {
+                set(Calendar.HOUR_OF_DAY, hour)
+            }.timeInMillis
+            if (probeMs >= earliestAllowed && probeMs < dayEnd) {
+                val aligned = alignCustomSlotStart(
+                    requestedStartEpochMs = probeMs,
+                    newSlotDurationMs = newSlotDurationMs,
+                    nowEpochMs = nowEpochMs,
+                    library = library,
+                    existingCustomSlots = existingCustomSlots,
+                    timeZone = timeZone
+                )
+                if (aligned in earliestAllowed until dayEnd) {
+                    candidates.add(aligned)
+                }
+            }
+        }
+
+        return candidates.sorted().take(maxSlots)
+    }
+
     fun resolveAt(
         nowEpochMs: Long,
         library: ZingTvLibrary,
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        customSchedules: List<ZingTvScheduledSlot> = emptyList()
     ): ZingTvBroadcastSnapshot {
+        val sortedCustom = if (customSchedules.size <= 1) {
+            customSchedules
+        } else {
+            customSchedules.sortedBy { it.alignedStartEpochMs }
+        }
+
+        val activeCustom = sortedCustom.firstOrNull { slot ->
+            nowEpochMs >= slot.alignedStartEpochMs && nowEpochMs < slot.endEpochMs
+        }
+        if (activeCustom != null) {
+            val nextAfterCustom = resolveActiveWindowAt(
+                nowEpochMs = activeCustom.endEpochMs,
+                library = library,
+                customSchedules = sortedCustom,
+                timeZone = timeZone
+            )?.program?.title
+            return resolveSlotState(
+                program = activeCustom.video,
+                contentType = activeCustom.contentType,
+                isMovieSlot = activeCustom.contentType == ZingTvContentType.MOVIE,
+                elapsedInSlotMs = (nowEpochMs - activeCustom.alignedStartEpochMs).coerceAtLeast(0L),
+                upNextTitle = nextAfterCustom
+            )
+        }
+
         val movies = library.movies
         val tvShows = library.tvShows
+        val lastCustomEndAnchorMs = sortedCustom
+            .filter { it.endEpochMs <= nowEpochMs }
+            .maxOfOrNull { it.endEpochMs }
 
         val todayCal = Calendar.getInstance(timeZone).apply {
             timeInMillis = nowEpochMs
@@ -215,7 +492,6 @@ object ZingTvScheduler {
         var lastMovieEndAnchorMs: Long? = null
 
         if (movies.isNotEmpty()) {
-            // Check yesterday's 8:00 PM movie in case a long feature runs past midnight
             val yesterdayMovie = pickDailyMovie(movies, yesterdayDayKey)
             val yesterdaySlotMs = totalBroadcastSlotDurationMs(yesterdayMovie, ZingTvContentType.MOVIE)
             val yesterdayMovieEndMs = yesterday2000Ms + yesterdaySlotMs
@@ -229,7 +505,6 @@ object ZingTvScheduler {
                 )
             }
 
-            // Check today's 8:00 PM (20:00) movie window
             val todayMovie = pickDailyMovie(movies, todayDayKey)
             val todaySlotMs = totalBroadcastSlotDurationMs(todayMovie, ZingTvContentType.MOVIE)
             val todayMovieEndMs = today2000Ms + todaySlotMs
@@ -275,14 +550,18 @@ object ZingTvScheduler {
             show to totalBroadcastSlotDurationMs(show, ZingTvContentType.TV_SHOW)
         }
         val totalLoopDurationMs = tvSlots.sumOf { it.second }.coerceAtLeast(1000L)
-        val loopAnchorMs = (lastMovieEndAnchorMs ?: 0L).coerceAtMost(nowEpochMs)
+        val loopAnchorMs = maxOf(lastMovieEndAnchorMs ?: 0L, lastCustomEndAnchorMs ?: 0L).coerceAtMost(nowEpochMs)
         val rawElapsedSinceAnchor = (nowEpochMs - loopAnchorMs).coerceAtLeast(0L)
         var loopPosMs = rawElapsedSinceAnchor % totalLoopDurationMs
 
         for (idx in tvSlots.indices) {
             val (show, slotDurMs) = tvSlots[idx]
             if (loopPosMs < slotDurMs || idx == tvSlots.lastIndex) {
-                val upNext = if (tvShows.size > 1) {
+                val nextProgramStartMs = nowEpochMs + (slotDurMs - loopPosMs)
+                val customNext = sortedCustom.firstOrNull {
+                    it.alignedStartEpochMs >= nowEpochMs && it.alignedStartEpochMs <= nextProgramStartMs
+                }
+                val upNext = customNext?.video?.title ?: if (tvShows.size > 1) {
                     tvShows[(idx + 1) % tvShows.size].title
                 } else {
                     show.title
@@ -305,6 +584,93 @@ object ZingTvScheduler {
             elapsedInSlotMs = 0L,
             upNextTitle = tvShows.getOrNull(1)?.title ?: tvShows.first().title
         )
+    }
+
+    private fun resolveBaseWindowAt(
+        nowEpochMs: Long,
+        library: ZingTvLibrary,
+        timeZone: TimeZone,
+        lastCustomEndAnchorMs: Long?
+    ): ZingTvActiveWindow? {
+        val movies = library.movies
+        val tvShows = library.tvShows
+
+        val todayCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowEpochMs }
+        val today2000Ms = eightPmEpochMsForDay(todayCal)
+        val todayDayKey = calendarDayKey(todayCal)
+
+        val yesterdayCal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = nowEpochMs
+            add(Calendar.DAY_OF_YEAR, -1)
+        }
+        val yesterday2000Ms = eightPmEpochMsForDay(yesterdayCal)
+        val yesterdayDayKey = calendarDayKey(yesterdayCal)
+
+        var lastMovieEndAnchorMs: Long? = null
+
+        if (movies.isNotEmpty()) {
+            val yesterdayMovie = pickDailyMovie(movies, yesterdayDayKey)
+            val yesterdaySlotMs = totalBroadcastSlotDurationMs(yesterdayMovie, ZingTvContentType.MOVIE)
+            val yesterdayMovieEndMs = yesterday2000Ms + yesterdaySlotMs
+            if (nowEpochMs in yesterday2000Ms until yesterdayMovieEndMs) {
+                return ZingTvActiveWindow(
+                    startEpochMs = yesterday2000Ms,
+                    endEpochMs = yesterdayMovieEndMs,
+                    program = yesterdayMovie,
+                    contentType = ZingTvContentType.MOVIE,
+                    isMovieSlot = true,
+                    isCustomScheduled = false
+                )
+            }
+
+            val todayMovie = pickDailyMovie(movies, todayDayKey)
+            val todaySlotMs = totalBroadcastSlotDurationMs(todayMovie, ZingTvContentType.MOVIE)
+            val todayMovieEndMs = today2000Ms + todaySlotMs
+            if (nowEpochMs in today2000Ms until todayMovieEndMs) {
+                return ZingTvActiveWindow(
+                    startEpochMs = today2000Ms,
+                    endEpochMs = todayMovieEndMs,
+                    program = todayMovie,
+                    contentType = ZingTvContentType.MOVIE,
+                    isMovieSlot = true,
+                    isCustomScheduled = false
+                )
+            }
+
+            lastMovieEndAnchorMs = when {
+                nowEpochMs >= todayMovieEndMs -> todayMovieEndMs
+                nowEpochMs >= yesterdayMovieEndMs -> yesterdayMovieEndMs
+                else -> 0L
+            }
+        }
+
+        if (tvShows.isEmpty()) return null
+
+        val tvSlots = tvShows.map { show ->
+            show to totalBroadcastSlotDurationMs(show, ZingTvContentType.TV_SHOW)
+        }
+        val totalLoopDurationMs = tvSlots.sumOf { it.second }.coerceAtLeast(1000L)
+        val loopAnchorMs = maxOf(lastMovieEndAnchorMs ?: 0L, lastCustomEndAnchorMs ?: 0L).coerceAtMost(nowEpochMs)
+        val rawElapsedSinceAnchor = (nowEpochMs - loopAnchorMs).coerceAtLeast(0L)
+        val completedCycles = rawElapsedSinceAnchor / totalLoopDurationMs
+        var cursor = loopAnchorMs + completedCycles * totalLoopDurationMs
+
+        for (idx in tvSlots.indices) {
+            val (show, slotDurMs) = tvSlots[idx]
+            val slotEnd = cursor + slotDurMs
+            if (nowEpochMs < slotEnd || idx == tvSlots.lastIndex) {
+                return ZingTvActiveWindow(
+                    startEpochMs = cursor,
+                    endEpochMs = slotEnd,
+                    program = show,
+                    contentType = ZingTvContentType.TV_SHOW,
+                    isMovieSlot = false,
+                    isCustomScheduled = false
+                )
+            }
+            cursor = slotEnd
+        }
+        return null
     }
 
     private fun resolveSlotState(
@@ -377,6 +743,96 @@ object ZingTvScheduler {
         val mins = totalSeconds / 60L
         val secs = totalSeconds % 60L
         return "%02d:%02d".format(mins, secs)
+    }
+
+    fun serializeScheduledSlots(slots: List<ZingTvScheduledSlot>): String {
+        val arr = JSONArray()
+        for (slot in slots.sortedBy { it.alignedStartEpochMs }) {
+            val v = slot.video
+            val obj = JSONObject().apply {
+                put("id", slot.id)
+                put("contentType", slot.contentType.name)
+                put("requestedStartEpochMs", slot.requestedStartEpochMs)
+                put("alignedStartEpochMs", slot.alignedStartEpochMs)
+                put("totalBroadcastDurationMs", slot.totalBroadcastDurationMs)
+                put("videoId", v.id)
+                put("title", v.title)
+                put("folderName", v.folderName)
+                put("isRecent", v.isRecent)
+                put("mediaUrl", v.mediaUrl)
+                put("durationSec", v.durationSec)
+                put("durationText", v.durationText)
+                put("hasKnownDuration", v.hasKnownDuration)
+                put("fallbackCaption", v.fallbackCaption)
+                put("aspectHintPortrait", v.aspectHintPortrait)
+                put("isDeviceVideo", v.isDeviceVideo)
+                put("relativePath", v.relativePath ?: JSONObject.NULL)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun deserializeScheduledSlots(raw: String?): List<ZingTvScheduledSlot> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val result = ArrayList<ZingTvScheduledSlot>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                val mediaUrl = obj.optString("mediaUrl")
+                if (id.isBlank() || mediaUrl.isBlank()) continue
+
+                val typeName = obj.optString("contentType", ZingTvContentType.TV_SHOW.name)
+                val type = ZingTvContentType.entries.firstOrNull { it.name == typeName }
+                    ?: ZingTvContentType.TV_SHOW
+
+                val videoId = obj.optString("videoId", id)
+                val title = obj.optString("title", "Scheduled Broadcast")
+                val durSec = obj.optLong("durationSec", 0L).coerceAtLeast(0L)
+                val durText = obj.optString("durationText", formatDurationClock(durSec))
+                val isDevice = obj.optBoolean("isDeviceVideo", true)
+                val hasKnownDuration = obj.optBoolean("hasKnownDuration", durSec > 0L)
+                val thumbnail = if (isDevice) {
+                    ThumbnailSource.LocalVideoUri(Uri.parse(mediaUrl))
+                } else {
+                    ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO)
+                }
+                val relPath = if (obj.isNull("relativePath")) null else obj.optString("relativePath").takeIf { it.isNotBlank() }
+
+                val video = VideoItem(
+                    id = videoId,
+                    title = title,
+                    folderName = obj.optString("folderName", "TV Shows"),
+                    isRecent = obj.optBoolean("isRecent", true),
+                    durationSec = durSec,
+                    durationText = durText,
+                    aspectHintPortrait = obj.optBoolean("aspectHintPortrait", false),
+                    mediaUrl = mediaUrl,
+                    thumbnail = thumbnail,
+                    fallbackCaption = obj.optString("fallbackCaption", title),
+                    isDeviceVideo = isDevice,
+                    hasKnownDuration = hasKnownDuration,
+                    relativePath = relPath
+                )
+
+                result.add(
+                    ZingTvScheduledSlot(
+                        id = id,
+                        video = video,
+                        contentType = type,
+                        requestedStartEpochMs = obj.optLong("requestedStartEpochMs", 0L),
+                        alignedStartEpochMs = obj.optLong("alignedStartEpochMs", 0L),
+                        totalBroadcastDurationMs = obj.optLong(
+                            "totalBroadcastDurationMs",
+                            totalBroadcastSlotDurationMs(video, type)
+                        ).coerceAtLeast(1_000L)
+                    )
+                )
+            }
+            result.sortedBy { it.alignedStartEpochMs }
+        }.getOrElse { emptyList() }
     }
 
     private fun pickDailyMovie(movies: List<VideoItem>, dayKey: Long): VideoItem {

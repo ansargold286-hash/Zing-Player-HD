@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -19,12 +24,15 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,6 +51,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,10 +73,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -100,6 +113,12 @@ import kotlinx.coroutines.delay
 
 const val ZING_TV_LIVE_OVERLAY_TIMEOUT_MS = 5_000L
 
+private tailrec fun Context.findZingTvActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findZingTvActivity()
+    else -> null
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun ZingTvScreen(
@@ -113,10 +132,27 @@ fun ZingTvScreen(
     ImmersivePlaybackEffect(enabled = true)
     KeepScreenAwakeEffect(keepAwake = uiState.isZingTvActive)
 
-    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    val activity = remember(context) { context.findZingTvActivity() }
+    val configuration = LocalConfiguration.current
+    var isLandscapeOrientation by remember {
+        mutableStateOf(configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+    }
+    LaunchedEffect(configuration.orientation) {
+        isLandscapeOrientation = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    }
+
+    val handleBack = {
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        onBack()
+    }
+
+    BackHandler(onBack = handleBack)
 
     DisposableEffect(Unit) {
-        onDispose { }
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
@@ -144,6 +180,30 @@ fun ZingTvScreen(
         liveOverlayInteractionTick += 1
         onLiveTouchInteraction()
     }
+
+    val toggleOrientation: () -> Unit = {
+        val targetLandscape = !isLandscapeOrientation
+        isLandscapeOrientation = targetLandscape
+        activity?.requestedOrientation = if (targetLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        registerTouchInteraction()
+    }
+
+    val resolvedAspectRatio: Float = (
+        uiState.detectedAspectRatio
+            ?: if (
+                uiState.detectedPortrait
+                    ?: ((snapshot as? ZingTvBroadcastSnapshot.Playing)?.program?.aspectHintPortrait
+                        ?: uiState.currentVideo?.aspectHintPortrait) == true
+            ) {
+                9f / 16f
+            } else {
+                16f / 9f
+            }
+        ).coerceIn(0.35f, 3.0f)
 
     Box(
         modifier = Modifier
@@ -173,7 +233,7 @@ fun ZingTvScreen(
             is ZingTvBroadcastSnapshot.NoTvShows -> {
                 NoTvShowsBroadcastScreen(
                     moviesAvailableCount = snapshot.moviesAvailableCount,
-                    onBack = onBack
+                    onBack = handleBack
                 )
             }
 
@@ -187,12 +247,24 @@ fun ZingTvScreen(
             }
 
             is ZingTvBroadcastSnapshot.Playing, null -> {
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
+                        .clipToBounds()
                         .zIndex(0f),
                     contentAlignment = Alignment.Center
                 ) {
+                    val targetW = maxHeight * resolvedAspectRatio
+                    val stageModifier = if (targetW <= maxWidth) {
+                        Modifier
+                            .fillMaxHeight()
+                            .aspectRatio(resolvedAspectRatio)
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(resolvedAspectRatio)
+                    }
+
                     if (uiState.isPreviewFallbackMode) {
                         Box(
                             modifier = Modifier
@@ -225,12 +297,21 @@ fun ZingTvScreen(
                             }
                         }
                     } else {
-                        ContentFrame(
-                            player = player,
-                            modifier = Modifier.fillMaxSize(),
-                            surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-                            contentScale = ContentScale.Fit
-                        )
+                        Box(
+                            modifier = stageModifier
+                                .clipToBounds()
+                                .testTag("zing_tv_video_stage"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            key(snapshot?.program?.id) {
+                                ContentFrame(
+                                    player = player,
+                                    modifier = Modifier.fillMaxSize(),
+                                    surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                                    contentScale = ContentScale.Fit
+                                )
+                            }
+                        }
                     }
 
                     if (uiState.isBuffering && !uiState.isPreviewFallbackMode) {
@@ -257,7 +338,7 @@ fun ZingTvScreen(
                         .testTag("zing_tv_watermark_logo")
                 )
 
-                // Top "LIVE" indicator/button — hidden by default during clean broadcast;
+                // Top "LIVE" indicator & 16:9 / 9:16 Rotate overlay — hidden by default during clean broadcast;
                 // reveals on screen touch and auto-hides after 5 seconds of inactivity.
                 AnimatedVisibility(
                     visible = showLiveOverlay,
@@ -269,8 +350,10 @@ fun ZingTvScreen(
                 ) {
                     ZingTvTopLiveOverlay(
                         isMovieSlot = snapshot?.isMovieSlot == true,
+                        isLandscapeOrientation = isLandscapeOrientation,
                         onLiveClick = registerTouchInteraction,
-                        onBack = onBack
+                        onRotateClick = toggleOrientation,
+                        onBack = handleBack
                     )
                 }
             }
@@ -281,7 +364,9 @@ fun ZingTvScreen(
 @Composable
 private fun ZingTvTopLiveOverlay(
     isMovieSlot: Boolean,
+    isLandscapeOrientation: Boolean,
     onLiveClick: () -> Unit,
+    onRotateClick: () -> Unit,
     onBack: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "liveDotPulse")
@@ -295,7 +380,7 @@ private fun ZingTvTopLiveOverlay(
         label = "liveDotAlpha"
     )
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
@@ -303,61 +388,169 @@ private fun ZingTvTopLiveOverlay(
             .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("zing_tv_live_overlay")
     ) {
-        Row(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0xD9101325))
-                .border(1.dp, Color(0x88EF4444), RoundedCornerShape(999.dp))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onLiveClick
-                )
-                .padding(horizontal = 14.dp, vertical = 7.dp)
-                .testTag("zing_tv_live_button"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .alpha(dotAlpha)
-                    .clip(CircleShape)
-                    .background(Color(0xFFEF4444))
+        if (maxWidth >= 520.dp) {
+            LiveBadgePill(
+                dotAlpha = dotAlpha,
+                isMovieSlot = isMovieSlot,
+                onClick = onLiveClick,
+                modifier = Modifier.align(Alignment.Center)
             )
-            Text(
-                text = stringResource(R.string.zing_tv_live_badge),
-                color = TextWhite,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.8.sp
-            )
-            if (isMovieSlot) {
-                Text(
-                    text = "• 8 PM MOVIE",
-                    color = GoldHdLight,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold
+
+            Row(
+                modifier = Modifier.align(Alignment.CenterEnd),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ZingTvRotatePill(
+                    isLandscapeOrientation = isLandscapeOrientation,
+                    onClick = onRotateClick
                 )
+                ZingTvBackIconButton(onBack = onBack)
+            }
+        } else {
+            Column(
+                modifier = Modifier.align(Alignment.TopEnd),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LiveBadgePill(
+                        dotAlpha = dotAlpha,
+                        isMovieSlot = false,
+                        onClick = onLiveClick
+                    )
+                    ZingTvRotatePill(
+                        isLandscapeOrientation = isLandscapeOrientation,
+                        onClick = onRotateClick
+                    )
+                    ZingTvBackIconButton(onBack = onBack)
+                }
+
+                if (isMovieSlot) {
+                    Text(
+                        text = "8 PM MOVIE",
+                        color = GoldHdLight,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xD9101325))
+                            .border(1.dp, GoldHdLight.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
+    }
+}
 
-        IconButton(
-            onClick = onBack,
+@Composable
+private fun LiveBadgePill(
+    dotAlpha: Float,
+    isMovieSlot: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xD9101325))
+            .border(1.dp, Color(0x88EF4444), RoundedCornerShape(999.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+            .testTag("zing_tv_live_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Box(
             modifier = Modifier
-                .align(Alignment.CenterEnd)
+                .size(8.dp)
+                .alpha(dotAlpha)
                 .clip(CircleShape)
-                .background(Color(0xA6101325))
-                .testTag("zing_tv_back_button")
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = stringResource(R.string.cd_back),
-                tint = TextWhite
+                .background(Color(0xFFEF4444))
+        )
+        Text(
+            text = stringResource(R.string.zing_tv_live_badge),
+            color = TextWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 0.8.sp
+        )
+        if (isMovieSlot) {
+            Text(
+                text = "• 8 PM MOVIE",
+                color = GoldHdLight,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold
             )
         }
+    }
+}
+
+@Composable
+private fun ZingTvRotatePill(
+    isLandscapeOrientation: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val targetLabel = if (isLandscapeOrientation) "9:16" else "16:9"
+    val contentDesc = stringResource(
+        if (isLandscapeOrientation) {
+            R.string.zing_tv_rotate_to_portrait
+        } else {
+            R.string.zing_tv_rotate_to_landscape
+        }
+    )
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xD9101325))
+            .border(1.dp, CyanAccent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .testTag("zing_tv_rotate_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Filled.ScreenRotation,
+            contentDescription = contentDesc,
+            tint = CyanAccent,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = targetLabel,
+            color = TextWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 0.4.sp
+        )
+    }
+}
+
+@Composable
+private fun ZingTvBackIconButton(onBack: () -> Unit) {
+    IconButton(
+        onClick = onBack,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(Color(0xA6101325))
+            .testTag("zing_tv_back_button")
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = stringResource(R.string.cd_back),
+            tint = TextWhite
+        )
     }
 }
 

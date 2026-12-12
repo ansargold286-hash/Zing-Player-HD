@@ -50,4 +50,8 @@
     <string name="zing_tv_break_headline">COMMERCIAL BREAK</string>
     <string name="zing_tv_break_subtext">Your program will resume shortly</string>
     <string name="zing_tv_no_shows">No TV shows detected on device yet</string>
+    <string name="zing_tv_rotate_to_landscape">Rotate to 16:9 landscape</string>
+    <string name="zing_tv_rotate_to_portrait">Rotate to 9:16 portrait</string>
+    <string name="zing_short_watermark_desc">Zing Short channel logo watermark</string>
+    <string name="tv_channel_schedule_title">TV Channel Schedule</string>
 </resources>
