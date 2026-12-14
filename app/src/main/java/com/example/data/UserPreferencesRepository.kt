@@ -12,6 +12,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AspectMode
+import com.example.model.ZingKidsPlaylistSchedule
+import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
@@ -44,7 +46,8 @@ data class UserPreferences(
     val allowMobileDataDownload: Boolean = true,
     val maxConcurrentDownloads: Int = 3,
     val zingTvScheduledSlots: List<ZingTvScheduledSlot> = emptyList(),
-    val zingTvBreakPromo: ZingTvBreakPromoCampaign? = null
+    val zingTvBreakPromo: ZingTvBreakPromoCampaign? = null,
+    val zingKidsPlaylistSchedule: ZingKidsPlaylistSchedule? = null
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -73,6 +76,7 @@ class UserPreferencesRepository(private val context: Context) {
         val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
         val ZING_TV_SCHEDULED_SLOTS_JSON = stringPreferencesKey("zing_tv_scheduled_slots_json")
         val ZING_TV_BREAK_PROMO_JSON = stringPreferencesKey("zing_tv_break_promo_json")
+        val ZING_KIDS_PLAYLIST_JSON = stringPreferencesKey("zing_kids_playlist_json")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -106,6 +110,9 @@ class UserPreferencesRepository(private val context: Context) {
         val zingTvBreakPromo = ZingTvScheduler.deserializeBreakPromoCampaign(
             prefs[Keys.ZING_TV_BREAK_PROMO_JSON]
         )
+        val zingKidsPlaylistSchedule = ZingKidsScheduler.deserializePlaylistSchedule(
+            prefs[Keys.ZING_KIDS_PLAYLIST_JSON]
+        )
 
         UserPreferences(
             favoriteIds = favorites,
@@ -130,7 +137,8 @@ class UserPreferencesRepository(private val context: Context) {
             allowMobileDataDownload = allowMobileDataDownload,
             maxConcurrentDownloads = maxConcurrentDownloads,
             zingTvScheduledSlots = zingTvScheduledSlots,
-            zingTvBreakPromo = zingTvBreakPromo
+            zingTvBreakPromo = zingTvBreakPromo,
+            zingKidsPlaylistSchedule = zingKidsPlaylistSchedule
         )
     }
 
@@ -323,6 +331,16 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs.remove(Keys.ZING_TV_BREAK_PROMO_JSON)
             } else {
                 prefs[Keys.ZING_TV_BREAK_PROMO_JSON] = ZingTvScheduler.serializeBreakPromoCampaign(campaign)
+            }
+        }
+    }
+
+    suspend fun saveZingKidsPlaylistSchedule(schedule: ZingKidsPlaylistSchedule?) {
+        context.zingDataStore.edit { prefs ->
+            if (schedule == null) {
+                prefs.remove(Keys.ZING_KIDS_PLAYLIST_JSON)
+            } else {
+                prefs[Keys.ZING_KIDS_PLAYLIST_JSON] = ZingKidsScheduler.serializePlaylistSchedule(schedule)
             }
         }
     }

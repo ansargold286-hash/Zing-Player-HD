@@ -304,6 +304,7 @@ fun ZingAppRoot(
             uiState.resumePromptVideo != null -> viewModel.dismissResumePrompt()
             uiState.showDeleteSelectedDialog -> viewModel.cancelDeleteSelectedVideos()
             uiState.showTvChannelScheduleDialog -> viewModel.closeTvChannelScheduleDialog()
+            uiState.showZingKidsPlaylistDialog -> viewModel.closeZingKidsPlaylistDialog()
             uiState.showDownloadsDialog -> viewModel.closeDownloadsDialog()
             uiState.showDownloaderDialog -> viewModel.closeDownloaderDialog()
             uiState.showSettingsDialog -> viewModel.closeSettingsDialog()
@@ -1201,7 +1202,11 @@ fun ZingAppRoot(
                         viewModel.remoteController.syncZingTvGuideFocusToLive(idx)
                     },
                     channel = ZingChannel.ZING_KIDS,
-                    onRetryZingKids = viewModel::retryZingKids
+                    onRetryZingKids = viewModel::retryZingKids,
+                    onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
+                    onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
+                    onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
+                    onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist
                 )
             }
         }

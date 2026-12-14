@@ -64,11 +64,17 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Timer
@@ -78,6 +84,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -103,12 +112,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -183,15 +194,27 @@ fun ZingTvScreen(
     onFullScreenModeChanged: (Boolean) -> Unit = {},
     onSyncGuideFocusToLive: (Int) -> Unit = {},
     channel: ZingChannel = ZingChannel.ZING_TV,
-    onRetryZingKids: () -> Unit = {}
+    onRetryZingKids: () -> Unit = {},
+    onOpenZingKidsPlaylistDialog: () -> Unit = {},
+    onCloseZingKidsPlaylistDialog: () -> Unit = {},
+    onSubmitZingKidsPlaylistUrl: (String) -> Unit = {},
+    onClearZingKidsPlaylist: () -> Unit = {}
 ) {
     val profile = rememberZingScreenProfile()
     val context = LocalContext.current
     val activity = remember(context) { context.findZingTvActivity() }
     val configuration = LocalConfiguration.current
     val isKidsChannel = channel == ZingChannel.ZING_KIDS
+    val isPhoneDevice = !profile.isTelevision && profile.smallestWidthDp < 600
 
-    var isFullScreen by remember(initialFullScreen) { mutableStateOf(initialFullScreen) }
+    var previousOrientation by remember { mutableIntStateOf(configuration.orientation) }
+    var manualPortraitFullScreen by remember(initialFullScreen) { mutableStateOf(false) }
+    var isFullScreen by remember(initialFullScreen) {
+        mutableStateOf(
+            initialFullScreen ||
+                (isPhoneDevice && configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        )
+    }
     var isLandscapeOrientation by remember {
         mutableStateOf(configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
     }
@@ -199,8 +222,23 @@ fun ZingTvScreen(
     ImmersivePlaybackEffect(enabled = isFullScreen)
     KeepScreenAwakeEffect(keepAwake = if (isKidsChannel) uiState.isZingKidsActive else uiState.isZingTvActive)
 
-    LaunchedEffect(configuration.orientation) {
-        isLandscapeOrientation = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    LaunchedEffect(configuration.orientation, isPhoneDevice) {
+        val nowLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        isLandscapeOrientation = nowLandscape
+        if (configuration.orientation != previousOrientation) {
+            previousOrientation = configuration.orientation
+            if (isPhoneDevice) {
+                if (nowLandscape) {
+                    manualPortraitFullScreen = false
+                    isFullScreen = true
+                } else {
+                    if (!manualPortraitFullScreen && !initialFullScreen) {
+                        isFullScreen = false
+                    }
+                    manualPortraitFullScreen = false
+                }
+            }
+        }
     }
 
     LaunchedEffect(isFullScreen) {
@@ -214,6 +252,7 @@ fun ZingTvScreen(
 
     val handleBackNavigation: () -> Unit = {
         if (isFullScreen && !initialFullScreen) {
+            manualPortraitFullScreen = false
             isFullScreen = false
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         } else {
@@ -260,6 +299,9 @@ fun ZingTvScreen(
     val toggleOrientation: () -> Unit = {
         val targetLandscape = !isLandscapeOrientation
         isLandscapeOrientation = targetLandscape
+        if (!targetLandscape) {
+            manualPortraitFullScreen = false
+        }
         activity?.requestedOrientation = if (targetLandscape) {
             ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         } else {
@@ -271,7 +313,9 @@ fun ZingTvScreen(
     val toggleFullScreenMode: () -> Unit = {
         val nextFs = !isFullScreen
         isFullScreen = nextFs
+        manualPortraitFullScreen = nextFs && !isLandscapeOrientation
         if (!nextFs) {
+            manualPortraitFullScreen = false
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
         registerTouchInteraction()
@@ -337,8 +381,12 @@ fun ZingTvScreen(
                     isLoading = uiState.zingKidsIsLoading,
                     errorMessage = uiState.zingKidsErrorMessage,
                     aiNotice = uiState.zingKidsAiNotice,
+                    hasCustomPlaylist = uiState.zingKidsPlaylistVideoCount > 0,
+                    playlistVideoCount = uiState.zingKidsPlaylistVideoCount,
+                    isUpdatingPlaylist = uiState.zingKidsIsUpdatingPlaylist,
                     profile = profile,
                     onRetry = onRetryZingKids,
+                    onOpenPlaylistDialog = onOpenZingKidsPlaylistDialog,
                     onBack = handleExitScreen
                 )
             } else {
@@ -410,7 +458,22 @@ fun ZingTvScreen(
                 onLiveClick = registerTouchInteraction,
                 onToggleFullScreen = toggleFullScreenMode,
                 onToggleRotate = toggleOrientation,
-                onSyncGuideFocusToLive = onSyncGuideFocusToLive
+                onSyncGuideFocusToLive = onSyncGuideFocusToLive,
+                onOpenZingKidsPlaylistDialog = onOpenZingKidsPlaylistDialog
+            )
+        }
+
+        if (isKidsChannel && uiState.showZingKidsPlaylistDialog) {
+            ZingKidsPlaylistDialog(
+                currentUrl = uiState.zingKidsPlaylistUrl.orEmpty(),
+                currentTitle = uiState.zingKidsPlaylistTitle,
+                currentVideoCount = uiState.zingKidsPlaylistVideoCount,
+                isUpdating = uiState.zingKidsIsUpdatingPlaylist,
+                errorMessage = uiState.zingKidsPlaylistError,
+                profile = profile,
+                onDismiss = onCloseZingKidsPlaylistDialog,
+                onSubmitUrl = onSubmitZingKidsPlaylistUrl,
+                onClearPlaylist = onClearZingKidsPlaylist
             )
         }
     }
@@ -433,7 +496,8 @@ private fun ZingTvGuideBroadcastLayout(
     onLiveClick: () -> Unit,
     onToggleFullScreen: () -> Unit,
     onToggleRotate: () -> Unit,
-    onSyncGuideFocusToLive: (Int) -> Unit
+    onSyncGuideFocusToLive: (Int) -> Unit,
+    onOpenZingKidsPlaylistDialog: () -> Unit
 ) {
     val guideListState = rememberLazyListState()
     val liveIndex = remember(guideEntries) { guideEntries.indexOfFirst { it.isLiveNow } }
@@ -481,7 +545,7 @@ private fun ZingTvGuideBroadcastLayout(
             .background(Brush.verticalGradient(listOf(GuideDarkTop, GuideDarkBottom)))
             .navigationBarsPadding()
     ) {
-        // Royal-Blue Top Header with Back Arrow & Zing TV Logo
+        // Royal-Blue Top Header with Back Arrow & Zing TV / Zing Kids Logo
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -491,6 +555,7 @@ private fun ZingTvGuideBroadcastLayout(
                     )
                 )
                 .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 8.dp, vertical = 6.dp)
                 .testTag("zing_tv_top_header")
         ) {
@@ -527,29 +592,47 @@ private fun ZingTvGuideBroadcastLayout(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x33FFFFFF))
-                        .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .testTag("zing_tv_header_badge")
+                Row(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = headerBadgeText,
-                        color = if (!isKidsChannel && snapshot?.isMovieSlot == true) GoldHdLight else TextWhite,
-                        fontSize = (10.5f * profile.textScale).sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .then(if (!isKidsChannel) Modifier.padding(end = 8.dp) else Modifier)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0x33FFFFFF))
+                            .border(1.dp, CyanAccent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("zing_tv_header_badge")
+                    ) {
+                        Text(
+                            text = headerBadgeText,
+                            color = if (!isKidsChannel && snapshot?.isMovieSlot == true) GoldHdLight else TextWhite,
+                            fontSize = (10.5f * profile.textScale).sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (isKidsChannel) {
+                        ZingKidsPlaylistHeaderButton(
+                            hasCustomPlaylist = uiState.zingKidsPlaylistVideoCount > 0,
+                            videoCount = uiState.zingKidsPlaylistVideoCount,
+                            isLoading = uiState.zingKidsIsUpdatingPlaylist,
+                            profile = profile,
+                            onClick = onOpenZingKidsPlaylistDialog,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                    }
                 }
             }
         }
 
-        if (profile.isTvOrWideLandscape) {
+        if (profile.isTvOrWideLandscape || profile.isLandscape) {
             // Android TV / Wide Tablet Landscape: Live video on left, channel info + 9-item schedule on right
             Row(
                 modifier = Modifier
@@ -2094,7 +2177,11 @@ private fun CommercialBreakBumperScreen(
             )
             .then(
                 if (compactInPreview) Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                else Modifier.statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 20.dp)
+                else Modifier
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                    .padding(horizontal = 24.dp, vertical = 20.dp)
             )
             .testTag("zing_tv_commercial_break_screen")
     ) {
@@ -2549,8 +2636,12 @@ private fun ZingKidsEmptyOrLoadingScreen(
     isLoading: Boolean,
     errorMessage: String?,
     aiNotice: String?,
+    hasCustomPlaylist: Boolean,
+    playlistVideoCount: Int,
+    isUpdatingPlaylist: Boolean,
     profile: ZingScreenProfile,
     onRetry: () -> Unit,
+    onOpenPlaylistDialog: () -> Unit,
     onBack: () -> Unit
 ) {
     Box(
@@ -2561,10 +2652,22 @@ private fun ZingKidsEmptyOrLoadingScreen(
             )
             .statusBarsPadding()
             .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .padding(profile.horizontalPadding)
             .testTag("zing_kids_empty_screen"),
         contentAlignment = Alignment.Center
     ) {
+        ZingKidsPlaylistHeaderButton(
+            hasCustomPlaylist = hasCustomPlaylist,
+            videoCount = playlistVideoCount,
+            isLoading = isUpdatingPlaylist,
+            profile = profile,
+            onClick = onOpenPlaylistDialog,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 6.dp, end = 2.dp)
+        )
+
         Column(
             modifier = Modifier.widthIn(max = 420.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2641,6 +2744,351 @@ private fun ZingKidsEmptyOrLoadingScreen(
                     .testTag("zing_tv_empty_back_button")
             ) {
                 Text("Back to Home", color = TextWhite, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZingKidsPlaylistHeaderButton(
+    hasCustomPlaylist: Boolean,
+    videoCount: Int,
+    isLoading: Boolean,
+    profile: ZingScreenProfile,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val label = if (hasCustomPlaylist && videoCount > 0) {
+        "${stringResource(R.string.zing_kids_playlist_button)} ($videoCount)"
+    } else {
+        stringResource(R.string.zing_kids_playlist_button)
+    }
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                if (hasCustomPlaylist) {
+                    Brush.horizontalGradient(listOf(Color(0xFF0E7490), Color(0xFF2563EB)))
+                } else {
+                    Brush.horizontalGradient(listOf(Color(0xFF172554), Color(0xFF1E3A8A)))
+                }
+            )
+            .border(
+                width = 1.dp,
+                color = if (hasCustomPlaylist) GoldHdLight.copy(alpha = 0.78f) else CyanAccent.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(999.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("zing_kids_playlist_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(
+                color = GoldHdLight,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size((14f * profile.iconScale).dp)
+            )
+        } else {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.PlaylistPlay,
+                contentDescription = stringResource(R.string.cd_zing_kids_playlist),
+                tint = if (hasCustomPlaylist) GoldHdLight else CyanAccent,
+                modifier = Modifier.size((17f * profile.iconScale).dp)
+            )
+        }
+        Text(
+            text = label,
+            color = TextWhite,
+            fontSize = (10.5f * profile.textScale).sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun ZingKidsPlaylistDialog(
+    currentUrl: String,
+    currentTitle: String?,
+    currentVideoCount: Int,
+    isUpdating: Boolean,
+    errorMessage: String?,
+    profile: ZingScreenProfile,
+    onDismiss: () -> Unit,
+    onSubmitUrl: (String) -> Unit,
+    onClearPlaylist: () -> Unit
+) {
+    val clipboardManager = LocalClipboardManager.current
+    var urlInput by remember(currentUrl) { mutableStateOf(currentUrl) }
+
+    BackHandler(enabled = !isUpdating, onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xBA040816))
+            .zIndex(25f)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { if (!isUpdating) onDismiss() }
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 20.dp)
+            .testTag("zing_kids_playlist_dialog"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF0E173B), Color(0xFF090E26))
+                    )
+                )
+                .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Loop,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.zing_kids_playlist_dialog_title),
+                        color = TextWhite,
+                        fontFamily = OutfitFontFamily,
+                        fontSize = (18f * profile.textScale).sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = { if (!isUpdating) onDismiss() },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("zing_kids_playlist_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.cancel),
+                        tint = TextSlate
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(R.string.zing_kids_playlist_dialog_subtitle),
+                color = TextSlate,
+                fontSize = (12.5f * profile.textScale).sp,
+                lineHeight = 18.sp
+            )
+
+            if (currentVideoCount > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF13224F))
+                        .border(1.dp, GoldHdLight.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.PlaylistPlay,
+                        contentDescription = null,
+                        tint = GoldHdLight,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = currentTitle?.takeIf { it.isNotBlank() } ?: "Active Zing Kids Playlist",
+                            color = TextWhite,
+                            fontSize = (13f * profile.textScale).sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "$currentVideoCount videos • Looping 24/7 until updated",
+                            color = CyanAccent,
+                            fontSize = (11f * profile.textScale).sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = urlInput,
+                onValueChange = { urlInput = it },
+                singleLine = true,
+                enabled = !isUpdating,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.zing_kids_playlist_url_hint),
+                        color = TextSlate.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                trailingIcon = {
+                    IconButton(
+                        enabled = !isUpdating,
+                        onClick = {
+                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                            if (clip.isNotEmpty()) {
+                                urlInput = clip
+                            }
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("zing_kids_playlist_paste_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentPaste,
+                            contentDescription = stringResource(R.string.zing_kids_playlist_paste),
+                            tint = CyanAccent
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = { if (!isUpdating) onSubmitUrl(urlInput) }
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextWhite,
+                    unfocusedTextColor = TextWhite,
+                    disabledTextColor = TextSlate,
+                    focusedBorderColor = CyanAccent,
+                    unfocusedBorderColor = Color(0xFF334155),
+                    focusedContainerColor = Color(0xFF0A102B),
+                    unfocusedContainerColor = Color(0xFF0A102B),
+                    cursorColor = CyanAccent
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("zing_kids_playlist_url_input")
+            )
+
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    color = Color(0xFFF87171),
+                    fontSize = (12f * profile.textScale).sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("zing_kids_playlist_error")
+                )
+            }
+
+            if (isUpdating) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = CyanAccent,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .testTag("zing_kids_playlist_loading")
+                    )
+                    Text(
+                        text = "Loading playlist videos & building schedule…",
+                        color = CyanAccent,
+                        fontSize = (12f * profile.textScale).sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (currentVideoCount > 0) {
+                    OutlinedButton(
+                        onClick = onClearPlaylist,
+                        enabled = !isUpdating,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF475569)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("zing_kids_playlist_clear_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.zing_kids_playlist_reset_ai),
+                            color = TextWhite,
+                            fontSize = (12f * profile.textScale).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        enabled = !isUpdating,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF475569)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("zing_kids_playlist_cancel_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.cancel),
+                            color = TextWhite,
+                            fontSize = (12.5f * profile.textScale).sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { onSubmitUrl(urlInput) },
+                    enabled = !isUpdating && urlInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = IndigoCore),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("zing_kids_playlist_submit_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.zing_kids_playlist_submit),
+                        color = TextWhite,
+                        fontSize = (12.5f * profile.textScale).sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

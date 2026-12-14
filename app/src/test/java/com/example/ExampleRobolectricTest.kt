@@ -5,16 +5,19 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -48,6 +51,8 @@ import com.example.data.ResolvedPlayableYouTubeStream
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.data.VideoDownloadManager
+import com.example.data.YouTubePlaylistEntry
+import com.example.data.YouTubePlaylistResolvedResult
 import com.example.data.ZingKidsAiRepository
 import com.example.data.ZingKidsBlockPlan
 import com.example.data.ZingKidsEpisodeFetchResult
@@ -5687,7 +5692,372 @@ class ExampleRobolectricTest {
         assertEquals(30_000L, decoded.promoDurationMs)
         assertEquals("promo_rt", decoded.video.id)
     }
+
+    @Test
+    @Config(qualifiers = "w360dp-h780dp-port")
+    fun `zing kids header playlist button loads loops persists and updates youtube playlist`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val port = server.address.port
+            val baseUrl = "http://127.0.0.1:$port"
+
+            server.createContext("/playlist") { exchange ->
+                val html = """
+                    <html><head><title>Tom &amp; Jerry Kids Mix - YouTube</title></head><body>
+                    <script>var ytInitialData = {
+                      "header": {
+                        "playlistHeaderRenderer": {
+                          "title": { "simpleText": "Tom & Jerry Kids Mix" }
+                        }
+                      },
+                      "contents": {
+                        "twoColumnBrowseResultsRenderer": {
+                          "tabs": [{
+                            "tabRenderer": {
+                              "content": {
+                                "sectionListRenderer": {
+                                  "contents": [{
+                                    "itemSectionRenderer": {
+                                      "contents": [{
+                                        "playlistVideoListRenderer": {
+                                          "contents": [
+                                            {
+                                              "playlistVideoRenderer": {
+                                                "videoId": "PlVid000001",
+                                                "title": { "runs": [{ "text": "Chase Episode 1" }] },
+                                                "lengthSeconds": "300",
+                                                "lengthText": { "simpleText": "5:00" }
+                                              }
+                                            },
+                                            {
+                                              "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                  "continuationCommand": { "token": "CONT_PAGE_2" }
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }]
+                                    }
+                                  }]
+                                }
+                              }
+                            }
+                          }]
+                        }
+                      }
+                    };</script></body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, html.size.toLong())
+                exchange.responseBody.use { it.write(html) }
+            }
+            server.createContext("/youtubei/v1/browse") { exchange ->
+                val body = """
+                    {
+                      "onResponseReceivedActions": [{
+                        "appendContinuationItemsAction": {
+                          "continuationItems": [
+                            {
+                              "playlistVideoRenderer": {
+                                "videoId": "PlVid000002",
+                                "title": { "runs": [{ "text": "Garden Episode 2" }] },
+                                "lengthSeconds": "240",
+                                "lengthText": { "simpleText": "4:00" }
+                              }
+                            }
+                          ]
+                        }
+                      }]
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            server.start()
+
+            val targetUrl = "https://youtube.com/playlist?list=PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc&si=I7UiiByBJKkXEZ7B"
+            val extracted = runBlocking {
+                VideoDownloadManager.resolveYouTubePlaylistWithDetails(
+                    context = app,
+                    playlistUrlOrId = targetUrl,
+                    browseEndpointBaseUrl = baseUrl
+                )
+            }
+            assertEquals("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc", extracted.playlistId)
+            assertEquals("Tom & Jerry Kids Mix", extracted.playlistTitle)
+            assertEquals(2, extracted.entries.size)
+            assertEquals(300L, extracted.entries[0].durationSec)
+            assertEquals("PlVid000002", extracted.entries[1].videoId)
+            assertEquals(240L, extracted.entries[1].durationSec)
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                var clockMs = 1_765_454_400_000L
+                val tz = java.util.TimeZone.getTimeZone("UTC")
+                viewModel.setZingTvClockForTest({ clockMs }, tz)
+
+                val fakeAiRepo = object : ZingKidsAiRepository {
+                    override suspend fun planThreeHourBlock(blockIndex: Long, recentlyAiredSeries: List<String>) =
+                        ZingKidsBlockPlan(blockIndex, "Cartoon AI Block", listOf("cartoon"), true, "AI")
+                }
+                val fakeFetcher = object : ZingKidsEpisodeFetcher {
+                    override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan) =
+                        ZingKidsEpisodeFetchResult.Error(plan, "Waiting for user playlist")
+                    override suspend fun resolveStream(episode: VideoItem, forceFresh: Boolean) =
+                        ResolvedPlayableYouTubeStream(
+                            primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                            adaptiveAudioUrl = null,
+                            titleHint = episode.title,
+                            headers = emptyMap()
+                        )
+                }
+                viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+
+                val secondPlaylistUrl = "https://youtube.com/playlist?list=PLSECONDLIST1234567890"
+                viewModel.setZingKidsPlaylistResolverForTest { url ->
+                    if (url.contains("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc")) {
+                        extracted
+                    } else {
+                        YouTubePlaylistResolvedResult(
+                            playlistId = "PLSECONDLIST1234567890",
+                            playlistTitle = "Updated DuckTales Mix",
+                            entries = listOf(
+                                YouTubePlaylistEntry("UpdVid1", "Updated Ep A", "3:00", "https://www.youtube.com/watch?v=UpdVid1", 180L),
+                                YouTubePlaylistEntry("UpdVid2", "Updated Ep B", "3:00", "https://www.youtube.com/watch?v=UpdVid2", 180L)
+                            )
+                        )
+                    }
+                }
+
+                viewModel.openZingKids()
+                composeTestRule.setContent {
+                    ZingPlayerTheme {
+                        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                        ZingTvScreen(
+                            player = viewModel.exoPlayer,
+                            uiState = uiState.copy(isPreviewFallbackMode = true),
+                            onBack = {},
+                            onAppBackgrounded = {},
+                            onAppForegrounded = {},
+                            zingTvTimeZone = tz,
+                            channel = ZingChannel.ZING_KIDS,
+                            onRetryZingKids = viewModel::retryZingKids,
+                            onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
+                            onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
+                            onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
+                            onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist
+                        )
+                    }
+                }
+                composeTestRule.waitForIdle()
+
+                // Playlist button is visible in top-right even before AI block succeeds
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertIsDisplayed()
+
+                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextInput(targetUrl)
+                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (viewModel.uiState.value.zingKidsPlaylistVideoCount != 2 && System.currentTimeMillis() < deadline) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(20)
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                composeTestRule.waitForIdle()
+
+                assertEquals(2, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+                assertEquals("Tom & Jerry Kids Mix", viewModel.uiState.value.zingKidsPlaylistTitle)
+                assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
+                composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+
+                // Verify top-right positioning inside header
+                val headerBounds = composeTestRule.onNodeWithTag("zing_tv_top_header").getBoundsInRoot()
+                val plBtnBounds = composeTestRule.onNodeWithTag("zing_kids_playlist_button").getBoundsInRoot()
+                assertTrue(
+                    "Playlist button must be on the right side of header ($plBtnBounds vs $headerBounds)",
+                    plBtnBounds.right >= headerBounds.right - 24.dp && plBtnBounds.top <= headerBounds.bottom
+                )
+
+                // Verify first cycle playing video 1, progresses to video 2, then wraps smoothly back to video 1!
+                assertEquals(
+                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000001",
+                    viewModel.uiState.value.currentVideo?.id
+                )
+                val plSchedule = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!
+                val slot1Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[0]) // 5m + 2m break = 7m
+                val slot2Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[1]) // 4m = 4m
+
+                clockMs += slot1Ms + 10_000L
+                viewModel.syncZingKidsScheduleNow()
+                composeTestRule.waitForIdle()
+                assertEquals(
+                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000002",
+                    viewModel.uiState.value.currentVideo?.id
+                )
+
+                clockMs = plSchedule.updatedAtEpochMs + slot1Ms + slot2Ms // exact wrap back to cycle 1 episode 0
+                viewModel.syncZingKidsScheduleNow()
+                composeTestRule.waitForIdle()
+                assertEquals(
+                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000001",
+                    viewModel.uiState.value.currentVideo?.id
+                )
+
+                // Persisted in DataStore
+                val savedPrefs = runBlocking { UserPreferencesRepository(app).preferencesFlow.first() }
+                assertNotNull(savedPrefs.zingKidsPlaylistSchedule)
+                assertEquals("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc", savedPrefs.zingKidsPlaylistSchedule?.playlistId)
+
+                // Update to a new playlist -> swaps schedule immediately
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(secondPlaylistUrl)
+                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+
+                val updDeadline = System.currentTimeMillis() + 5_000L
+                while (viewModel.uiState.value.zingKidsPlaylistTitle != "Updated DuckTales Mix" &&
+                    System.currentTimeMillis() < updDeadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(20)
+                }
+                composeTestRule.waitForIdle()
+                assertEquals("Updated DuckTales Mix", viewModel.uiState.value.zingKidsPlaylistTitle)
+
+                // Reset back to 3-hour AI blocks clears custom playlist
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("zing_kids_playlist_clear_button").performClick()
+                composeTestRule.waitForIdle()
+                assertEquals(0, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            } finally {
+                disposeViewModelForTest(viewModel)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h780dp-port")
+    fun `zing kids auto adjusts screen when rotating mobile between portrait and landscape`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val nowMs = 1_765_454_400_000L
+            viewModel.setZingTvClockForTest({ nowMs }, tz)
+
+            val bounds = ZingKidsScheduler.blockBoundsAt(nowMs, tz)
+            viewModel.setZingKidsBlocksForTest(
+                mapOf(
+                    bounds.blockIndex to ZingKidsBlockSchedule(
+                        blockIndex = bounds.blockIndex,
+                        blockStartEpochMs = bounds.startEpochMs,
+                        blockEndEpochMs = bounds.endEpochMs,
+                        seriesName = "Tom and Jerry",
+                        episodes = listOf(
+                            VideoItem(
+                                id = "tj_rot_1",
+                                title = "Tom and Jerry Classic",
+                                folderName = "YouTube",
+                                isRecent = true,
+                                durationSec = 600L,
+                                durationText = "10:00",
+                                aspectHintPortrait = false,
+                                mediaUrl = "https://www.youtube.com/watch?v=tj_rot_1",
+                                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                                fallbackCaption = "Tom and Jerry Classic",
+                                isDeviceVideo = false,
+                                hasKnownDuration = true
+                            )
+                        )
+                    )
+                )
+            )
+            viewModel.openZingKids()
+
+            val baseConfig = Configuration(app.resources.configuration).apply {
+                orientation = Configuration.ORIENTATION_PORTRAIT
+                screenWidthDp = 360
+                screenHeightDp = 780
+                smallestScreenWidthDp = 360
+            }
+            var activeConfig by mutableStateOf(baseConfig)
+            var containerW by mutableStateOf(360.dp)
+            var containerH by mutableStateOf(780.dp)
+            var fullScreenObserved by mutableStateOf(false)
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    CompositionLocalProvider(LocalConfiguration provides activeConfig) {
+                        Box(modifier = Modifier.size(containerW, containerH)) {
+                            ZingTvScreen(
+                                player = viewModel.exoPlayer,
+                                uiState = uiState.copy(isPreviewFallbackMode = true),
+                                onBack = {},
+                                onAppBackgrounded = {},
+                                onAppForegrounded = {},
+                                initialFullScreen = false,
+                                zingTvTimeZone = tz,
+                                onFullScreenModeChanged = { fullScreenObserved = it },
+                                channel = ZingChannel.ZING_KIDS
+                            )
+                        }
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Portrait upright -> guide layout shown with header, playlist button, and schedule bar
+            assertFalse(fullScreenObserved)
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+
+            // Rotate phone horizontally to landscape -> auto-adjusts to full-screen broadcast mode!
+            activeConfig = Configuration(baseConfig).apply {
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+                screenWidthDp = 820
+                screenHeightDp = 360
+                smallestScreenWidthDp = 360
+            }
+            containerW = 820.dp
+            containerH = 360.dp
+            composeTestRule.waitForIdle()
+
+            assertTrue("Expected mobile landscape rotation to auto-adjust to fullscreen", fullScreenObserved)
+            composeTestRule.onNodeWithTag("zing_tv_video_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertDoesNotExist()
+
+            // Rotate phone back upright to portrait -> cleanly restores portrait guide & timetable!
+            activeConfig = Configuration(baseConfig).apply {
+                orientation = Configuration.ORIENTATION_PORTRAIT
+                screenWidthDp = 360
+                screenHeightDp = 780
+                smallestScreenWidthDp = 360
+            }
+            containerW = 360.dp
+            containerH = 780.dp
+            composeTestRule.waitForIdle()
+
+            assertFalse("Expected rotating phone upright to restore guide view", fullScreenObserved)
+            composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
 }
+
 
 
 

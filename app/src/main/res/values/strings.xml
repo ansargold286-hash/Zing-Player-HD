@@ -72,4 +72,12 @@
     <string name="tv_schedule_promo_button">Promo</string>
     <string name="tv_promo_panel_title">Commercial Break Promo</string>
     <string name="zing_tv_break_promo_badge">AD • PROMO</string>
+    <string name="zing_kids_playlist_button">Playlist</string>
+    <string name="zing_kids_playlist_dialog_title">Zing Kids YouTube Playlist</string>
+    <string name="zing_kids_playlist_dialog_subtitle">Paste a YouTube playlist URL to auto-build the timetable and loop all videos continuously until updated.</string>
+    <string name="zing_kids_playlist_url_hint">https://youtube.com/playlist?list=…</string>
+    <string name="zing_kids_playlist_paste">Paste</string>
+    <string name="zing_kids_playlist_submit">Load &amp; Loop</string>
+    <string name="zing_kids_playlist_reset_ai">Use 3h AI Blocks</string>
+    <string name="cd_zing_kids_playlist">Set or update Zing Kids YouTube playlist</string>
 </resources>

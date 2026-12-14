@@ -111,7 +111,14 @@ data class YouTubePlaylistEntry(
     val videoId: String,
     val title: String,
     val watchUrl: String,
-    val durationText: String? = null
+    val durationText: String? = null,
+    val durationSec: Long = 0L
+)
+
+data class YouTubePlaylistResolvedResult(
+    val playlistId: String,
+    val playlistTitle: String?,
+    val entries: List<YouTubePlaylistEntry>
 )
 
 data class YouTubeSearchEpisode(
@@ -4105,71 +4112,130 @@ object VideoDownloadManager {
         playlistUrlOrId: String,
         capturedItems: List<YouTubePlaylistEntry> = emptyList(),
         browseEndpointBaseUrl: String = "https://www.youtube.com"
-    ): List<YouTubePlaylistEntry> = withContext(Dispatchers.IO) {
+    ): List<YouTubePlaylistEntry> = resolveYouTubePlaylistWithDetails(
+        context = context,
+        playlistUrlOrId = playlistUrlOrId,
+        capturedItems = capturedItems,
+        browseEndpointBaseUrl = browseEndpointBaseUrl
+    ).entries
+
+    suspend fun resolveYouTubePlaylistWithDetails(
+        context: Context,
+        playlistUrlOrId: String,
+        capturedItems: List<YouTubePlaylistEntry> = emptyList(),
+        browseEndpointBaseUrl: String = "https://www.youtube.com"
+    ): YouTubePlaylistResolvedResult = withContext(Dispatchers.IO) {
         val outMap = LinkedHashMap<String, YouTubePlaylistEntry>()
         for (entry in capturedItems) {
             if (entry.videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
-                outMap.putIfAbsent(entry.videoId, entry)
+                val parsedDur = if (entry.durationSec > 0L) {
+                    entry.durationSec
+                } else {
+                    parseDurationClockToSeconds(entry.durationText)
+                }
+                outMap.putIfAbsent(entry.videoId, entry.copy(durationSec = parsedDur))
             }
         }
 
         val listId = extractYouTubePlaylistId(playlistUrlOrId)
             ?: playlistUrlOrId.trim().takeIf { it.matches(Regex("[A-Za-z0-9_-]{2,}")) }
-            ?: return@withContext outMap.values.toList()
+            ?: return@withContext YouTubePlaylistResolvedResult(
+                playlistId = "",
+                playlistTitle = null,
+                entries = outMap.values.toList()
+            )
 
+        val effectiveBaseUrl = if (browseEndpointBaseUrl == "https://www.youtube.com") {
+            youtubeApiBaseUrlOverrideForTest ?: browseEndpointBaseUrl
+        } else {
+            browseEndpointBaseUrl
+        }
+
+        val desktopUa =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val cookieHeader = readWebViewCookies("https://m.youtube.com").ifBlank {
             readWebViewCookies("https://www.youtube.com")
         }
-        val playlistPageUrl = "$browseEndpointBaseUrl/playlist?list=$listId"
+        val playlistPageUrl = "$effectiveBaseUrl/playlist?list=$listId"
         val html = fetchTextBody(
             url = playlistPageUrl,
             headers = buildMap {
-                put("User-Agent", CHROME_MOBILE_UA)
+                put("User-Agent", desktopUa)
                 put("Accept-Language", "en-US,en;q=0.9")
                 if (cookieHeader.isNotBlank()) put("Cookie", cookieHeader)
             },
             maxChars = 4_000_000,
             allowGzip = true,
-            connectTimeoutMs = 18_000,
-            readTimeoutMs = 25_000
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 20_000
         )
+
         var apiKey: String? = null
         var visitorData: String? = null
+        var playlistTitle: String? = null
+        val continuationQueue = ArrayDeque<String>()
+        val seenContinuations = HashSet<String>()
+
         if (html.isNotBlank()) {
             apiKey = Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
             visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-            extractYouTubePlaylistEntriesFromHtmlOrJson(html).forEach { entry ->
+            val parsedHtml = extractYouTubePlaylistParseResult(html)
+            if (!parsedHtml.playlistTitle.isNullOrBlank()) {
+                playlistTitle = parsedHtml.playlistTitle
+            }
+            parsedHtml.entries.forEach { entry ->
                 outMap.putIfAbsent(entry.videoId, entry)
+            }
+            parsedHtml.continuationTokens.forEach { token ->
+                if (seenContinuations.add(token)) continuationQueue.addLast(token)
             }
         }
 
-        if (outMap.isEmpty()) {
-            val browseId = if (listId.startsWith("VL")) listId else "VL$listId"
+        fun postBrowse(browseId: String?, continuationToken: String?): String {
             val endpoint = if (!apiKey.isNullOrBlank()) {
-                "$browseEndpointBaseUrl/youtubei/v1/browse?key=${URLEncoder.encode(apiKey, "UTF-8")}&prettyPrint=false"
+                "$effectiveBaseUrl/youtubei/v1/browse?key=${URLEncoder.encode(apiKey, "UTF-8")}&prettyPrint=false"
             } else {
-                "$browseEndpointBaseUrl/youtubei/v1/browse?prettyPrint=false"
+                "$effectiveBaseUrl/youtubei/v1/browse?prettyPrint=false"
             }
-            val payload = """{"context":{"client":{"clientName":"WEB","clientVersion":"2.20250312.01.00","hl":"en","gl":"US"}},"browseId":"$browseId"}"""
-            val browseBody = runCatching {
+            val payload = JSONObject().apply {
+                put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", "WEB")
+                            put("clientVersion", "2.20250312.01.00")
+                            put("hl", "en")
+                            put("gl", "US")
+                        }
+                    )
+                )
+                if (!continuationToken.isNullOrBlank()) {
+                    put("continuation", continuationToken)
+                } else if (!browseId.isNullOrBlank()) {
+                    put("browseId", browseId)
+                }
+            }.toString()
+
+            return runCatching {
                 val conn = openConfiguredConnection(
                     url = URL(endpoint),
                     preferIpv4First = false,
-                    connectTimeoutMs = 18_000,
-                    readTimeoutMs = 25_000
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 20_000
                 ).apply {
                     requestMethod = "POST"
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     setRequestProperty("Accept", "application/json")
                     setRequestProperty("Accept-Encoding", "gzip")
-                    setRequestProperty("User-Agent", CHROME_MOBILE_UA)
+                    setRequestProperty("User-Agent", desktopUa)
+                    setRequestProperty("Origin", "https://www.youtube.com")
+                    setRequestProperty("Referer", "https://www.youtube.com/")
                     setRequestProperty("X-YouTube-Client-Name", "1")
                     setRequestProperty("X-YouTube-Client-Version", "2.20250312.01.00")
                     if (!visitorData.isNullOrBlank()) setRequestProperty("X-Goog-Visitor-Id", visitorData)
                     if (cookieHeader.isNotBlank()) {
-                        setRequestProperty("Origin", "https://www.youtube.com")
-                        setRequestProperty("Referer", "https://www.youtube.com/")
                         setRequestProperty("Cookie", cookieHeader)
                     }
                 }
@@ -4187,18 +4253,67 @@ object VideoDownloadManager {
                     conn.disconnect()
                 }
             }.getOrDefault("")
+        }
+
+        if (outMap.isEmpty()) {
+            val browseId = if (listId.startsWith("VL")) listId else "VL$listId"
+            val browseBody = postBrowse(browseId = browseId, continuationToken = null)
             if (browseBody.isNotBlank()) {
-                extractYouTubePlaylistEntriesFromHtmlOrJson(browseBody).forEach { entry ->
+                val parsedBrowse = extractYouTubePlaylistParseResult(browseBody)
+                if (playlistTitle.isNullOrBlank() && !parsedBrowse.playlistTitle.isNullOrBlank()) {
+                    playlistTitle = parsedBrowse.playlistTitle
+                }
+                parsedBrowse.entries.forEach { entry ->
                     outMap.putIfAbsent(entry.videoId, entry)
+                }
+                parsedBrowse.continuationTokens.forEach { token ->
+                    if (seenContinuations.add(token)) continuationQueue.addLast(token)
                 }
             }
         }
-        outMap.values.toList()
+
+        // Follow playlist continuation pages (for playlists > 100 videos), safely capped at 8 pages
+        var pagesFetched = 0
+        while (continuationQueue.isNotEmpty() && pagesFetched < 8) {
+            val nextToken = continuationQueue.removeFirst()
+            pagesFetched += 1
+            val pageBody = postBrowse(browseId = null, continuationToken = nextToken)
+            if (pageBody.isBlank()) break
+            val parsedPage = extractYouTubePlaylistParseResult(pageBody)
+            var addedCount = 0
+            parsedPage.entries.forEach { entry ->
+                if (outMap.putIfAbsent(entry.videoId, entry) == null) {
+                    addedCount += 1
+                }
+            }
+            if (addedCount == 0 && parsedPage.continuationTokens.isEmpty()) break
+            parsedPage.continuationTokens.forEach { token ->
+                if (seenContinuations.add(token)) continuationQueue.addLast(token)
+            }
+        }
+
+        YouTubePlaylistResolvedResult(
+            playlistId = listId,
+            playlistTitle = playlistTitle,
+            entries = outMap.values.toList()
+        )
     }
 
+    private data class PlaylistParseOutput(
+        val playlistTitle: String? = null,
+        val entries: List<YouTubePlaylistEntry> = emptyList(),
+        val continuationTokens: List<String> = emptyList()
+    )
+
     internal fun extractYouTubePlaylistEntriesFromHtmlOrJson(text: String): List<YouTubePlaylistEntry> {
-        if (text.isBlank()) return emptyList()
+        return extractYouTubePlaylistParseResult(text).entries
+    }
+
+    private fun extractYouTubePlaylistParseResult(text: String): PlaylistParseOutput {
+        if (text.isBlank()) return PlaylistParseOutput()
         val entries = LinkedHashMap<String, YouTubePlaylistEntry>()
+        val continuationTokens = LinkedHashSet<String>()
+        var foundPlaylistTitle: String? = null
 
         // 1. Try structured JSON extraction if ytInitialData or browse JSON is present
         val jsonCandidates = buildList {
@@ -4212,7 +4327,17 @@ object VideoDownloadManager {
         }
         for (jsonText in jsonCandidates) {
             runCatching {
-                collectPlaylistEntriesFromJsonNode(JSONObject(jsonText), entries)
+                val root = JSONObject(jsonText)
+                val metaHolder = arrayOfNulls<String>(1)
+                collectPlaylistEntriesFromJsonNode(
+                    node = root,
+                    out = entries,
+                    continuationTokens = continuationTokens,
+                    playlistTitleOut = metaHolder
+                )
+                if (foundPlaylistTitle.isNullOrBlank()) {
+                    foundPlaylistTitle = metaHolder[0]
+                }
             }
         }
 
@@ -4248,36 +4373,69 @@ object VideoDownloadManager {
                 )
             }
         }
-        return entries.values.toList()
+        return PlaylistParseOutput(
+            playlistTitle = foundPlaylistTitle,
+            entries = entries.values.toList(),
+            continuationTokens = continuationTokens.toList()
+        )
     }
 
     private fun collectPlaylistEntriesFromJsonNode(
         node: Any?,
-        out: LinkedHashMap<String, YouTubePlaylistEntry>
+        out: LinkedHashMap<String, YouTubePlaylistEntry>,
+        continuationTokens: LinkedHashSet<String> = LinkedHashSet(),
+        playlistTitleOut: Array<String?>? = null
     ) {
         when (node) {
             is JSONObject -> {
+                if (playlistTitleOut != null && playlistTitleOut[0].isNullOrBlank()) {
+                    node.optJSONObject("playlistHeaderRenderer")?.let { header ->
+                        extractYouTubeTextValue(header.optJSONObject("title"))?.let {
+                            playlistTitleOut[0] = it
+                        }
+                    }
+                    if (playlistTitleOut[0].isNullOrBlank()) {
+                        node.optJSONObject("playlistMetadataRenderer")?.optString("title")
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { playlistTitleOut[0] = it }
+                    }
+                }
+                node.optJSONObject("continuationItemRenderer")
+                    ?.optJSONObject("continuationEndpoint")
+                    ?.optJSONObject("continuationCommand")
+                    ?.optString("token")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { continuationTokens.add(it) }
+
                 for (rendererKey in listOf("playlistVideoRenderer", "playlistPanelVideoRenderer")) {
                     node.optJSONObject(rendererKey)?.let { itemObj ->
                         val vid = itemObj.optString("videoId").trim()
                         if (vid.matches(Regex("[A-Za-z0-9_-]{11}"))) {
-                            val titleObj = itemObj.optJSONObject("title")
-                            val titleText = titleObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
-                                ?: titleObj?.optJSONArray("runs")?.let { runs ->
-                                    (0 until runs.length()).joinToString("") { idx ->
-                                        runs.optJSONObject(idx)?.optString("text").orEmpty()
-                                    }.trim().takeIf { it.isNotBlank() }
-                                }
+                            val titleText = extractYouTubeTextValue(itemObj.optJSONObject("title"))
                                 ?: "YouTube Video ($vid)"
-                            val lengthText = itemObj.optJSONObject("lengthText")?.optString("simpleText")
-                                ?.takeIf { it.isNotBlank() }
+                            val lengthText = extractYouTubeTextValue(itemObj.optJSONObject("lengthText"))
+                                ?: extractOverlayDurationText(itemObj)
+                            val lengthSeconds = itemObj.optString("lengthSeconds").trim().toLongOrNull()
+                                ?: itemObj.optLong("lengthSeconds", 0L)
+                            val durationSec = if (lengthSeconds > 0L) {
+                                lengthSeconds
+                            } else {
+                                parseDurationClockToSeconds(lengthText)
+                            }
                             out.putIfAbsent(
                                 vid,
                                 YouTubePlaylistEntry(
                                     videoId = vid,
                                     title = titleText,
                                     watchUrl = "https://www.youtube.com/watch?v=$vid",
-                                    durationText = lengthText
+                                    durationText = lengthText ?: if (durationSec > 0L) {
+                                        com.example.model.formatDurationClock(durationSec)
+                                    } else {
+                                        null
+                                    },
+                                    durationSec = durationSec
                                 )
                             )
                         }
@@ -4286,12 +4444,12 @@ object VideoDownloadManager {
                 val keys = node.keys()
                 while (keys.hasNext()) {
                     val key = keys.next()
-                    collectPlaylistEntriesFromJsonNode(node.opt(key), out)
+                    collectPlaylistEntriesFromJsonNode(node.opt(key), out, continuationTokens, playlistTitleOut)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    collectPlaylistEntriesFromJsonNode(node.opt(i), out)
+                    collectPlaylistEntriesFromJsonNode(node.opt(i), out, continuationTokens, playlistTitleOut)
                 }
             }
         }

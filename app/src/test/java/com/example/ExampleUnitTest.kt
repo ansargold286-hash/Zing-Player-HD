@@ -16,6 +16,7 @@ import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
 import com.example.data.FallbackZingKidsAiRepository
 import com.example.model.ZingKidsBlockSchedule
+import com.example.model.ZingKidsPlaylistSchedule
 import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvBreakPromoCampaign
@@ -995,4 +996,93 @@ class ExampleUnitTest {
         assertNull(afterExpiry.activeBreakPromo)
         assertEquals(120_000L, afterExpiry.remainingBreakMs)
     }
+
+    @Test
+    fun zingKidsCustomPlaylistLoopsContinuouslyAcrossCyclesAndGeneratesNineItemSchedule() {
+        fun plVideo(id: String, title: String, durSec: Long) = VideoItem(
+            id = id,
+            title = title,
+            folderName = "Kids Playlist",
+            isRecent = true,
+            durationSec = durSec,
+            durationText = formatDurationClock(durSec),
+            aspectHintPortrait = false,
+            mediaUrl = "https://www.youtube.com/watch?v=$id",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = title,
+            isDeviceVideo = false,
+            hasKnownDuration = true
+        )
+
+        val v0 = plVideo("yt0", "Cartoon Ep 1", 600L) // 10 min -> 2 breaks (4m) = 14 min slot
+        val v1 = plVideo("yt1", "Cartoon Ep 2", 300L) // 5 min -> 1 break (2m) = 7 min slot
+        val v2 = plVideo("yt2", "Cartoon Ep 3", 180L) // 3 min -> 0 breaks = 3 min slot
+
+        val startEpoch = 1_765_454_400_000L // exact clean timestamp
+        val schedule = ZingKidsPlaylistSchedule(
+            playlistUrl = "https://youtube.com/playlist?list=PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc",
+            playlistId = "PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc",
+            playlistTitle = "Kids Marathon",
+            updatedAtEpochMs = startEpoch,
+            episodes = listOf(v0, v1, v2)
+        )
+
+        val d0 = ZingKidsScheduler.playlistSlotDurationMs(v0)
+        val d1 = ZingKidsScheduler.playlistSlotDurationMs(v1)
+        val d2 = ZingKidsScheduler.playlistSlotDurationMs(v2)
+        assertTrue(d0 > 600_000L)
+        assertEquals(420_000L, d1) // 5m content + 2m break
+        assertEquals(300_000L, d2) // 3m content + 2m break
+
+        val totalCycleMs = d0 + d1 + d2
+
+        // Cycle 0 start -> Ep 1
+        val snap0 = ZingKidsScheduler.resolveAt(startEpoch, emptyMap(), TimeZone.getTimeZone("UTC"), schedule)
+            as ZingTvBroadcastSnapshot.Playing
+        assertEquals("yt0", snap0.program.id)
+        assertEquals("Cartoon Ep 2", snap0.upNextTitle)
+
+        // End of Ep 3 (at totalCycleMs - 10s) -> Ep 3 playing with Up Next = Ep 1
+        val snapEnd = ZingKidsScheduler.resolveAt(
+            startEpoch + totalCycleMs - 10_000L,
+            emptyMap(),
+            TimeZone.getTimeZone("UTC"),
+            schedule
+        ) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("yt2", snapEnd.program.id)
+        assertEquals("Cartoon Ep 1", snapEnd.upNextTitle)
+
+        // Immediately when Ep 3 finishes -> loops smoothly back to Ep 1 in cycle 1 & cycle 5!
+        val snapCycle1 = ZingKidsScheduler.resolveAt(
+            startEpoch + totalCycleMs,
+            emptyMap(),
+            TimeZone.getTimeZone("UTC"),
+            schedule
+        ) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("yt0", snapCycle1.program.id)
+        assertEquals(0L, snapCycle1.contentPositionMs)
+
+        val snapCycle5 = ZingKidsScheduler.resolveAt(
+            startEpoch + (5L * totalCycleMs) + d0 + 10_000L,
+            emptyMap(),
+            TimeZone.getTimeZone("UTC"),
+            schedule
+        ) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("yt1", snapCycle5.program.id)
+        assertEquals(10_000L, snapCycle5.contentPositionMs)
+
+        // 9-item timetable has 4 past + 1 LIVE + 4 upcoming wrapped continuously
+        val guide = ZingKidsScheduler.buildNineItemScheduleBar(
+            nowEpochMs = startEpoch + totalCycleMs,
+            blocksByIndex = emptyMap(),
+            timeZone = TimeZone.getTimeZone("UTC"),
+            customPlaylist = schedule
+        )
+        assertEquals(9, guide.size)
+        assertEquals(4, guide.count { it.isPast })
+        assertEquals(1, guide.count { it.isLiveNow })
+        assertEquals(4, guide.count { !it.isPast && !it.isLiveNow })
+        assertEquals("yt0", guide.first { it.isLiveNow }.program.id)
+    }
 }
+
