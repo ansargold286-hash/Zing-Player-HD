@@ -43,12 +43,21 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.audio.AudioToMp3Converter
 import com.example.data.CapturedYouTubeStream
 import com.example.data.DownloadQueueController
+import com.example.data.FallbackZingKidsAiRepository
+import com.example.data.ResolvedPlayableYouTubeStream
 import com.example.data.UserPreferencesRepository
 import com.example.data.VideoCacheRepository
 import com.example.data.VideoDownloadManager
+import com.example.data.ZingKidsAiRepository
+import com.example.data.ZingKidsBlockPlan
+import com.example.data.ZingKidsEpisodeFetchResult
+import com.example.data.ZingKidsEpisodeFetcher
 import com.example.model.ProceduralScene
 import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
+import com.example.model.ZingChannel
+import com.example.model.ZingKidsBlockSchedule
+import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvContentType
 import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
@@ -4927,7 +4936,23 @@ class ExampleRobolectricTest {
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
+            val logoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
             val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed().getBoundsInRoot()
+            val bannerWidthDp = bannerBounds.right - bannerBounds.left
+            val logoWidthDp = logoBounds.right - logoBounds.left
+            assertTrue(
+                "Pre-break poster width ($bannerWidthDp) must stay compact at channel logo scale ($logoWidthDp)",
+                bannerWidthDp <= logoWidthDp + 10.dp && bannerWidthDp >= logoWidthDp - 10.dp
+            )
+            assertTrue(
+                "Pre-break poster (${bannerBounds.top}) must sit directly below channel logo (${logoBounds.bottom}) with only a slight gap",
+                bannerBounds.top >= logoBounds.bottom - 4.dp && (bannerBounds.top - logoBounds.bottom) <= 14.dp
+            )
+            assertTrue(
+                "Pre-break poster bottom-left edge (${bannerBounds.left}) must align near channel logo (${logoBounds.left})",
+                kotlin.math.abs((bannerBounds.left - logoBounds.left).value) <= 6f
+            )
+
             composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_countdown_badge").assertIsDisplayed()
@@ -4957,13 +4982,24 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
             composeTestRule.onNodeWithText("BREAK IN 10s", substring = true).assertIsDisplayed()
 
-            // 5) Full-Screen Daily 8 PM Movie at 11s before Break #1 -> triggers on movies too!
+            // 5) Full-Screen Daily 8 PM Movie at 11s before Break #1 -> triggers compact below logo on movies too!
             fullScreenState = true
             mockNowMs = movieBreak1Ms - 11_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed()
+            val fsLogoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
+            val fsBannerBounds = composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed().getBoundsInRoot()
+            val fsBannerWidthDp = fsBannerBounds.right - fsBannerBounds.left
+            val fsLogoWidthDp = fsLogoBounds.right - fsLogoBounds.left
+            assertTrue(
+                "Full-screen pre-break poster width ($fsBannerWidthDp) must match channel logo ($fsLogoWidthDp)",
+                fsBannerWidthDp <= fsLogoWidthDp + 12.dp && fsBannerWidthDp >= fsLogoWidthDp - 12.dp
+            )
+            assertTrue(
+                "Full-screen pre-break poster (${fsBannerBounds.top}) must sit directly below logo (${fsLogoBounds.bottom})",
+                fsBannerBounds.top >= fsLogoBounds.bottom - 4.dp && (fsBannerBounds.top - fsLogoBounds.bottom) <= 16.dp
+            )
             composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
             composeTestRule.onNodeWithText("BREAK IN 11s", substring = true).assertIsDisplayed()
@@ -4978,7 +5014,296 @@ class ExampleRobolectricTest {
             disposeViewModelForTest(viewModel)
         }
     }
+
+    @Test
+    fun `zing tv channel logo triggers Star-style gleam and motion every 10 seconds without changing logo size`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val daytimeMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 5, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            viewModel.setZingTvClockForTest({ daytimeMs }, tz)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+            viewModel.openZingTv()
+
+            composeTestRule.mainClock.autoAdvance = false
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = true,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+
+            composeTestRule.mainClock.advanceTimeByFrame()
+            composeTestRule.onNodeWithTag("zing_tv_logo_motion_box").assertIsDisplayed()
+            val initialLogoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
+            composeTestRule.onNodeWithTag("zing_tv_logo_gleam_fx").assertDoesNotExist()
+
+            // Advance into first 10-second burst window (~1.6s) -> Star gleam & motion flourish active
+            composeTestRule.mainClock.advanceTimeBy(1_600L)
+            composeTestRule.onNodeWithTag("zing_tv_logo_gleam_fx").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+
+            // Advance to resting portion of cycle (5.0s) -> gleam hides back cleanly & logo keeps exact size
+            composeTestRule.mainClock.advanceTimeBy(3_400L)
+            composeTestRule.onNodeWithTag("zing_tv_logo_gleam_fx").assertDoesNotExist()
+            val restingLogoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
+            assertEquals(initialLogoBounds.right - initialLogoBounds.left, restingLogoBounds.right - restingLogoBounds.left)
+
+            // Advance to second 10-second cycle burst (11.6s) -> animation triggers again automatically!
+            composeTestRule.mainClock.advanceTimeBy(6_600L)
+            composeTestRule.onNodeWithTag("zing_tv_logo_gleam_fx").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+        } finally {
+            composeTestRule.mainClock.autoAdvance = true
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `youtube search episode parser extracts valid episodes and skips live items`() {
+        val sampleJson = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "AbCdEfGhIj1",
+                                  "title": { "runs": [{ "text": "Tom and Jerry Classic Episode 1" }] },
+                                  "lengthText": { "simpleText": "22:15" }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "XyZ12345678",
+                                  "title": { "simpleText": "24/7 Live Cartoon Stream" }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "KlMnOpQrSt2",
+                                  "title": { "runs": [{ "text": "Tom and Jerry Episode 2" }] },
+                                  "lengthText": { "simpleText": "1:02:10" }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val extracted = VideoDownloadManager.extractYouTubeSearchEpisodesFromHtmlOrJson(sampleJson)
+        assertEquals(2, extracted.size)
+        assertEquals("AbCdEfGhIj1", extracted[0].videoId)
+        assertEquals("Tom and Jerry Classic Episode 1", extracted[0].title)
+        assertEquals(1335L, extracted[0].durationSec)
+        assertEquals("KlMnOpQrSt2", extracted[1].videoId)
+        assertEquals(3730L, extracted[1].durationSec)
+    }
+
+    @Test
+    fun `home screen places Live TV above Short Video with Zing TV and Zing Kids, and Zing Kids broadcasts 3-hour blocks with same schedule UI`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            var mockNowMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 12, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+
+            fun cartoonEp(id: String, title: String, durSec: Long = 1200L) = VideoItem(
+                id = id,
+                title = title,
+                folderName = "Cartoons",
+                isRecent = true,
+                durationSec = durSec,
+                durationText = formatDurationClock(durSec),
+                aspectHintPortrait = false,
+                mediaUrl = "https://www.youtube.com/watch?v=$id",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = title,
+                isDeviceVideo = false,
+                hasKnownDuration = true,
+                relativePath = "YouTube / Cartoons"
+            )
+
+            val fakeAiRepo = object : ZingKidsAiRepository {
+                override suspend fun planThreeHourBlock(
+                    blockIndex: Long,
+                    recentlyAiredSeries: List<String>
+                ): ZingKidsBlockPlan {
+                    val series = if (blockIndex % 2L == 0L) "Tom and Jerry" else "Shaun the Sheep"
+                    return ZingKidsBlockPlan(
+                        blockIndex = blockIndex,
+                        seriesName = series,
+                        searchQueries = listOf("$series full episodes"),
+                        isAiPlaceholder = true,
+                        curatorNotice = FallbackZingKidsAiRepository.PLACEHOLDER_NOTICE
+                    )
+                }
+            }
+            val fakeFetcher = object : ZingKidsEpisodeFetcher {
+                override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan): ZingKidsEpisodeFetchResult {
+                    val eps = listOf(
+                        cartoonEp("ep_${plan.blockIndex}_1", "${plan.seriesName} Ep 1"),
+                        cartoonEp("ep_${plan.blockIndex}_2", "${plan.seriesName} Ep 2")
+                    )
+                    return ZingKidsEpisodeFetchResult.Success(plan = plan, episodes = eps)
+                }
+
+                override suspend fun resolveStream(
+                    episode: VideoItem,
+                    forceFresh: Boolean
+                ): ResolvedPlayableYouTubeStream {
+                    return ResolvedPlayableYouTubeStream(
+                        primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                        adaptiveAudioUrl = null,
+                        titleHint = episode.title,
+                        headers = emptyMap()
+                    )
+                }
+            }
+
+            viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+            viewModel.applyScannedVideosForTest(sampleVideos())
+
+            val bPrev = ZingKidsScheduler.adjacentBlockBounds(mockNowMs, -1, tz)
+            val bCurr = ZingKidsScheduler.blockBoundsAt(mockNowMs, tz)
+            val bNext = ZingKidsScheduler.adjacentBlockBounds(mockNowMs, +1, tz)
+            viewModel.setZingKidsBlocksForTest(
+                mapOf(
+                    bPrev.blockIndex to ZingKidsBlockSchedule(
+                        blockIndex = bPrev.blockIndex,
+                        blockStartEpochMs = bPrev.startEpochMs,
+                        blockEndEpochMs = bPrev.endEpochMs,
+                        seriesName = "Oggy and the Cockroaches",
+                        episodes = listOf(
+                            cartoonEp("prev_1", "Oggy Ep 1"),
+                            cartoonEp("prev_2", "Oggy Ep 2")
+                        ),
+                        isAiPlaceholder = true,
+                        curatorNotice = FallbackZingKidsAiRepository.PLACEHOLDER_NOTICE
+                    ),
+                    bCurr.blockIndex to ZingKidsBlockSchedule(
+                        blockIndex = bCurr.blockIndex,
+                        blockStartEpochMs = bCurr.startEpochMs,
+                        blockEndEpochMs = bCurr.endEpochMs,
+                        seriesName = "Tom and Jerry",
+                        episodes = listOf(
+                            cartoonEp("tj_1", "Tom and Jerry Ep 1"),
+                            cartoonEp("tj_2", "Tom and Jerry Ep 2")
+                        ),
+                        isAiPlaceholder = true,
+                        curatorNotice = FallbackZingKidsAiRepository.PLACEHOLDER_NOTICE
+                    ),
+                    bNext.blockIndex to ZingKidsBlockSchedule(
+                        blockIndex = bNext.blockIndex,
+                        blockStartEpochMs = bNext.startEpochMs,
+                        blockEndEpochMs = bNext.endEpochMs,
+                        seriesName = "Shaun the Sheep",
+                        episodes = listOf(
+                            cartoonEp("ss_1", "Shaun the Sheep Ep 1"),
+                            cartoonEp("ss_2", "Shaun the Sheep Ep 2")
+                        ),
+                        isAiPlaceholder = true,
+                        curatorNotice = FallbackZingKidsAiRepository.PLACEHOLDER_NOTICE
+                    )
+                )
+            )
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    ZingAppRoot(viewModel = viewModel)
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // 1. Live TV section sits directly ABOVE Short Videos and shows both Zing TV & Zing Kids
+            val liveTvBounds = composeTestRule.onNodeWithTag("home_live_tv_section").assertIsDisplayed().getBoundsInRoot()
+            val shortsBounds = composeTestRule.onNodeWithTag("home_category_short_videos").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(
+                "Live TV (${liveTvBounds.bottom}) must appear directly above Short Videos (${shortsBounds.top})",
+                liveTvBounds.bottom <= shortsBounds.top + 8.dp
+            )
+            composeTestRule.onNodeWithTag("home_zing_tv_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_zing_kids_box").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Live TV").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Zing TV").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Zing Kids").assertIsDisplayed()
+
+            // 2. Clicking Zing Kids opens the live Zing Kids channel with Zing TV's exact schedule & player controls
+            composeTestRule.onNodeWithTag("home_zing_kids_box").performClick()
+            composeTestRule.waitForIdle()
+
+            assertTrue(viewModel.uiState.value.isZingKidsActive)
+            assertFalse(viewModel.uiState.value.isZingTvActive)
+            composeTestRule.onNodeWithTag("zing_kids_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_series_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_ai_notice").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_preview_frame").performTouchInput {
+                down(center)
+                up()
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_rotate_button").assertIsDisplayed()
+            assertEquals("Tom and Jerry", viewModel.uiState.value.zingKidsSeriesName)
+            assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
+            assertEquals(4, viewModel.uiState.value.zingKidsGuideEntries.count { it.isPast })
+            assertEquals(1, viewModel.uiState.value.zingKidsGuideEntries.count { it.isLiveNow })
+            assertEquals(4, viewModel.uiState.value.zingKidsGuideEntries.count { !it.isPast && !it.isLiveNow })
+
+            // 3. Pre-break bumper & commercial break fire identically on Zing Kids episodes (400s for 1200s episode)
+            mockNowMs = bCurr.startEpochMs + 389_000L
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed()
+
+            mockNowMs = bCurr.startEpochMs + 400_000L
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+
+            // 4. Advance clock by 3 hours -> automatically switches to the next cartoon series!
+            mockNowMs = bNext.startEpochMs
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            assertEquals("Shaun the Sheep", viewModel.uiState.value.zingKidsSeriesName)
+            val switchedSnap = viewModel.uiState.value.zingKidsSnapshot as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertEquals("ss_1", switchedSnap.program.id)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
 }
+
 
 
 

@@ -63,4 +63,10 @@
     <string name="tv_schedule_promo_toggle_desc">Display corner preview clips, title badge &amp; live countdown on Zing TV until broadcast begins</string>
     <string name="zing_tv_promo_coming_up">COMING UP</string>
     <string name="zing_tv_coming_up_next_banner_desc">Zing TV Coming Up Next broadcast banner</string>
+    <string name="section_live_tv">Live TV</string>
+    <string name="zing_kids_title">Zing Kids</string>
+    <string name="zing_kids_subtitle">24/7 AI Kids Channel • New Cartoon Every 3 Hours</string>
+    <string name="zing_kids_watermark_desc">Zing Kids channel logo watermark</string>
+    <string name="zing_kids_loading">Curating 3-hour YouTube cartoon block…</string>
+    <string name="zing_kids_retry">Retry</string>
 </resources>

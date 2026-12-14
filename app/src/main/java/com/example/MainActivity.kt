@@ -43,6 +43,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.VideoDownloadManager
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
+import com.example.model.ZingChannel
 import com.example.ui.ZingPlayerViewModel
 import com.example.ui.components.RemoteControlStrip
 import com.example.ui.components.RemoteHomeMenuModal
@@ -65,6 +66,7 @@ const val ROUTE_SHORTS = "shorts"
 const val ROUTE_YOUTUBE = "youtube"
 const val ROUTE_TIKTOK = "tiktok"
 const val ROUTE_ZING_TV = "zing_tv"
+const val ROUTE_ZING_KIDS = "zing_kids"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
@@ -193,7 +195,7 @@ fun ZingAppRoot(
     }
 
     LaunchedEffect(currentRoute) {
-        if (currentRoute != ROUTE_ZING_TV) {
+        if (currentRoute != ROUTE_ZING_TV && currentRoute != ROUTE_ZING_KIDS) {
             isZingTvFullscreen = false
         }
         viewModel.remoteController.resetPageFocus(0)
@@ -228,12 +230,23 @@ fun ZingAppRoot(
     }
 
     val hasPopupOpen = uiState.resumePromptVideo != null || uiState.showDeleteSelectedDialog
-    val isZingTvPlaying = uiState.zingTvSnapshot !is com.example.model.ZingTvBroadcastSnapshot.NoTvShows
+    val isLiveChannelRoute = currentRoute == ROUTE_ZING_TV || currentRoute == ROUTE_ZING_KIDS
+    val activeChannelGuideEntries = if (currentRoute == ROUTE_ZING_KIDS) {
+        uiState.zingKidsGuideEntries
+    } else {
+        uiState.zingTvGuideEntries
+    }
+    val isZingTvPlaying = if (currentRoute == ROUTE_ZING_KIDS) {
+        uiState.zingKidsSnapshot !is com.example.model.ZingTvBroadcastSnapshot.NoTvShows &&
+            uiState.zingKidsSnapshot != null
+    } else {
+        uiState.zingTvSnapshot !is com.example.model.ZingTvBroadcastSnapshot.NoTvShows
+    }
     val stripActions = remember(
         currentRoute,
         isZingTvFullscreen,
         isZingTvPlaying,
-        uiState.zingTvGuideEntries.size,
+        activeChannelGuideEntries.size,
         remoteUiState.showRemoteMenu,
         hasPopupOpen,
         uiState.showTvChannelScheduleDialog,
@@ -246,7 +259,7 @@ fun ZingAppRoot(
             route = currentRoute,
             isZingTvFullscreen = isZingTvFullscreen,
             isZingTvPlaying = isZingTvPlaying,
-            hasZingTvGuide = uiState.zingTvGuideEntries.isNotEmpty(),
+            hasZingTvGuide = activeChannelGuideEntries.isNotEmpty(),
             isRemoteMenuOpen = remoteUiState.showRemoteMenu,
             hasPopupOpen = hasPopupOpen,
             hasScheduleOpen = uiState.showTvChannelScheduleDialog,
@@ -295,11 +308,11 @@ fun ZingAppRoot(
             uiState.showDownloaderDialog -> viewModel.closeDownloaderDialog()
             uiState.showSettingsDialog -> viewModel.closeSettingsDialog()
             uiState.showDeletedVideosScreen -> viewModel.closeDeletedVideosScreen()
-            currentRoute == ROUTE_ZING_TV -> {
+            currentRoute == ROUTE_ZING_TV || currentRoute == ROUTE_ZING_KIDS -> {
                 if (isZingTvFullscreen) {
                     viewModel.remoteController.triggerZingTvFullscreenSignal()
                 } else {
-                    viewModel.closeZingTv()
+                    if (currentRoute == ROUTE_ZING_KIDS) viewModel.closeZingKids() else viewModel.closeZingTv()
                     navController.popBackStack()
                 }
             }
@@ -334,8 +347,8 @@ fun ZingAppRoot(
                         HomeVideoCategory.MOVIES -> uiState.movieVideos.size
                     }.coerceAtLeast(1)
                 } else {
-                    // 0 = Zing TV Entry Box, 1..N = filtered videos
-                    (1 + uiState.filteredVideos.size).coerceAtLeast(1)
+                    // 0 = Zing TV, 1 = Zing Kids, 2..N = filtered videos
+                    (2 + uiState.filteredVideos.size).coerceAtLeast(2)
                 }
             }
             BottomNavTab.VIDEOS -> uiState.filteredVideos.size.coerceAtLeast(1)
@@ -351,7 +364,7 @@ fun ZingAppRoot(
 
     val executeFocusedPageConfirm: () -> Unit = {
         when (currentRoute) {
-            ROUTE_ZING_TV -> {
+            ROUTE_ZING_TV, ROUTE_ZING_KIDS -> {
                 viewModel.remoteController.triggerZingTvLiveSignal()
             }
             ROUTE_PLAYER -> viewModel.togglePlayPause()
@@ -373,8 +386,11 @@ fun ZingAppRoot(
                         } else if (idx == 0) {
                             viewModel.openZingTv()
                             navController.navigate(ROUTE_ZING_TV) { launchSingleTop = true }
+                        } else if (idx == 1) {
+                            viewModel.openZingKids()
+                            navController.navigate(ROUTE_ZING_KIDS) { launchSingleTop = true }
                         } else {
-                            uiState.filteredVideos.getOrNull(idx - 1)?.let { v ->
+                            uiState.filteredVideos.getOrNull(idx - 2)?.let { v ->
                                 if (viewModel.requestOpenVideo(v)) openPlayerRoute()
                             }
                         }
@@ -448,10 +464,10 @@ fun ZingAppRoot(
             RemoteStripAction.TV_EXIT_FULLSCREEN -> viewModel.remoteController.triggerZingTvFullscreenSignal()
             RemoteStripAction.TV_ROTATE -> viewModel.remoteController.triggerZingTvRotateSignal()
             RemoteStripAction.TV_GUIDE_UP -> {
-                viewModel.remoteController.stepZingTvGuideFocus(-1, uiState.zingTvGuideEntries.size.coerceAtLeast(1))
+                viewModel.remoteController.stepZingTvGuideFocus(-1, activeChannelGuideEntries.size.coerceAtLeast(1))
             }
             RemoteStripAction.TV_GUIDE_DOWN -> {
-                viewModel.remoteController.stepZingTvGuideFocus(1, uiState.zingTvGuideEntries.size.coerceAtLeast(1))
+                viewModel.remoteController.stepZingTvGuideFocus(1, activeChannelGuideEntries.size.coerceAtLeast(1))
             }
             RemoteStripAction.PLAY_PAUSE -> viewModel.togglePlayPause()
             RemoteStripAction.PREV_ITEM -> {
@@ -667,10 +683,10 @@ fun ZingAppRoot(
                             }
                             KeyEvent.KEYCODE_DPAD_UP -> {
                                 when {
-                                    currentRoute == ROUTE_ZING_TV && !isZingTvFullscreen && uiState.zingTvGuideEntries.isNotEmpty() -> {
-                                        viewModel.remoteController.setFocusInPageContent(true, uiState.zingTvGuideEntries.size)
+                                    isLiveChannelRoute && !isZingTvFullscreen && activeChannelGuideEntries.isNotEmpty() -> {
+                                        viewModel.remoteController.setFocusInPageContent(true, activeChannelGuideEntries.size)
                                     }
-                                    currentRoute == ROUTE_ZING_TV -> {
+                                    isLiveChannelRoute -> {
                                         viewModel.remoteController.triggerZingTvLiveSignal()
                                     }
                                     currentRoute == ROUTE_YOUTUBE || currentRoute == ROUTE_TIKTOK -> {
@@ -706,8 +722,8 @@ fun ZingAppRoot(
                         when (keyCode) {
                             KeyEvent.KEYCODE_DPAD_UP -> {
                                 when {
-                                    currentRoute == ROUTE_ZING_TV && !isZingTvFullscreen -> {
-                                        viewModel.remoteController.stepZingTvGuideFocus(-1, uiState.zingTvGuideEntries.size.coerceAtLeast(1))
+                                    isLiveChannelRoute && !isZingTvFullscreen -> {
+                                        viewModel.remoteController.stepZingTvGuideFocus(-1, activeChannelGuideEntries.size.coerceAtLeast(1))
                                     }
                                     else -> {
                                         viewModel.remoteController.movePageFocus(-1, computeHomePageItemCount())
@@ -716,12 +732,12 @@ fun ZingAppRoot(
                             }
                             KeyEvent.KEYCODE_DPAD_DOWN -> {
                                 when {
-                                    currentRoute == ROUTE_ZING_TV && !isZingTvFullscreen -> {
-                                        val lastIdx = (uiState.zingTvGuideEntries.size - 1).coerceAtLeast(0)
+                                    isLiveChannelRoute && !isZingTvFullscreen -> {
+                                        val lastIdx = (activeChannelGuideEntries.size - 1).coerceAtLeast(0)
                                         if (currentRemoteState.zingTvGuideFocusIndex >= lastIdx) {
                                             viewModel.remoteController.setFocusInPageContent(false)
                                         } else {
-                                            viewModel.remoteController.stepZingTvGuideFocus(1, uiState.zingTvGuideEntries.size.coerceAtLeast(1))
+                                            viewModel.remoteController.stepZingTvGuideFocus(1, activeChannelGuideEntries.size.coerceAtLeast(1))
                                         }
                                     }
                                     else -> {
@@ -809,6 +825,12 @@ fun ZingAppRoot(
                     onOpenZingTv = {
                         viewModel.openZingTv()
                         navController.navigate(ROUTE_ZING_TV) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onOpenZingKids = {
+                        viewModel.openZingKids()
+                        navController.navigate(ROUTE_ZING_KIDS) {
                             launchSingleTop = true
                         }
                     },
@@ -1154,7 +1176,30 @@ fun ZingAppRoot(
                     onFullScreenModeChanged = { isZingTvFullscreen = it },
                     onSyncGuideFocusToLive = { idx ->
                         viewModel.remoteController.syncZingTvGuideFocusToLive(idx)
-                    }
+                    },
+                    channel = ZingChannel.ZING_TV
+                )
+            }
+
+            composable(ROUTE_ZING_KIDS) {
+                ZingTvScreen(
+                    player = viewModel.exoPlayer,
+                    uiState = uiState,
+                    onBack = {
+                        viewModel.closeZingKids()
+                        navController.popBackStack()
+                    },
+                    onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                    onAppForegrounded = viewModel::onPlayerForegrounded,
+                    initialFullScreen = false,
+                    zingTvTimeZone = viewModel.currentZingTvTimeZone(),
+                    remoteUiState = remoteUiState,
+                    onFullScreenModeChanged = { isZingTvFullscreen = it },
+                    onSyncGuideFocusToLive = { idx ->
+                        viewModel.remoteController.syncZingTvGuideFocusToLive(idx)
+                    },
+                    channel = ZingChannel.ZING_KIDS,
+                    onRetryZingKids = viewModel::retryZingKids
                 )
             }
         }

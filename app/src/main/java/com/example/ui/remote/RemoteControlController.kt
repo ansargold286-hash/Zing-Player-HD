@@ -6,6 +6,7 @@ import com.example.ROUTE_PLAYER
 import com.example.ROUTE_SHORTS
 import com.example.ROUTE_TIKTOK
 import com.example.ROUTE_YOUTUBE
+import com.example.ROUTE_ZING_KIDS
 import com.example.ROUTE_ZING_TV
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -391,7 +392,7 @@ fun buildStripActionsForContext(
     }
 
     return when (route) {
-        ROUTE_ZING_TV -> buildList {
+        ROUTE_ZING_TV, ROUTE_ZING_KIDS -> buildList {
             if (isZingTvPlaying) {
                 add(RemoteStripAction.TV_LIVE)
                 add(if (isZingTvFullscreen) RemoteStripAction.TV_EXIT_FULLSCREEN else RemoteStripAction.TV_FULLSCREEN)

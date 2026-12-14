@@ -114,6 +114,20 @@ data class YouTubePlaylistEntry(
     val durationText: String? = null
 )
 
+data class YouTubeSearchEpisode(
+    val videoId: String,
+    val title: String,
+    val watchUrl: String,
+    val durationSec: Long
+)
+
+data class ResolvedPlayableYouTubeStream(
+    val primaryUrl: String,
+    val adaptiveAudioUrl: String? = null,
+    val titleHint: String? = null,
+    val headers: Map<String, String> = emptyMap()
+)
+
 private data class SavedMediaLocation(
     val uriString: String?,
     val filePath: String?
@@ -5495,5 +5509,253 @@ object VideoDownloadManager {
         "mkv" -> "video/x-matroska"
         "ts" -> "video/mp2t"
         else -> "video/mp4"
+    }
+
+    internal fun parseDurationClockToSeconds(rawText: String?): Long {
+        if (rawText.isNullOrBlank()) return 0L
+        val clean = rawText.trim()
+        val parts = clean.split(':')
+            .mapNotNull { it.trim().toLongOrNull() }
+        if (parts.isEmpty() || parts.size > 3) return 0L
+        return when (parts.size) {
+            1 -> parts[0].coerceAtLeast(0L)
+            2 -> (parts[0] * 60L + parts[1]).coerceAtLeast(0L)
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]).coerceAtLeast(0L)
+            else -> 0L
+        }
+    }
+
+    internal fun extractYouTubeSearchEpisodesFromHtmlOrJson(
+        text: String,
+        maxResults: Int = 24
+    ): List<YouTubeSearchEpisode> {
+        if (text.isBlank()) return emptyList()
+        val out = LinkedHashMap<String, YouTubeSearchEpisode>()
+        val jsonCandidates = buildList {
+            if (text.trimStart().startsWith("{")) {
+                add(text.trimStart())
+            } else {
+                Regex("""ytInitialData\s*=\s*\{""").find(text)?.let { match ->
+                    extractBalancedJsonObject(text, match.range.last)?.let { add(it) }
+                }
+            }
+        }
+        for (jsonText in jsonCandidates) {
+            runCatching {
+                collectSearchEpisodesFromJsonNode(JSONObject(jsonText), out, maxResults)
+            }
+            if (out.size >= maxResults) break
+        }
+        return out.values.toList()
+    }
+
+    private fun collectSearchEpisodesFromJsonNode(
+        node: Any?,
+        out: LinkedHashMap<String, YouTubeSearchEpisode>,
+        maxResults: Int
+    ) {
+        if (out.size >= maxResults) return
+        when (node) {
+            is JSONObject -> {
+                for (rendererKey in listOf("videoRenderer", "compactVideoRenderer")) {
+                    node.optJSONObject(rendererKey)?.let { itemObj ->
+                        val vid = itemObj.optString("videoId").trim()
+                        if (vid.matches(Regex("[A-Za-z0-9_-]{11}"))) {
+                            val titleObj = itemObj.optJSONObject("title")
+                            val titleText = titleObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
+                                ?: titleObj?.optJSONArray("runs")?.let { runs ->
+                                    (0 until runs.length()).joinToString("") { idx ->
+                                        runs.optJSONObject(idx)?.optString("text").orEmpty()
+                                    }.trim().takeIf { it.isNotBlank() }
+                                }
+                                ?: return@let
+                            val lengthText = itemObj.optJSONObject("lengthText")
+                                ?.optString("simpleText")
+                                ?.takeIf { it.isNotBlank() }
+                            val durationSec = parseDurationClockToSeconds(lengthText)
+                            if (durationSec > 0L && !out.containsKey(vid)) {
+                                out[vid] = YouTubeSearchEpisode(
+                                    videoId = vid,
+                                    title = titleText,
+                                    watchUrl = "https://www.youtube.com/watch?v=$vid",
+                                    durationSec = durationSec
+                                )
+                            }
+                        }
+                    }
+                    if (out.size >= maxResults) return
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    collectSearchEpisodesFromJsonNode(node.opt(key), out, maxResults)
+                    if (out.size >= maxResults) return
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectSearchEpisodesFromJsonNode(node.opt(i), out, maxResults)
+                    if (out.size >= maxResults) return
+                }
+            }
+        }
+    }
+
+    suspend fun searchYouTubeEpisodes(
+        query: String,
+        maxResults: Int = 24,
+        minDurationSec: Long = 120L,
+        maxDurationSec: Long = 3600L
+    ): List<YouTubeSearchEpisode> = withContext(Dispatchers.IO) {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isBlank()) return@withContext emptyList()
+
+        val baseUrl = youtubeApiBaseUrlOverrideForTest ?: "https://www.youtube.com"
+        val collected = LinkedHashMap<String, YouTubeSearchEpisode>()
+
+        val payloadJson = JSONObject().apply {
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "WEB")
+                        put("clientVersion", "2.20250312.01.00")
+                        put("hl", "en")
+                        put("gl", "US")
+                    }
+                )
+            )
+            put("query", trimmedQuery)
+        }.toString()
+
+        val searchBody = runCatching {
+            val conn = openConfiguredConnection(
+                url = URL("$baseUrl/youtubei/v1/search?prettyPrint=false"),
+                preferIpv4First = false,
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 15_000
+            ).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Accept-Encoding", "gzip")
+                setRequestProperty("User-Agent", CHROME_MOBILE_UA)
+                setRequestProperty("X-YouTube-Client-Name", "1")
+                setRequestProperty("X-YouTube-Client-Version", "2.20250312.01.00")
+            }
+            try {
+                conn.outputStream.use { out ->
+                    out.write(payloadJson.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+                if (conn.responseCode in 200..299) {
+                    readDecodedTextStream(conn, maxChars = 2_500_000)
+                } else {
+                    ""
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault("")
+
+        if (searchBody.isNotBlank()) {
+            extractYouTubeSearchEpisodesFromHtmlOrJson(searchBody, maxResults = maxResults * 2)
+                .forEach { collected.putIfAbsent(it.videoId, it) }
+        }
+
+        if (collected.isEmpty()) {
+            val encodedQ = URLEncoder.encode(trimmedQuery, "UTF-8")
+            val html = fetchTextBody(
+                url = "$baseUrl/results?search_query=$encodedQ",
+                headers = mapOf(
+                    "User-Agent" to CHROME_MOBILE_UA,
+                    "Accept-Language" to "en-US,en;q=0.9"
+                ),
+                maxChars = 3_000_000,
+                allowGzip = true,
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 15_000
+            )
+            if (html.isNotBlank()) {
+                extractYouTubeSearchEpisodesFromHtmlOrJson(html, maxResults = maxResults * 2)
+                    .forEach { collected.putIfAbsent(it.videoId, it) }
+            }
+        }
+
+        val allEpisodes = collected.values.toList()
+        val preferred = allEpisodes.filter { ep ->
+            ep.durationSec in minDurationSec..maxDurationSec
+        }
+        (if (preferred.isNotEmpty()) preferred else allEpisodes.filter { it.durationSec >= 60L })
+            .distinctBy { it.title.lowercase().trim() }
+            .take(maxResults)
+    }
+
+    suspend fun resolvePlayableYouTubeStream(
+        context: Context,
+        videoId: String,
+        watchUrl: String,
+        qualityLabel: String = "480p",
+        titleHint: String? = null,
+        forceFresh: Boolean = false
+    ): ResolvedPlayableYouTubeStream? = withContext(Dispatchers.IO) {
+        val cleanId = videoId.trim().ifBlank {
+            extractYouTubeVideoId(watchUrl).orEmpty()
+        }
+        if (cleanId.isBlank()) return@withContext null
+        val pageUrl = watchUrl.ifBlank { "https://www.youtube.com/watch?v=$cleanId" }
+
+        if (forceFresh) {
+            invalidateYouTubeVideoCaches(cleanId)
+        }
+
+        val primaryCandidates = resolveYouTubeStreamCandidates(
+            context = context,
+            videoId = cleanId,
+            pageUrl = pageUrl,
+            qualityLabel = qualityLabel,
+            titleHint = titleHint,
+            capturedPlayerJson = null,
+            capturedStreams = emptyList()
+        )
+        val candidates = if (primaryCandidates.isNotEmpty()) {
+            primaryCandidates
+        } else {
+            resolveYouTubeTier2BackupCandidates(
+                context = context,
+                videoId = cleanId,
+                pageUrl = pageUrl,
+                qualityLabel = qualityLabel,
+                titleHint = titleHint,
+                excludeSignatures = emptySet(),
+                forceFreshNativeFirst = true
+            )
+        }
+
+        // Prefer single progressive MP4 streams first (no HLS module needed & single HTTP stream for ExoPlayer),
+        // then fall back to adaptive MP4+M4A (played cleanly via MergingMediaSource in ExoPlayer).
+        val progressiveDirect = candidates.firstOrNull { cand ->
+            cand.adaptiveAudioUrl == null && !isHlsUrl(cand.primaryVideoUrl)
+        } ?: candidates.firstOrNull { cand ->
+            !cand.fallbackProgressiveUrl.isNullOrBlank()
+        }?.let { cand ->
+            cand.copy(
+                primaryVideoUrl = cand.fallbackProgressiveUrl!!,
+                adaptiveAudioUrl = null
+            )
+        }
+
+        val chosen = progressiveDirect ?: candidates.firstOrNull { cand ->
+            !isHlsUrl(cand.primaryVideoUrl)
+        } ?: return@withContext null
+
+        ResolvedPlayableYouTubeStream(
+            primaryUrl = chosen.primaryVideoUrl,
+            adaptiveAudioUrl = chosen.adaptiveAudioUrl,
+            titleHint = chosen.titleHint ?: titleHint,
+            headers = chosen.headers
+        )
     }
 }

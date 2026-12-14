@@ -6,6 +6,11 @@ import org.json.JSONObject
 import java.util.Calendar
 import java.util.TimeZone
 
+enum class ZingChannel {
+    ZING_TV,
+    ZING_KIDS
+}
+
 enum class ZingTvContentType {
     TV_SHOW,
     MOVIE
@@ -805,7 +810,7 @@ object ZingTvScheduler {
         return null
     }
 
-    private fun resolveSlotState(
+    internal fun resolveSlotState(
         program: VideoItem,
         contentType: ZingTvContentType,
         isMovieSlot: Boolean,

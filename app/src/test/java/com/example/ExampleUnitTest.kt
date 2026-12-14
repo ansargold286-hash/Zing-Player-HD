@@ -14,12 +14,16 @@ import com.example.model.HomeVideoCategory
 import com.example.model.ProceduralScene
 import com.example.model.ThumbnailSource
 import com.example.model.VideoItem
+import com.example.data.FallbackZingKidsAiRepository
+import com.example.model.ZingKidsBlockSchedule
+import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvContentType
 import com.example.model.ZingTvScheduler
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
 import com.example.model.nextNonRepeatingShortIndex
+import kotlinx.coroutines.runBlocking
 import java.util.Calendar
 import java.util.TimeZone
 import de.sciss.jump3r.mpg.Common
@@ -703,5 +707,102 @@ class ExampleUnitTest {
         val moviesOnlyLib = ZingTvScheduler.extractChannelLibrary(listOf(movie1))
         val noTvDay = ZingTvScheduler.resolveAt(utcAt(15, 0, 0), moviesOnlyLib, tz)
         assertTrue(noTvDay is ZingTvBroadcastSnapshot.NoTvShows)
+    }
+
+    @Test
+    fun zingKidsSchedulerSwitchesCartoonEveryThreeHoursAndBuildsNineItemScheduleBar() = runBlocking {
+        val tz = TimeZone.getTimeZone("UTC")
+        fun utcAt(hour: Int, minute: Int = 0, second: Int = 0, day: Int = 11): Long {
+            return Calendar.getInstance(tz).apply {
+                set(2026, Calendar.DECEMBER, day, hour, minute, second)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        fun ep(id: String, title: String, durSec: Long) = VideoItem(
+            id = id,
+            title = title,
+            folderName = "Cartoons",
+            isRecent = true,
+            durationSec = durSec,
+            durationText = formatDurationClock(durSec),
+            aspectHintPortrait = false,
+            mediaUrl = "https://www.youtube.com/watch?v=$id",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = title,
+            isDeviceVideo = false,
+            hasKnownDuration = true,
+            relativePath = "YouTube / Cartoons"
+        )
+
+        // 1. Verify exact 3-hour block alignment (00:00..03:00, 12:00..15:00, 15:00..18:00)
+        val b13 = ZingKidsScheduler.blockBoundsAt(utcAt(13, 42, 15), tz)
+        assertEquals(utcAt(12, 0, 0), b13.startEpochMs)
+        assertEquals(utcAt(15, 0, 0), b13.endEpochMs)
+        val bNext = ZingKidsScheduler.adjacentBlockBounds(utcAt(13, 42, 15), +1, tz)
+        assertEquals(b13.blockIndex + 1L, bNext.blockIndex)
+        assertEquals(utcAt(15, 0, 0), bNext.startEpochMs)
+        assertEquals(utcAt(18, 0, 0), bNext.endEpochMs)
+        val bPrev = ZingKidsScheduler.adjacentBlockBounds(utcAt(13, 42, 15), -1, tz)
+        assertEquals(b13.blockIndex - 1L, bPrev.blockIndex)
+        assertEquals(utcAt(9, 0, 0), bPrev.startEpochMs)
+        assertEquals(utcAt(12, 0, 0), bPrev.endEpochMs)
+
+        // 2. Fallback AI repository switches to a distinct cartoon series across every 3-hour block
+        val aiRepo = FallbackZingKidsAiRepository()
+        val planPrev = aiRepo.planThreeHourBlock(bPrev.blockIndex, emptyList())
+        val planCurr = aiRepo.planThreeHourBlock(b13.blockIndex, listOf(planPrev.seriesName))
+        val planNext = aiRepo.planThreeHourBlock(bNext.blockIndex, listOf(planPrev.seriesName, planCurr.seriesName))
+        assertTrue(planCurr.seriesName != planPrev.seriesName)
+        assertTrue(planNext.seriesName != planCurr.seriesName)
+        assertTrue(planCurr.isAiPlaceholder)
+
+        // 3. Build blocks with distinct 1200s (20-min) cartoon episodes
+        val prevEpisodes = listOf(ep("p1", "${planPrev.seriesName} Ep 1", 1200L), ep("p2", "${planPrev.seriesName} Ep 2", 1200L))
+        val currEpisodes = listOf(ep("c1", "${planCurr.seriesName} Ep 1", 1200L), ep("c2", "${planCurr.seriesName} Ep 2", 1200L))
+        val nextEpisodes = listOf(ep("n1", "${planNext.seriesName} Ep 1", 1200L), ep("n2", "${planNext.seriesName} Ep 2", 1200L))
+        val blocks = mapOf(
+            bPrev.blockIndex to ZingKidsBlockSchedule(bPrev.blockIndex, bPrev.startEpochMs, bPrev.endEpochMs, planPrev.seriesName, prevEpisodes),
+            b13.blockIndex to ZingKidsBlockSchedule(b13.blockIndex, b13.startEpochMs, b13.endEpochMs, planCurr.seriesName, currEpisodes),
+            bNext.blockIndex to ZingKidsBlockSchedule(bNext.blockIndex, bNext.startEpochMs, bNext.endEpochMs, planNext.seriesName, nextEpisodes)
+        )
+
+        // At 12:00:00 -> Block 1 starts at Ep 1 contentPosition 0ms
+        val startSnap = ZingKidsScheduler.resolveAt(utcAt(12, 0, 0), blocks, tz) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("c1", startSnap.program.id)
+        assertEquals(0L, startSnap.contentPositionMs)
+        assertFalse(startSnap.isMovieSlot)
+
+        // For 1200s show -> break point at 400s (12:06:40). Pre-break bumper active 10s prior (12:06:30)
+        val preBreakSnap = ZingKidsScheduler.resolveAt(utcAt(12, 6, 30), blocks, tz) as ZingTvBroadcastSnapshot.Playing
+        assertTrue(preBreakSnap.isPreBreakBumperActive)
+        assertEquals(10_000L, preBreakSnap.msUntilNextBreak)
+
+        // At 12:06:40 -> Commercial break begins cleanly
+        val breakSnap = ZingKidsScheduler.resolveAt(utcAt(12, 6, 40), blocks, tz) as ZingTvBroadcastSnapshot.CommercialBreak
+        assertEquals("c1", breakSnap.program.id)
+        assertEquals(400_000L, breakSnap.pausedContentPositionMs)
+
+        // At 15:00:00 -> Automatic 3-hour switch to next cartoon series!
+        val nextBlockSnap = ZingKidsScheduler.resolveAt(utcAt(15, 0, 0), blocks, tz) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("n1", nextBlockSnap.program.id)
+        assertEquals(0L, nextBlockSnap.contentPositionMs)
+
+        // 4. 9-item schedule bar at 14:50:00 (final 14:48..15:00 slot before block transition) spans 4 past + 1 LIVE + 4 upcoming seamlessly
+        val guideNearBoundary = ZingKidsScheduler.buildNineItemScheduleBar(utcAt(14, 50, 0), blocks, tz)
+        assertEquals(9, guideNearBoundary.size)
+        assertEquals(4, guideNearBoundary.count { it.isPast })
+        assertEquals(1, guideNearBoundary.count { it.isLiveNow })
+        assertEquals(4, guideNearBoundary.count { !it.isPast && !it.isLiveNow })
+        assertEquals("c2", guideNearBoundary.first { it.isLiveNow }.program.id)
+        assertEquals("n1", guideNearBoundary.first { !it.isPast && !it.isLiveNow }.program.id)
+    }
+
+    @Test
+    fun parseDurationClockToSecondsParsesValidClocks() {
+        assertEquals(45L, VideoDownloadManager.parseDurationClockToSeconds("0:45"))
+        assertEquals(1530L, VideoDownloadManager.parseDurationClockToSeconds("25:30"))
+        assertEquals(3915L, VideoDownloadManager.parseDurationClockToSeconds("1:05:15"))
+        assertEquals(0L, VideoDownloadManager.parseDurationClockToSeconds("LIVE"))
     }
 }
