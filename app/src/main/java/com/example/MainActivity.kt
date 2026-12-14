@@ -845,6 +845,8 @@ fun ZingAppRoot(
                     onImportGalleryVideoForSchedule = viewModel::importPickedGalleryVideoForSchedule,
                     onScheduleCustomZingTvVideo = viewModel::scheduleCustomZingTvVideo,
                     onRemoveScheduledZingTvSlot = viewModel::removeScheduledZingTvSlot,
+                    onScheduleBreakPromo = viewModel::scheduleBreakPromoCampaign,
+                    onClearBreakPromo = viewModel::clearBreakPromoCampaign,
                     zingTvNowEpochMsProvider = viewModel::currentZingTvNowEpochMs,
                     zingTvTimeZone = viewModel.currentZingTvTimeZone(),
                     onOpenYouTube = {

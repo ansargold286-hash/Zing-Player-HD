@@ -1012,17 +1012,20 @@ private fun ZingTvStageOrBreakContent(
         lastBreakSnapshot = snapshot
     }
 
+    val isPromoPlayingInBreak = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak)?.isBreakPromoPlaying == true
+    val showCountdownScreen = snapshot is ZingTvBroadcastSnapshot.CommercialBreak && !isPromoPlayingInBreak
+
     AnimatedContent(
-        targetState = snapshot is ZingTvBroadcastSnapshot.CommercialBreak,
+        targetState = showCountdownScreen,
         transitionSpec = {
             fadeIn(tween(340, easing = FastOutSlowInEasing)) togetherWith
                 fadeOut(tween(320, easing = FastOutSlowInEasing))
         },
         label = label,
         modifier = modifier
-    ) { inBreak ->
+    ) { inBreakCountdown ->
         val breakSnapshot = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak) ?: lastBreakSnapshot
-        if (inBreak && breakSnapshot != null) {
+        if (inBreakCountdown && breakSnapshot != null) {
             CommercialBreakBumperScreen(
                 snapshot = breakSnapshot,
                 channel = channel,
@@ -1037,6 +1040,7 @@ private fun ZingTvStageOrBreakContent(
                 uiState = uiState,
                 channel = channel,
                 snapshot = snapshot as? ZingTvBroadcastSnapshot.Playing,
+                breakPromoSnapshot = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak)?.takeIf { it.isBreakPromoPlaying },
                 resolvedAspectRatio = resolvedAspectRatio,
                 profile = profile,
                 compactHeaderMode = compactInPreview,
@@ -1060,6 +1064,7 @@ private fun ZingTvLiveVideoStageBox(
     uiState: ZingUiState,
     channel: ZingChannel,
     snapshot: ZingTvBroadcastSnapshot.Playing?,
+    breakPromoSnapshot: ZingTvBroadcastSnapshot.CommercialBreak? = null,
     resolvedAspectRatio: Float,
     profile: ZingScreenProfile,
     compactHeaderMode: Boolean,
@@ -1072,7 +1077,9 @@ private fun ZingTvLiveVideoStageBox(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isPreBreakActive = snapshot?.isPreBreakBumperActive == true
+    val activeBreakPromoVideo = breakPromoSnapshot?.activeBreakPromo
+    val isBreakPromoMode = breakPromoSnapshot != null && activeBreakPromoVideo != null
+    val isPreBreakActive = !isBreakPromoMode && snapshot?.isPreBreakBumperActive == true
     val msUntilNextBreak = snapshot?.msUntilNextBreak
     val preBreakTriggerKey = "${snapshot?.program?.id.orEmpty()}_${snapshot?.upcomingBreakIndex ?: 0}"
 
@@ -1169,7 +1176,8 @@ private fun ZingTvLiveVideoStageBox(
                             Brush.verticalGradient(
                                 listOf(Color(0xFF0A0D1E), Color(0xFF13193B), Color(0xFF090B16))
                             )
-                        ),
+                        )
+                        .testTag(if (isBreakPromoMode) "zing_tv_break_promo_stage" else "zing_tv_video_stage"),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -1183,7 +1191,11 @@ private fun ZingTvLiveVideoStageBox(
                             modifier = Modifier.size((36f * profile.iconScale).dp)
                         )
                         Text(
-                            text = snapshot?.program?.title ?: "Zing TV Live Broadcast",
+                            text = if (isBreakPromoMode) {
+                                activeBreakPromoVideo.title
+                            } else {
+                                snapshot?.program?.title ?: "Zing TV Live Broadcast"
+                            },
                             color = TextWhite,
                             fontSize = (15f * profile.textScale).sp,
                             fontWeight = FontWeight.Bold,
@@ -1196,10 +1208,15 @@ private fun ZingTvLiveVideoStageBox(
                 Box(
                     modifier = stageModifier
                         .clipToBounds()
-                        .testTag("zing_tv_video_stage"),
+                        .testTag(if (isBreakPromoMode) "zing_tv_break_promo_stage" else "zing_tv_video_stage"),
                     contentAlignment = Alignment.Center
                 ) {
-                    key(snapshot?.program?.id) {
+                    val mediaStageKey = if (isBreakPromoMode) {
+                        "promo_${activeBreakPromoVideo.id}_${breakPromoSnapshot.breakNumber}"
+                    } else {
+                        snapshot?.program?.id
+                    }
+                    key(mediaStageKey) {
                         ContentFrame(
                             player = player,
                             modifier = Modifier.fillMaxSize(),
@@ -1207,6 +1224,27 @@ private fun ZingTvLiveVideoStageBox(
                             contentScale = ContentScale.Fit
                         )
                     }
+                }
+            }
+
+            if (isBreakPromoMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xB30D1128))
+                        .border(1.dp, GoldHdLight.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                        .testTag("zing_tv_break_promo_badge")
+                ) {
+                    Text(
+                        text = stringResource(R.string.zing_tv_break_promo_badge),
+                        color = GoldHdLight,
+                        fontSize = (9.5f * profile.textScale).sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.6.sp
+                    )
                 }
             }
 
@@ -2035,8 +2073,11 @@ private fun CommercialBreakBumperScreen(
     modifier: Modifier = Modifier
 ) {
     val countdownText = ZingTvScheduler.formatBreakCountdown(snapshot.remainingBreakMs)
+    val totalBreakMs = snapshot.totalBreakDurationMs
+        .coerceAtLeast(ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS)
+        .toFloat()
     val elapsedFraction = (
-        1f - (snapshot.remainingBreakMs.toFloat() / ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS.toFloat())
+        1f - (snapshot.remainingBreakMs.toFloat() / totalBreakMs)
         ).coerceIn(0f, 1f)
 
     Box(

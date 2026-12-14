@@ -129,6 +129,7 @@ import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
 import com.example.model.SelectionClipboardMode
 import com.example.model.VideoItem
+import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
@@ -198,6 +199,8 @@ fun HomeScreen(
     onImportGalleryVideoForSchedule: (Uri, (VideoItem) -> Unit) -> Unit = { _, _ -> },
     onScheduleCustomZingTvVideo: (VideoItem, Long, Boolean) -> ZingTvScheduledSlot? = { _, _, _ -> null },
     onRemoveScheduledZingTvSlot: (String) -> Unit = {},
+    onScheduleBreakPromo: (VideoItem, Int) -> ZingTvBreakPromoCampaign? = { _, _ -> null },
+    onClearBreakPromo: () -> Unit = {},
     zingTvNowEpochMsProvider: () -> Long = { System.currentTimeMillis() },
     zingTvTimeZone: TimeZone = TimeZone.getDefault(),
     onOpenYouTube: () -> Unit = {},
@@ -686,6 +689,8 @@ fun HomeScreen(
                 onImportGalleryUri = onImportGalleryVideoForSchedule,
                 onScheduleVideo = onScheduleCustomZingTvVideo,
                 onRemoveScheduledSlot = onRemoveScheduledZingTvSlot,
+                onScheduleBreakPromo = onScheduleBreakPromo,
+                onClearBreakPromo = onClearBreakPromo,
                 remoteUiState = remoteUiState
             )
         }

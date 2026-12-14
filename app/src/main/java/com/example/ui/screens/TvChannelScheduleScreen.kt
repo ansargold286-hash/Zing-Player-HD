@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LiveTv
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.VideoItem
+import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvContentType
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
@@ -108,12 +110,29 @@ fun TvChannelScheduleOverlay(
     onImportGalleryUri: (Uri, (VideoItem) -> Unit) -> Unit,
     onScheduleVideo: (VideoItem, Long, Boolean) -> ZingTvScheduledSlot?,
     onRemoveScheduledSlot: (String) -> Unit,
+    onScheduleBreakPromo: (VideoItem, Int) -> ZingTvBreakPromoCampaign? = { _, _ -> null },
+    onClearBreakPromo: () -> Unit = {},
     remoteUiState: RemoteControlUiState = RemoteControlUiState()
 ) {
     val profile = rememberZingScreenProfile()
     val context = LocalContext.current
     val customSlots = uiState.preferences.zingTvScheduledSlots
     val library = uiState.zingTvLibrary
+    val activeBreakPromo = uiState.preferences.zingTvBreakPromo?.takeIf { it.isActiveAt(nowEpochMs) }
+
+    var showPromoCampaignPanel by remember { mutableStateOf(false) }
+    var pickedPromoVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var selectedPromoVideoId by remember(activeBreakPromo?.video?.id) {
+        mutableStateOf(activeBreakPromo?.video?.id)
+    }
+    var selectedPromoDaysPreset by remember { mutableIntStateOf(activeBreakPromo?.durationDays ?: 1) }
+    var isCustomPromoDaysSelected by remember {
+        val d = activeBreakPromo?.durationDays ?: 1
+        mutableStateOf(d != 1 && d != 3 && d != 7 && d != 30)
+    }
+    var customPromoDaysInput by remember {
+        mutableStateOf((activeBreakPromo?.durationDays ?: 5).coerceAtLeast(1).toString())
+    }
 
     val galleryCandidates = remember(uiState.tvShowVideos, uiState.movieVideos, uiState.videos) {
         val seen = HashSet<String>()
@@ -133,6 +152,18 @@ fun TvChannelScheduleOverlay(
         ?: galleryCandidates.firstOrNull { it.id == selectedVideoId }
         ?: galleryCandidates.firstOrNull()
 
+    val promoMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onImportGalleryUri(uri) { imported ->
+                pickedPromoVideo = imported
+                selectedPromoVideoId = imported.id
+                showPromoCampaignPanel = true
+            }
+        }
+    }
+
     val mediaPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -142,6 +173,27 @@ fun TvChannelScheduleOverlay(
                 selectedVideoId = imported.id
             }
         }
+    }
+
+    val promoCandidateList = remember(pickedPromoVideo, galleryCandidates, activeBreakPromo) {
+        buildList {
+            pickedPromoVideo?.let { add(it) }
+            activeBreakPromo?.video?.let { promoVid ->
+                if (none { it.id == promoVid.id }) add(promoVid)
+            }
+            galleryCandidates.forEach { candidate ->
+                if (none { it.id == candidate.id }) add(candidate)
+            }
+        }
+    }
+    val selectedPromoVideo: VideoItem? = pickedPromoVideo
+        ?.takeIf { it.id == selectedPromoVideoId }
+        ?: promoCandidateList.firstOrNull { it.id == selectedPromoVideoId }
+        ?: promoCandidateList.firstOrNull()
+    val effectivePromoDays = if (isCustomPromoDaysSelected) {
+        (customPromoDaysInput.toIntOrNull() ?: 1).coerceIn(1, 3650)
+    } else {
+        selectedPromoDaysPreset.coerceIn(1, 3650)
     }
 
     val selectedContentType = remember(selectedVideo) {
@@ -365,7 +417,8 @@ fun TvChannelScheduleOverlay(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 IconButton(
                     onClick = onClose,
@@ -387,8 +440,58 @@ fun TvChannelScheduleOverlay(
                     text = stringResource(R.string.tv_channel_schedule_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = TextWhite
+                    color = TextWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        when {
+                            showPromoCampaignPanel -> IndigoCore
+                            activeBreakPromo != null -> IndigoDeep
+                            else -> CardSlate
+                        }
+                    )
+                    .border(
+                        width = if (showPromoCampaignPanel || activeBreakPromo != null) 1.5.dp else 1.dp,
+                        color = when {
+                            showPromoCampaignPanel -> CyanAccent
+                            activeBreakPromo != null -> GoldHdLight
+                            else -> SubtleStroke
+                        },
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .clickable { showPromoCampaignPanel = !showPromoCampaignPanel }
+                    .padding(horizontal = 11.dp, vertical = 8.dp)
+                    .testTag("tv_schedule_promo_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Campaign,
+                        contentDescription = stringResource(R.string.tv_schedule_promo_button),
+                        tint = if (activeBreakPromo != null || showPromoCampaignPanel) GoldHdLight else CyanAccent,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = if (activeBreakPromo != null) {
+                            "${stringResource(R.string.tv_schedule_promo_button)} (${activeBreakPromo.remainingDaysRoundedUp(nowEpochMs)}d)"
+                        } else {
+                            stringResource(R.string.tv_schedule_promo_button)
+                        },
+                        color = TextWhite,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -445,6 +548,363 @@ fun TvChannelScheduleOverlay(
                         fontSize = 12.sp,
                         lineHeight = 17.sp
                     )
+                }
+            }
+
+            // Dedicated Commercial Break Promo Campaign Panel (opened via "Promo" button)
+            if (showPromoCampaignPanel) {
+                item(key = "break_promo_campaign_panel") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(CardSlate)
+                            .border(1.5.dp, GoldHdLight.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .padding(14.dp)
+                            .testTag("tv_schedule_promo_panel"),
+                        verticalArrangement = Arrangement.spacedBy(11.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Campaign,
+                                        contentDescription = null,
+                                        tint = GoldHdLight,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.tv_promo_panel_title),
+                                        color = TextWhite,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Text(
+                                    text = "Plays at the start of every commercial break while the break timer runs silently behind it.",
+                                    color = TextSlate,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 15.sp
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(IndigoCore)
+                                    .border(1.dp, CyanAccent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        promoMediaPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                                    .testTag("tv_promo_browse_gallery_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PhotoLibrary,
+                                        contentDescription = "Pick promo video from gallery",
+                                        tint = TextWhite,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text("Gallery", color = TextWhite, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (activeBreakPromo != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(IndigoDeep.copy(alpha = 0.72f))
+                                    .border(1.dp, CyanAccent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                                    .testTag("tv_promo_active_status"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Active: ${activeBreakPromo.video.title}",
+                                        color = TextWhite,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${activeBreakPromo.durationDays}d campaign • Ends ${dateTimeSecFmt.format(Date(activeBreakPromo.expiresAtEpochMs))}",
+                                        color = CyanAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(CardDark)
+                                        .border(1.dp, SubtleStroke, RoundedCornerShape(8.dp))
+                                        .clickable { onClearBreakPromo() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("tv_promo_clear_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Stop",
+                                        color = GoldHdLight,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        if (promoCandidateList.isNotEmpty()) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("tv_promo_video_list")
+                            ) {
+                                items(promoCandidateList, key = { "promo_${it.id}" }) { video ->
+                                    val isSelected = selectedPromoVideo?.id == video.id
+                                    Column(
+                                        modifier = Modifier
+                                            .width(156.dp)
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isSelected) IndigoDeep else CardDark)
+                                            .border(
+                                                1.dp,
+                                                if (isSelected) GoldHdLight else SubtleStroke,
+                                                RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { selectedPromoVideoId = video.id }
+                                            .padding(9.dp)
+                                            .testTag("tv_promo_video_item_${video.id}"),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(
+                                            text = video.title,
+                                            color = TextWhite,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = video.durationText,
+                                            color = if (isSelected) GoldHdLight else TextSlate,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = "Tap Gallery above to choose a promo or ad video.",
+                                color = TextSlate,
+                                fontSize = 12.sp
+                            )
+                        }
+
+                        Text(
+                            text = "Campaign Duration (Days)",
+                            color = TextWhite,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        val durationPresets = listOf(
+                            1 to "1 Day",
+                            3 to "3 Days",
+                            7 to "1 Week",
+                            30 to "1 Month"
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(durationPresets, key = { it.first }) { (days, label) ->
+                                val selected = !isCustomPromoDaysSelected && selectedPromoDaysPreset == days
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) IndigoCore else CardDark)
+                                        .border(
+                                            1.dp,
+                                            if (selected) GoldHdLight else SubtleStroke,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable {
+                                            isCustomPromoDaysSelected = false
+                                            selectedPromoDaysPreset = days
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                        .testTag("tv_promo_days_$days"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(label, color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            item(key = "custom_days") {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isCustomPromoDaysSelected) IndigoCore else CardDark)
+                                        .border(
+                                            1.dp,
+                                            if (isCustomPromoDaysSelected) GoldHdLight else SubtleStroke,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { isCustomPromoDaysSelected = true }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                        .testTag("tv_promo_days_custom"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("Custom", color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (isCustomPromoDaysSelected) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CardDark)
+                                    .border(1.dp, SubtleStroke, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Days:",
+                                    color = TextSlate,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(CardSlate)
+                                        .clickable {
+                                            val cur = (customPromoDaysInput.toIntOrNull() ?: 1).coerceIn(1, 3650)
+                                            customPromoDaysInput = (cur - 1).coerceAtLeast(1).toString()
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("tv_promo_custom_days_minus"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Remove,
+                                        contentDescription = "Decrease promo days",
+                                        tint = TextWhite,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                BasicTextField(
+                                    value = customPromoDaysInput,
+                                    onValueChange = { raw ->
+                                        customPromoDaysInput = raw.filter(Char::isDigit).take(4)
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    cursorBrush = SolidColor(GoldHdLight),
+                                    textStyle = TextStyle(
+                                        color = TextWhite,
+                                        fontFamily = OutfitFontFamily,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        textAlign = TextAlign.Center
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(CardSlate)
+                                        .padding(vertical = 7.dp, horizontal = 8.dp)
+                                        .testTag("tv_promo_custom_days_input")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(CardSlate)
+                                        .clickable {
+                                            val cur = (customPromoDaysInput.toIntOrNull() ?: 1).coerceIn(1, 3650)
+                                            customPromoDaysInput = (cur + 1).coerceAtMost(3650).toString()
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("tv_promo_custom_days_plus"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = "Increase promo days",
+                                        tint = CyanAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Runs for $effectivePromoDays day${if (effectivePromoDays == 1) "" else "s"} across every commercial break (auto-expires ${dateTimeSecFmt.format(Date(nowEpochMs + effectivePromoDays.toLong() * ZingTvScheduler.DAY_MILLIS))}).",
+                            color = CyanAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+
+                        Button(
+                            onClick = {
+                                val target = selectedPromoVideo ?: return@Button
+                                onScheduleBreakPromo(target, effectivePromoDays)
+                            },
+                            enabled = selectedPromoVideo != null,
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoCore),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("tv_promo_save_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = GoldHdLight,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (selectedPromoVideo != null) {
+                                    "Activate Promo (${effectivePromoDays}d): ${selectedPromoVideo.title}"
+                                } else {
+                                    "Select a Promo Video"
+                                },
+                                color = TextWhite,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 

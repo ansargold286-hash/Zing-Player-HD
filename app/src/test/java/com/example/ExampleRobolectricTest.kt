@@ -194,6 +194,8 @@ class ExampleRobolectricTest {
                     onImportGalleryVideoForSchedule = viewModel::importPickedGalleryVideoForSchedule,
                     onScheduleCustomZingTvVideo = viewModel::scheduleCustomZingTvVideo,
                     onRemoveScheduledZingTvSlot = viewModel::removeScheduledZingTvSlot,
+                    onScheduleBreakPromo = viewModel::scheduleBreakPromoCampaign,
+                    onClearBreakPromo = viewModel::clearBreakPromoCampaign,
                     zingTvNowEpochMsProvider = viewModel::currentZingTvNowEpochMs,
                     zingTvTimeZone = viewModel.currentZingTvTimeZone(),
                     onOpenYouTube = onOpenYouTubeClicked,
@@ -3917,14 +3919,19 @@ class ExampleRobolectricTest {
             totalBroadcastDurationMs = movieSlotDur
         )
 
-        // 1) Active broadcast finishes completely un-interrupted right up to alignedStart - 1ms
+        // 1) Active broadcast finishes completely un-interrupted right up to alignedStart - 1ms (playing or closing break interlude)
         val beforeEndSnap = ZingTvScheduler.resolveAt(
             nowEpochMs = alignedStart - 1_000L,
             library = library,
             customSchedules = listOf(scheduledSlot),
             timeZone = tz
-        ) as com.example.model.ZingTvBroadcastSnapshot.Playing
-        assertEquals(activeWindow.program.id, beforeEndSnap.program.id)
+        )
+        val beforeEndProgramId = when (beforeEndSnap) {
+            is com.example.model.ZingTvBroadcastSnapshot.Playing -> beforeEndSnap.program.id
+            is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak -> beforeEndSnap.program.id
+            else -> error("Unexpected empty state before aligned start")
+        }
+        assertEquals(activeWindow.program.id, beforeEndProgramId)
 
         // 2) At alignedStart, custom scheduled video starts cleanly at 0:00
         val customStartSnap = ZingTvScheduler.resolveAt(
@@ -5302,7 +5309,386 @@ class ExampleRobolectricTest {
             disposeViewModelForTest(viewModel)
         }
     }
+
+    @Test
+    fun `channel schedule Promo button configures multi-day campaign, persists to disk, and auto-expires`() {
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            var mockNowMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 14, 5, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val promoVideo = VideoItem(
+                id = "promo_clip_1",
+                title = "Mega Festival Promo",
+                folderName = "Promos",
+                isRecent = true,
+                durationSec = 30L,
+                durationText = "00:30",
+                aspectHintPortrait = false,
+                mediaUrl = "content://media/external/video/media/promo_clip_1",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Mega Festival Promo",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            )
+
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+                viewModel.applyScannedVideosForTest(sampleVideos() + promoVideo)
+                mountHomeScreen(viewModel)
+                composeTestRule.waitForIdle()
+
+                viewModel.openTvChannelScheduleDialog()
+                composeTestRule.waitForIdle()
+
+                // Tap Promo button inside Channel Schedule -> opens Promo Campaign panel
+                composeTestRule.onNodeWithTag("tv_schedule_promo_button").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("tv_schedule_promo_panel").assertIsDisplayed()
+
+                // Pick promo video + select 3 Days preset, then switch to Custom (5 days)
+                composeTestRule.onNodeWithTag("tv_promo_video_list")
+                    .performScrollToNode(hasTestTag("tv_promo_video_item_promo_clip_1"))
+                composeTestRule.onNodeWithTag("tv_promo_video_item_promo_clip_1").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_promo_days_3"))
+                composeTestRule.onNodeWithTag("tv_promo_days_3").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("tv_promo_days_custom").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_promo_custom_days_input"))
+                composeTestRule.onNodeWithTag("tv_promo_custom_days_input").performTextReplacement("5")
+                composeTestRule.waitForIdle()
+
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_promo_save_button"))
+                composeTestRule.onNodeWithTag("tv_promo_save_button").performClick()
+                composeTestRule.waitForIdle()
+
+                // Wait for DataStore persistence
+                val repo = UserPreferencesRepository(app)
+                val waitDeadline = System.currentTimeMillis() + 3_000L
+                while (repo.preferencesFlow.first().zingTvBreakPromo == null &&
+                    System.currentTimeMillis() < waitDeadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    delay(20)
+                }
+
+                val savedPromo = repo.preferencesFlow.first().zingTvBreakPromo
+                assertNotNull(savedPromo)
+                assertEquals("promo_clip_1", savedPromo!!.video.id)
+                assertEquals(5, savedPromo.durationDays)
+                assertEquals(30_000L, savedPromo.promoDurationMs)
+                composeTestRule.onNodeWithTag("tv_schedule_list")
+                    .performScrollToNode(hasTestTag("tv_promo_active_status"))
+                composeTestRule.onNodeWithTag("tv_promo_active_status").assertIsDisplayed()
+
+                // Advance clock by 5 days -> auto-expires and clears active campaign cleanly
+                mockNowMs += 5L * ZingTvScheduler.DAY_MILLIS + 1_000L
+                viewModel.syncZingTvScheduleNow()
+                composeTestRule.waitForIdle()
+
+                assertNull(viewModel.uiState.value.preferences.zingTvBreakPromo)
+                composeTestRule.onNodeWithTag("tv_promo_active_status").assertDoesNotExist()
+            } finally {
+                disposeViewModelForTest(viewModel)
+            }
+        }
+    }
+
+    @Test
+    fun `active break promo plays at start of every commercial break while break countdown runs in background`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val dayStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val videos = sampleVideos()
+            val promoClip = VideoItem(
+                id = "promo_ad_30s",
+                title = "New Weekend Drama Ad",
+                folderName = "Promos",
+                isRecent = true,
+                durationSec = 30L,
+                durationText = "00:30",
+                aspectHintPortrait = false,
+                mediaUrl = "content://media/external/video/media/promo_ad_30s",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "New Weekend Drama Ad",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            )
+
+            // tv1 = 1320s -> break 1 at 440s (14:07:20), break 2 at 880s + 120s break = 1000s (14:16:40)
+            val break1StartMs = dayStartMs + (14 * 3600 + 440) * 1000L
+            val break2StartMs = dayStartMs + (14 * 3600 + 1000) * 1000L
+            var mockNowMs = break1StartMs - 20_000L
+
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(videos + promoClip)
+            viewModel.scheduleBreakPromoCampaign(promoClip, durationDays = 1)
+            viewModel.openZingTv()
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = false,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Before break -> regular TV show airs
+            assertEquals("tv1", viewModel.uiState.value.currentVideo?.id)
+            composeTestRule.onNodeWithTag("zing_tv_break_promo_stage").assertDoesNotExist()
+
+            // Enter Break #1 at 0:00 -> Promo video plays inside stage with AD • PROMO badge; timer runs hidden behind
+            mockNowMs = break1StartMs
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            assertEquals("promo_ad_30s", viewModel.uiState.value.currentVideo?.id)
+            composeTestRule.onNodeWithTag("zing_tv_break_promo_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_promo_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
+
+            // Advance 30s -> Promo finishes, bumper countdown screen appears showing remaining 01:30!
+            mockNowMs = break1StartMs + 30_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_countdown").assertIsDisplayed()
+            composeTestRule.onNodeWithText("01:30").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_promo_stage").assertDoesNotExist()
+
+            // Break finishes -> Resumes exact paused show position (440_000ms)
+            mockNowMs = break1StartMs + 120_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            val resumedSnap = viewModel.uiState.value.zingTvSnapshot as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertEquals("tv1", resumedSnap.program.id)
+            assertEquals(440_000L, resumedSnap.contentPositionMs)
+
+            // Break #2 of same show -> Promo plays automatically again!
+            mockNowMs = break2StartMs + 5_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            assertEquals("promo_ad_30s", viewModel.uiState.value.currentVideo?.id)
+            composeTestRule.onNodeWithTag("zing_tv_break_promo_stage").assertIsDisplayed()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `zing kids recovers using alternate episode stream in block when primary episode stream returns null`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val mockNowMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 12, 1, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+
+            fun cartoonEp(id: String, title: String) = VideoItem(
+                id = id,
+                title = title,
+                folderName = "Cartoons",
+                isRecent = true,
+                durationSec = 1200L,
+                durationText = "20:00",
+                aspectHintPortrait = false,
+                mediaUrl = "https://www.youtube.com/watch?v=$id",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = title,
+                isDeviceVideo = false,
+                hasKnownDuration = true,
+                relativePath = "YouTube / Cartoons"
+            )
+
+            val attemptedIds = mutableListOf<String>()
+            val fakeAiRepo = object : ZingKidsAiRepository {
+                override suspend fun planThreeHourBlock(
+                    blockIndex: Long,
+                    recentlyAiredSeries: List<String>
+                ) = ZingKidsBlockPlan(
+                    blockIndex = blockIndex,
+                    seriesName = "DuckTales",
+                    searchQueries = listOf("DuckTales episodes"),
+                    isAiPlaceholder = true,
+                    curatorNotice = ""
+                )
+            }
+            val fakeFetcher = object : ZingKidsEpisodeFetcher {
+                override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan): ZingKidsEpisodeFetchResult {
+                    return ZingKidsEpisodeFetchResult.Success(
+                        plan = plan,
+                        episodes = listOf(
+                            cartoonEp("broken_ep1", "DuckTales Ep 1"),
+                            cartoonEp("working_ep2", "DuckTales Ep 2")
+                        )
+                    )
+                }
+
+                override suspend fun resolveStream(
+                    episode: VideoItem,
+                    forceFresh: Boolean
+                ): ResolvedPlayableYouTubeStream? {
+                    attemptedIds.add(episode.id)
+                    return if (episode.id == "working_ep2") {
+                        ResolvedPlayableYouTubeStream(
+                            primaryUrl = "https://example.invalid/working_ep2.mp4",
+                            adaptiveAudioUrl = null,
+                            titleHint = episode.title,
+                            headers = emptyMap()
+                        )
+                    } else {
+                        null
+                    }
+                }
+            }
+
+            viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+            val bounds = ZingKidsScheduler.blockBoundsAt(mockNowMs, tz)
+            viewModel.setZingKidsBlocksForTest(
+                mapOf(
+                    bounds.blockIndex to ZingKidsBlockSchedule(
+                        blockIndex = bounds.blockIndex,
+                        blockStartEpochMs = bounds.startEpochMs,
+                        blockEndEpochMs = bounds.endEpochMs,
+                        seriesName = "DuckTales",
+                        episodes = listOf(
+                            cartoonEp("broken_ep1", "DuckTales Ep 1"),
+                            cartoonEp("working_ep2", "DuckTales Ep 2")
+                        )
+                    )
+                )
+            )
+
+            viewModel.openZingKids()
+
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (!attemptedIds.contains("working_ep2") && System.currentTimeMillis() < deadline) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20)
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertTrue("Expected fallback attempt on alternate episode", attemptedIds.contains("working_ep2"))
+            assertFalse("Must NOT drop to preview fallback when alternate episode resolved", viewModel.uiState.value.isPreviewFallbackMode)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `youtube search episode parser handles mobile videoWithContextRenderer, gridVideoRenderer, and promo campaign JSON roundtrip`() {
+        val mwebJson = """
+            {
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "itemSectionRenderer": {
+                        "contents": [
+                          {
+                            "videoWithContextRenderer": {
+                              "videoId": "MobId123456",
+                              "headline": { "runs": [{ "text": "Oggy and the Cockroaches Full Episode" }] },
+                              "thumbnailOverlays": [
+                                {
+                                  "thumbnailOverlayTimeStatusRenderer": {
+                                    "style": "DEFAULT",
+                                    "text": { "runs": [{ "text": "21:40" }] }
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "gridVideoRenderer": {
+                              "videoId": "GrId9876543",
+                              "title": { "simpleText": "Shaun the Sheep Marathon" },
+                              "thumbnailOverlays": [
+                                {
+                                  "thumbnailOverlayTimeStatusRenderer": {
+                                    "style": "DEFAULT",
+                                    "text": { "simpleText": "18:05" }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val extracted = VideoDownloadManager.extractYouTubeSearchEpisodesFromHtmlOrJson(mwebJson)
+        assertEquals(2, extracted.size)
+        assertEquals("MobId123456", extracted[0].videoId)
+        assertEquals("Oggy and the Cockroaches Full Episode", extracted[0].title)
+        assertEquals(1300L, extracted[0].durationSec)
+        assertEquals("GrId9876543", extracted[1].videoId)
+        assertEquals(1085L, extracted[1].durationSec)
+
+        val promo = VideoItem(
+            id = "promo_rt",
+            title = "Roundtrip Promo",
+            folderName = "Promos",
+            isRecent = true,
+            durationSec = 30L,
+            durationText = "00:30",
+            aspectHintPortrait = false,
+            mediaUrl = "content://media/external/video/media/promo_rt",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = "Roundtrip Promo",
+            isDeviceVideo = true,
+            hasKnownDuration = true
+        )
+        val camp = com.example.model.ZingTvBreakPromoCampaign(
+            id = "camp_rt",
+            video = promo,
+            promoDurationMs = 30_000L,
+            startedAtEpochMs = 1_700_000_000_000L,
+            durationDays = 7,
+            expiresAtEpochMs = 1_700_000_000_000L + 7L * ZingTvScheduler.DAY_MILLIS
+        )
+        val decoded = ZingTvScheduler.deserializeBreakPromoCampaign(
+            ZingTvScheduler.serializeBreakPromoCampaign(camp)
+        )
+        assertNotNull(decoded)
+        assertEquals(camp.id, decoded!!.id)
+        assertEquals(7, decoded.durationDays)
+        assertEquals(30_000L, decoded.promoDurationMs)
+        assertEquals("promo_rt", decoded.video.id)
+    }
 }
+
 
 
 

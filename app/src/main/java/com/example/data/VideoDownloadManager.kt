@@ -5549,6 +5549,29 @@ object VideoDownloadManager {
         return out.values.toList()
     }
 
+    private fun extractYouTubeTextValue(obj: JSONObject?): String? {
+        if (obj == null) return null
+        obj.optString("simpleText").takeIf { it.isNotBlank() }?.let { return it.trim() }
+        val runs = obj.optJSONArray("runs") ?: return null
+        val joined = (0 until runs.length()).joinToString("") { idx ->
+            runs.optJSONObject(idx)?.optString("text").orEmpty()
+        }.trim()
+        return joined.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractOverlayDurationText(itemObj: JSONObject): String? {
+        val overlays = itemObj.optJSONArray("thumbnailOverlays") ?: return null
+        for (i in 0 until overlays.length()) {
+            val status = overlays.optJSONObject(i)
+                ?.optJSONObject("thumbnailOverlayTimeStatusRenderer")
+                ?: continue
+            val style = status.optString("style")
+            if (style.equals("LIVE", ignoreCase = true)) return null
+            extractYouTubeTextValue(status.optJSONObject("text"))?.let { return it }
+        }
+        return null
+    }
+
     private fun collectSearchEpisodesFromJsonNode(
         node: Any?,
         out: LinkedHashMap<String, YouTubeSearchEpisode>,
@@ -5557,21 +5580,20 @@ object VideoDownloadManager {
         if (out.size >= maxResults) return
         when (node) {
             is JSONObject -> {
-                for (rendererKey in listOf("videoRenderer", "compactVideoRenderer")) {
+                for (rendererKey in listOf(
+                    "videoRenderer",
+                    "compactVideoRenderer",
+                    "videoWithContextRenderer",
+                    "gridVideoRenderer"
+                )) {
                     node.optJSONObject(rendererKey)?.let { itemObj ->
                         val vid = itemObj.optString("videoId").trim()
                         if (vid.matches(Regex("[A-Za-z0-9_-]{11}"))) {
-                            val titleObj = itemObj.optJSONObject("title")
-                            val titleText = titleObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
-                                ?: titleObj?.optJSONArray("runs")?.let { runs ->
-                                    (0 until runs.length()).joinToString("") { idx ->
-                                        runs.optJSONObject(idx)?.optString("text").orEmpty()
-                                    }.trim().takeIf { it.isNotBlank() }
-                                }
+                            val titleText = extractYouTubeTextValue(itemObj.optJSONObject("title"))
+                                ?: extractYouTubeTextValue(itemObj.optJSONObject("headline"))
                                 ?: return@let
-                            val lengthText = itemObj.optJSONObject("lengthText")
-                                ?.optString("simpleText")
-                                ?.takeIf { it.isNotBlank() }
+                            val lengthText = extractYouTubeTextValue(itemObj.optJSONObject("lengthText"))
+                                ?: extractOverlayDurationText(itemObj)
                             val durationSec = parseDurationClockToSeconds(lengthText)
                             if (durationSec > 0L && !out.containsKey(vid)) {
                                 out[vid] = YouTubeSearchEpisode(
@@ -5611,76 +5633,98 @@ object VideoDownloadManager {
         if (trimmedQuery.isBlank()) return@withContext emptyList()
 
         val baseUrl = youtubeApiBaseUrlOverrideForTest ?: "https://www.youtube.com"
+        val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val collected = LinkedHashMap<String, YouTubeSearchEpisode>()
 
-        val payloadJson = JSONObject().apply {
-            put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject().apply {
-                        put("clientName", "WEB")
-                        put("clientVersion", "2.20250312.01.00")
-                        put("hl", "en")
-                        put("gl", "US")
-                    }
+        fun postSearch(
+            clientName: String,
+            clientVersion: String,
+            clientIdNumber: String,
+            userAgent: String
+        ): String {
+            val payloadJson = JSONObject().apply {
+                put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", clientName)
+                            put("clientVersion", clientVersion)
+                            put("hl", "en")
+                            put("gl", "US")
+                        }
+                    )
                 )
-            )
-            put("query", trimmedQuery)
-        }.toString()
+                put("query", trimmedQuery)
+            }.toString()
 
-        val searchBody = runCatching {
-            val conn = openConfiguredConnection(
-                url = URL("$baseUrl/youtubei/v1/search?prettyPrint=false"),
-                preferIpv4First = false,
-                connectTimeoutMs = 10_000,
-                readTimeoutMs = 15_000
-            ).apply {
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Accept-Encoding", "gzip")
-                setRequestProperty("User-Agent", CHROME_MOBILE_UA)
-                setRequestProperty("X-YouTube-Client-Name", "1")
-                setRequestProperty("X-YouTube-Client-Version", "2.20250312.01.00")
-            }
-            try {
-                conn.outputStream.use { out ->
-                    out.write(payloadJson.toByteArray(Charsets.UTF_8))
-                    out.flush()
+            return runCatching {
+                val conn = openConfiguredConnection(
+                    url = URL("$baseUrl/youtubei/v1/search?prettyPrint=false"),
+                    preferIpv4First = false,
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 12_000
+                ).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Accept-Encoding", "gzip")
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Origin", baseUrl)
+                    setRequestProperty("Referer", "$baseUrl/")
+                    setRequestProperty("X-YouTube-Client-Name", clientIdNumber)
+                    setRequestProperty("X-YouTube-Client-Version", clientVersion)
                 }
-                if (conn.responseCode in 200..299) {
-                    readDecodedTextStream(conn, maxChars = 2_500_000)
-                } else {
-                    ""
+                try {
+                    conn.outputStream.use { out ->
+                        out.write(payloadJson.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    if (conn.responseCode in 200..299) {
+                        readDecodedTextStream(conn, maxChars = 2_500_000)
+                    } else {
+                        ""
+                    }
+                } finally {
+                    conn.disconnect()
                 }
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault("")
+            }.getOrDefault("")
+        }
 
-        if (searchBody.isNotBlank()) {
-            extractYouTubeSearchEpisodesFromHtmlOrJson(searchBody, maxResults = maxResults * 2)
+        val webSearchBody = postSearch("WEB", "2.20250312.01.00", "1", desktopUa)
+        if (webSearchBody.isNotBlank()) {
+            extractYouTubeSearchEpisodesFromHtmlOrJson(webSearchBody, maxResults = maxResults * 2)
                 .forEach { collected.putIfAbsent(it.videoId, it) }
         }
 
         if (collected.isEmpty()) {
-            val encodedQ = URLEncoder.encode(trimmedQuery, "UTF-8")
-            val html = fetchTextBody(
-                url = "$baseUrl/results?search_query=$encodedQ",
-                headers = mapOf(
-                    "User-Agent" to CHROME_MOBILE_UA,
-                    "Accept-Language" to "en-US,en;q=0.9"
-                ),
-                maxChars = 3_000_000,
-                allowGzip = true,
-                connectTimeoutMs = 10_000,
-                readTimeoutMs = 15_000
-            )
-            if (html.isNotBlank()) {
-                extractYouTubeSearchEpisodesFromHtmlOrJson(html, maxResults = maxResults * 2)
+            val mwebSearchBody = postSearch("MWEB", "2.20250312.01.00", "2", CHROME_MOBILE_UA)
+            if (mwebSearchBody.isNotBlank()) {
+                extractYouTubeSearchEpisodesFromHtmlOrJson(mwebSearchBody, maxResults = maxResults * 2)
                     .forEach { collected.putIfAbsent(it.videoId, it) }
+            }
+        }
+
+        if (collected.isEmpty()) {
+            val encodedQ = URLEncoder.encode(trimmedQuery, "UTF-8")
+            for (ua in listOf(desktopUa, CHROME_MOBILE_UA)) {
+                val html = fetchTextBody(
+                    url = "$baseUrl/results?search_query=$encodedQ",
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Accept-Language" to "en-US,en;q=0.9"
+                    ),
+                    maxChars = 3_000_000,
+                    allowGzip = true,
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 12_000
+                )
+                if (html.isNotBlank()) {
+                    extractYouTubeSearchEpisodesFromHtmlOrJson(html, maxResults = maxResults * 2)
+                        .forEach { collected.putIfAbsent(it.videoId, it) }
+                }
+                if (collected.isNotEmpty()) break
             }
         }
 
@@ -5691,6 +5735,71 @@ object VideoDownloadManager {
         (if (preferred.isNotEmpty()) preferred else allEpisodes.filter { it.durationSec >= 60L })
             .distinctBy { it.title.lowercase().trim() }
             .take(maxResults)
+    }
+
+    private fun probeYouTubeStreamUrl(url: String, headers: Map<String, String>): Boolean {
+        if (url.isBlank() || isHlsUrl(url)) return false
+        return runCatching {
+            val conn = openConfiguredConnection(
+                url = URL(url),
+                preferIpv4First = true,
+                connectTimeoutMs = 4_000,
+                readTimeoutMs = 4_000
+            ).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("Range", "bytes=0-1")
+                val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                    ?: CHROME_MOBILE_UA
+                setRequestProperty("User-Agent", ua)
+                headers.forEach { (k, v) ->
+                    if (!k.equals("User-Agent", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
+                        setRequestProperty(k, v)
+                    }
+                }
+            }
+            try {
+                val code = conn.responseCode
+                code == 200 || code == 206
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun expandStreamOptions(
+        candidates: List<ResolvedMediaStream>,
+        titleHint: String?
+    ): List<ResolvedPlayableYouTubeStream> {
+        val seen = HashSet<String>()
+        val options = ArrayList<ResolvedPlayableYouTubeStream>()
+        fun addOpt(primary: String?, audio: String?, hint: String?, hdrs: Map<String, String>) {
+            if (primary.isNullOrBlank() || isHlsUrl(primary)) return
+            if (!audio.isNullOrBlank() && isHlsUrl(audio)) return
+            val key = "$primary|${audio.orEmpty()}"
+            if (seen.add(key)) {
+                options.add(
+                    ResolvedPlayableYouTubeStream(
+                        primaryUrl = primary,
+                        adaptiveAudioUrl = audio,
+                        titleHint = hint ?: titleHint,
+                        headers = hdrs
+                    )
+                )
+            }
+        }
+        // Prefer progressive MP4 streams first (single direct stream for ExoPlayer),
+        // then adaptive MP4+M4A (played cleanly via MergingMediaSource).
+        for (cand in candidates) {
+            if (cand.adaptiveAudioUrl == null) {
+                addOpt(cand.primaryVideoUrl, null, cand.titleHint, cand.headers)
+            }
+            addOpt(cand.fallbackProgressiveUrl, null, cand.titleHint, cand.headers)
+        }
+        for (cand in candidates) {
+            addOpt(cand.primaryVideoUrl, cand.adaptiveAudioUrl, cand.titleHint, cand.headers)
+        }
+        return options
     }
 
     suspend fun resolvePlayableYouTubeStream(
@@ -5720,42 +5829,35 @@ object VideoDownloadManager {
             capturedPlayerJson = null,
             capturedStreams = emptyList()
         )
-        val candidates = if (primaryCandidates.isNotEmpty()) {
-            primaryCandidates
-        } else {
-            resolveYouTubeTier2BackupCandidates(
-                context = context,
-                videoId = cleanId,
-                pageUrl = pageUrl,
-                qualityLabel = qualityLabel,
-                titleHint = titleHint,
-                excludeSignatures = emptySet(),
-                forceFreshNativeFirst = true
-            )
+        val primaryOptions = expandStreamOptions(primaryCandidates, titleHint)
+        for (opt in primaryOptions) {
+            val videoOk = probeYouTubeStreamUrl(opt.primaryUrl, opt.headers)
+            val audioOk = opt.adaptiveAudioUrl == null || probeYouTubeStreamUrl(opt.adaptiveAudioUrl, opt.headers)
+            if (videoOk && audioOk) {
+                return@withContext opt
+            }
         }
 
-        // Prefer single progressive MP4 streams first (no HLS module needed & single HTTP stream for ExoPlayer),
-        // then fall back to adaptive MP4+M4A (played cleanly via MergingMediaSource in ExoPlayer).
-        val progressiveDirect = candidates.firstOrNull { cand ->
-            cand.adaptiveAudioUrl == null && !isHlsUrl(cand.primaryVideoUrl)
-        } ?: candidates.firstOrNull { cand ->
-            !cand.fallbackProgressiveUrl.isNullOrBlank()
-        }?.let { cand ->
-            cand.copy(
-                primaryVideoUrl = cand.fallbackProgressiveUrl!!,
-                adaptiveAudioUrl = null
-            )
-        }
-
-        val chosen = progressiveDirect ?: candidates.firstOrNull { cand ->
-            !isHlsUrl(cand.primaryVideoUrl)
-        } ?: return@withContext null
-
-        ResolvedPlayableYouTubeStream(
-            primaryUrl = chosen.primaryVideoUrl,
-            adaptiveAudioUrl = chosen.adaptiveAudioUrl,
-            titleHint = chosen.titleHint ?: titleHint,
-            headers = chosen.headers
+        val primarySignatures = primaryCandidates.map { "${it.primaryVideoUrl}|${it.adaptiveAudioUrl}" }.toSet()
+        val tier2Candidates = resolveYouTubeTier2BackupCandidates(
+            context = context,
+            videoId = cleanId,
+            pageUrl = pageUrl,
+            qualityLabel = qualityLabel,
+            titleHint = titleHint,
+            excludeSignatures = primarySignatures,
+            forceFreshNativeFirst = false
         )
+        val tier2Options = expandStreamOptions(tier2Candidates, titleHint)
+        for (opt in tier2Options) {
+            val videoOk = probeYouTubeStreamUrl(opt.primaryUrl, opt.headers)
+            val audioOk = opt.adaptiveAudioUrl == null || probeYouTubeStreamUrl(opt.adaptiveAudioUrl, opt.headers)
+            if (videoOk && audioOk) {
+                return@withContext opt
+            }
+        }
+
+        // If every probe timed out or failed due to test harness isolation, return first non-HLS option if any
+        primaryOptions.firstOrNull() ?: tier2Options.firstOrNull()
     }
 }

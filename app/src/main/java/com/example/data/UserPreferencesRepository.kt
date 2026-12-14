@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AspectMode
+import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
 import kotlinx.coroutines.flow.Flow
@@ -42,7 +43,8 @@ data class UserPreferences(
     val allowWifiDownload: Boolean = true,
     val allowMobileDataDownload: Boolean = true,
     val maxConcurrentDownloads: Int = 3,
-    val zingTvScheduledSlots: List<ZingTvScheduledSlot> = emptyList()
+    val zingTvScheduledSlots: List<ZingTvScheduledSlot> = emptyList(),
+    val zingTvBreakPromo: ZingTvBreakPromoCampaign? = null
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -70,6 +72,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ALLOW_MOBILE_DATA_DOWNLOAD = booleanPreferencesKey("allow_mobile_data_download")
         val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
         val ZING_TV_SCHEDULED_SLOTS_JSON = stringPreferencesKey("zing_tv_scheduled_slots_json")
+        val ZING_TV_BREAK_PROMO_JSON = stringPreferencesKey("zing_tv_break_promo_json")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -100,6 +103,9 @@ class UserPreferencesRepository(private val context: Context) {
         val zingTvScheduledSlots = ZingTvScheduler.deserializeScheduledSlots(
             prefs[Keys.ZING_TV_SCHEDULED_SLOTS_JSON]
         )
+        val zingTvBreakPromo = ZingTvScheduler.deserializeBreakPromoCampaign(
+            prefs[Keys.ZING_TV_BREAK_PROMO_JSON]
+        )
 
         UserPreferences(
             favoriteIds = favorites,
@@ -123,7 +129,8 @@ class UserPreferencesRepository(private val context: Context) {
             allowWifiDownload = allowWifiDownload,
             allowMobileDataDownload = allowMobileDataDownload,
             maxConcurrentDownloads = maxConcurrentDownloads,
-            zingTvScheduledSlots = zingTvScheduledSlots
+            zingTvScheduledSlots = zingTvScheduledSlots,
+            zingTvBreakPromo = zingTvBreakPromo
         )
     }
 
@@ -307,6 +314,16 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun saveZingTvScheduledSlots(slots: List<ZingTvScheduledSlot>) {
         context.zingDataStore.edit { prefs ->
             prefs[Keys.ZING_TV_SCHEDULED_SLOTS_JSON] = ZingTvScheduler.serializeScheduledSlots(slots)
+        }
+    }
+
+    suspend fun saveZingTvBreakPromo(campaign: ZingTvBreakPromoCampaign?) {
+        context.zingDataStore.edit { prefs ->
+            if (campaign == null) {
+                prefs.remove(Keys.ZING_TV_BREAK_PROMO_JSON)
+            } else {
+                prefs[Keys.ZING_TV_BREAK_PROMO_JSON] = ZingTvScheduler.serializeBreakPromoCampaign(campaign)
+            }
         }
     }
 

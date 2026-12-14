@@ -75,6 +75,7 @@ import com.example.data.ZingKidsEpisodeFetcher
 import com.example.model.ZingKidsBlockSchedule
 import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvActiveWindow
+import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvGuideEntry
 import com.example.model.ZingTvLibrary
@@ -328,6 +329,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var allowMobileDataWriteSeq: Long = 0L
     private var pendingMaxConcurrentOverride: Int? = null
     private var maxConcurrentWriteSeq: Long = 0L
+    private var pendingBreakPromoOverride: ZingTvBreakPromoCampaign? = null
+    private var hasPendingBreakPromoOverride: Boolean = false
+    private var breakPromoWriteSeq: Long = 0L
 
     private var isScrubbing: Boolean = false
     private var pendingSeekTargetMs: Long? = null
@@ -351,6 +355,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var zingTvTimeZone: TimeZone = TimeZone.getDefault()
     private var zingTvLoadedVideoId: String? = null
     private var zingTvWasInBreak: Boolean = false
+    private var zingTvBreakPromoKey: String? = null
+    private var zingTvBreakPromoFinishedKey: String? = null
+    private var zingTvLastExpiredPromoPrunedId: String? = null
     private var lastHomeTvSummaryTickMs: Long = 0L
     private var zingTvPrebufferJob: Job? = null
     private var zingTvLastPrebufferedKey: String? = null
@@ -403,17 +410,24 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 _playbackProgress.update { it.copy(durationSec = realDurationSec) }
             }
             if (playbackState == Player.STATE_ENDED && !_uiState.value.isPreviewFallbackMode) {
-                if (_uiState.value.isZingTvActive) {
+                val curState = _uiState.value
+                if (curState.isZingTvActive) {
+                    val curBreak = curState.zingTvSnapshot as? ZingTvBroadcastSnapshot.CommercialBreak
+                    if (curBreak != null && curBreak.isBreakPromoPlaying && zingTvBreakPromoKey != null) {
+                        zingTvBreakPromoFinishedKey = zingTvBreakPromoKey
+                        exoPlayer.playWhenReady = false
+                        exoPlayer.pause()
+                    }
                     syncZingTvScheduleNow()
-                } else if (_uiState.value.isZingKidsActive) {
+                } else if (curState.isZingKidsActive) {
                     syncZingKidsScheduleNow()
-                } else if (_uiState.value.isShortsActive) {
+                } else if (curState.isShortsActive) {
                     handleShortVideoEnded()
-                } else if (_uiState.value.repeatMode == Player.REPEAT_MODE_OFF) {
-                    _uiState.value.currentVideo?.let { finished ->
+                } else if (curState.repeatMode == Player.REPEAT_MODE_OFF) {
+                    curState.currentVideo?.let { finished ->
                         persistVideoPosition(finished.id, 0L)
                     }
-                    if (_uiState.value.preferences.autoPlayNext) {
+                    if (curState.preferences.autoPlayNext) {
                         stepVideo(1)
                     } else {
                         exoPlayer.seekTo(0L)
@@ -507,39 +521,46 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     prefs.deletedVideoIds != _uiState.value.preferences.deletedVideoIds ||
                         prefs.permanentlyRemovedIds != _uiState.value.preferences.permanentlyRemovedIds
                 val schedulesChanged =
-                    prefs.zingTvScheduledSlots != _uiState.value.preferences.zingTvScheduledSlots
+                    prefs.zingTvScheduledSlots != _uiState.value.preferences.zingTvScheduledSlots ||
+                        prefs.zingTvBreakPromo != _uiState.value.preferences.zingTvBreakPromo
                 val tvLibNow = _uiState.value.zingTvLibrary
                 val nowMs = zingTvTimeProvider()
+                val activePromo = resolveActiveBreakPromoAndPrune(prefs, nowMs)
+                val effectivePrefs = if (prefs.zingTvBreakPromo != null && activePromo == null) {
+                    prefs.copy(zingTvBreakPromo = null)
+                } else {
+                    prefs
+                }
                 val updatedTvSnap = if (schedulesChanged || firstLoad) {
-                    ZingTvScheduler.resolveAt(nowMs, tvLibNow, zingTvTimeZone, prefs.zingTvScheduledSlots)
+                    ZingTvScheduler.resolveAt(nowMs, tvLibNow, zingTvTimeZone, effectivePrefs.zingTvScheduledSlots, activePromo)
                 } else null
                 val updatedTvWin = if (schedulesChanged || firstLoad) {
-                    ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLibNow, prefs.zingTvScheduledSlots, zingTvTimeZone)
+                    ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLibNow, effectivePrefs.zingTvScheduledSlots, zingTvTimeZone)
                 } else null
                 val updatedTvGuide = if (schedulesChanged || firstLoad) {
-                    ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLibNow, prefs.zingTvScheduledSlots, zingTvTimeZone)
+                    ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLibNow, effectivePrefs.zingTvScheduledSlots, zingTvTimeZone)
                 } else null
                 val updatedTvPromo = if (schedulesChanged || firstLoad) {
-                    ZingTvScheduler.resolveActivePromoOverlay(nowMs, prefs.zingTvScheduledSlots)
+                    ZingTvScheduler.resolveActivePromoOverlay(nowMs, effectivePrefs.zingTvScheduledSlots)
                 } else null
                 _uiState.update { state ->
                     if (firstLoad) {
                         appliedInitialPrefs = true
-                        exoPlayer.setPlaybackSpeed(prefs.defaultPlaybackSpeed)
-                        lastExitedShortId = prefs.lastShortVideoId
-                        lastExitedShortPositionMs = prefs.lastShortPositionMs
-                        if (prefs.lastActiveRouteIsShorts) {
-                            pendingRestoreShortId = prefs.lastShortVideoId
-                            pendingRestoreShortPositionMs = prefs.lastShortPositionMs
+                        exoPlayer.setPlaybackSpeed(effectivePrefs.defaultPlaybackSpeed)
+                        lastExitedShortId = effectivePrefs.lastShortVideoId
+                        lastExitedShortPositionMs = effectivePrefs.lastShortPositionMs
+                        if (effectivePrefs.lastActiveRouteIsShorts) {
+                            pendingRestoreShortId = effectivePrefs.lastShortVideoId
+                            pendingRestoreShortPositionMs = effectivePrefs.lastShortPositionMs
                         }
                         state.copy(
-                            preferences = prefs,
+                            preferences = effectivePrefs,
                             prefsLoaded = true,
-                            aspectMode = prefs.defaultAspectMode,
-                            playbackSpeed = prefs.defaultPlaybackSpeed,
-                            subtitlesEnabled = prefs.subtitlesDefaultOn,
-                            shortsAutoScroll = prefs.shortsAutoScroll,
-                            shouldAutoRestoreShortsOnLaunch = prefs.lastActiveRouteIsShorts,
+                            aspectMode = effectivePrefs.defaultAspectMode,
+                            playbackSpeed = effectivePrefs.defaultPlaybackSpeed,
+                            subtitlesEnabled = effectivePrefs.subtitlesDefaultOn,
+                            shortsAutoScroll = effectivePrefs.shortsAutoScroll,
+                            shouldAutoRestoreShortsOnLaunch = effectivePrefs.lastActiveRouteIsShorts,
                             zingTvSnapshot = updatedTvSnap ?: state.zingTvSnapshot,
                             zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow,
                             zingTvGuideEntries = updatedTvGuide ?: state.zingTvGuideEntries,
@@ -547,7 +568,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         )
                     } else {
                         state.copy(
-                            preferences = prefs,
+                            preferences = effectivePrefs,
                             prefsLoaded = true,
                             zingTvSnapshot = updatedTvSnap ?: state.zingTvSnapshot,
                             zingTvActiveWindow = updatedTvWin ?: state.zingTvActiveWindow,
@@ -557,14 +578,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
                 if (firstLoad) {
-                    downloadController.updatePreferencesFromUi(prefs)
+                    downloadController.updatePreferencesFromUi(effectivePrefs)
                     initializeVideoLibraryFromCacheThenSync()
-                    if (prefs.autoCheckUpdates) {
-                        checkForGitHubUpdate(repoOverride = prefs.githubRepoSlug, silent = true)
+                    if (effectivePrefs.autoCheckUpdates) {
+                        checkForGitHubUpdate(repoOverride = effectivePrefs.githubRepoSlug, silent = true)
                     }
                     startPeriodicUpdateSync()
                 } else {
-                    downloadController.updatePreferencesFromUi(prefs)
+                    downloadController.updatePreferencesFromUi(effectivePrefs)
                     if (deletionSetsChanged && rawLibraryVideos.isNotEmpty()) {
                         applyVideoListOffMainThread(
                             newVideos = rawLibraryVideos,
@@ -776,7 +797,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
         val zingTvLib = ZingTvScheduler.extractChannelLibrary(split.active)
         val nowMs = zingTvTimeProvider()
-        val zingTvSnap = ZingTvScheduler.resolveAt(nowMs, zingTvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(prefs, nowMs)
+        val zingTvSnap = ZingTvScheduler.resolveAt(nowMs, zingTvLib, zingTvTimeZone, prefs.zingTvScheduledSlots, activePromo)
         val zingTvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, zingTvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         val zingTvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, zingTvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update {
@@ -983,7 +1005,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val filteredDeleted = filterDeletedVideosSync(split.deleted, deletedQuery)
             val tvLib = ZingTvScheduler.extractChannelLibrary(split.active)
             val nowMs = zingTvTimeProvider()
-            val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
+            val activePromo = prefs.zingTvBreakPromo?.takeIf { it.isActiveAt(nowMs) }
+            val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots, activePromo)
             val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
             val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
             listOf(split, projections, filteredDeleted, tvLib, tvSnap, tvWin, tvGuide)
@@ -1336,11 +1359,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             lastHomeTvSummaryTickMs = elapsedNow
                             val nowMs = zingTvTimeProvider()
                             val customSlots = state.preferences.zingTvScheduledSlots
+                            val activePromo = resolveActiveBreakPromoAndPrune(state.preferences, nowMs)
                             val homeSnap = ZingTvScheduler.resolveAt(
                                 nowEpochMs = nowMs,
                                 library = state.zingTvLibrary,
                                 timeZone = zingTvTimeZone,
-                                customSchedules = customSlots
+                                customSchedules = customSlots,
+                                activeBreakPromo = activePromo
                             )
                             val homeWin = ZingTvScheduler.resolveActiveWindowAt(
                                 nowEpochMs = nowMs,
@@ -1511,7 +1536,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
         val nowMs = zingTvTimeProvider()
         val customSlots = state.preferences.zingTvScheduledSlots
-        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(state.preferences, nowMs)
+        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots, activePromo)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
         val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
         _uiState.update {
@@ -1533,6 +1559,149 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     fun currentZingTvNowEpochMs(): Long = zingTvTimeProvider()
 
     fun currentZingTvTimeZone(): TimeZone = zingTvTimeZone
+
+    private fun resolveActiveBreakPromoAndPrune(
+        prefs: UserPreferences,
+        nowMs: Long
+    ): ZingTvBreakPromoCampaign? {
+        val campaign = prefs.zingTvBreakPromo ?: return null
+        if (campaign.isActiveAt(nowMs)) return campaign
+        if (nowMs >= campaign.expiresAtEpochMs && zingTvLastExpiredPromoPrunedId != campaign.id) {
+            zingTvLastExpiredPromoPrunedId = campaign.id
+            zingTvBreakPromoKey = null
+            zingTvBreakPromoFinishedKey = null
+            val clearedPrefs = prefs.copy(zingTvBreakPromo = null)
+            _uiState.update { it.copy(preferences = clearedPrefs) }
+            val seq = synchronized(prefLock) {
+                breakPromoWriteSeq += 1L
+                hasPendingBreakPromoOverride = true
+                pendingBreakPromoOverride = null
+                breakPromoWriteSeq
+            }
+            viewModelScope.launch {
+                prefWriteMutex.withLock {
+                    if (synchronized(prefLock) { breakPromoWriteSeq == seq }) {
+                        prefsRepo.saveZingTvBreakPromo(null)
+                        prefsRepo.saveZingTvScheduledSlots(clearedPrefs.zingTvScheduledSlots)
+                        cleanupUnusedScheduledCacheFile(campaign.video.mediaUrl, clearedPrefs.zingTvScheduledSlots, null)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun scheduleBreakPromoCampaign(
+        video: VideoItem,
+        durationDays: Int
+    ): ZingTvBreakPromoCampaign {
+        val state = _uiState.value
+        val library = if (state.zingTvLibrary.tvShows.isNotEmpty() || state.zingTvLibrary.movies.isNotEmpty()) {
+            state.zingTvLibrary
+        } else {
+            ZingTvScheduler.extractChannelLibrary(state.videos)
+        }
+        val clampedDays = durationDays.coerceIn(1, 3650)
+        val nowMs = zingTvTimeProvider()
+        val promoDurMs = if (video.hasKnownDuration && video.durationSec > 0L) {
+            video.durationSec * 1000L
+        } else {
+            30_000L
+        }.coerceAtLeast(1_000L)
+
+        val campaign = ZingTvBreakPromoCampaign(
+            id = "promo_${nowMs}_${video.id}",
+            video = video,
+            promoDurationMs = promoDurMs,
+            startedAtEpochMs = nowMs,
+            durationDays = clampedDays,
+            expiresAtEpochMs = nowMs + clampedDays.toLong() * ZingTvScheduler.DAY_MILLIS
+        )
+        zingTvLastExpiredPromoPrunedId = null
+        zingTvBreakPromoKey = null
+        zingTvBreakPromoFinishedKey = null
+
+        val seq = synchronized(prefLock) {
+            breakPromoWriteSeq += 1L
+            hasPendingBreakPromoOverride = true
+            pendingBreakPromoOverride = campaign
+            breakPromoWriteSeq
+        }
+
+        val updatedPrefs = state.preferences.copy(zingTvBreakPromo = campaign)
+        val snap = ZingTvScheduler.resolveAt(
+            nowEpochMs = nowMs,
+            library = library,
+            timeZone = zingTvTimeZone,
+            customSchedules = updatedPrefs.zingTvScheduledSlots,
+            activeBreakPromo = campaign
+        )
+        val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedPrefs.zingTvScheduledSlots, zingTvTimeZone)
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedPrefs.zingTvScheduledSlots, zingTvTimeZone)
+        _uiState.update {
+            it.copy(
+                preferences = updatedPrefs,
+                zingTvLibrary = library,
+                zingTvSnapshot = snap,
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide
+            )
+        }
+        viewModelScope.launch {
+            prefWriteMutex.withLock {
+                if (synchronized(prefLock) { breakPromoWriteSeq == seq }) {
+                    prefsRepo.saveZingTvBreakPromo(campaign)
+                }
+            }
+        }
+        if (state.isZingTvActive) {
+            syncZingTvScheduleNow()
+        }
+        val dayLabel = if (clampedDays == 1) "1 Day" else "$clampedDays Days"
+        showToast("Break promo active for $dayLabel: ${video.title}")
+        return campaign
+    }
+
+    fun clearBreakPromoCampaign() {
+        val state = _uiState.value
+        val previous = state.preferences.zingTvBreakPromo ?: return
+        zingTvBreakPromoKey = null
+        zingTvBreakPromoFinishedKey = null
+
+        val seq = synchronized(prefLock) {
+            breakPromoWriteSeq += 1L
+            hasPendingBreakPromoOverride = true
+            pendingBreakPromoOverride = null
+            breakPromoWriteSeq
+        }
+
+        val updatedPrefs = state.preferences.copy(zingTvBreakPromo = null)
+        val nowMs = zingTvTimeProvider()
+        val library = state.zingTvLibrary
+        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedPrefs.zingTvScheduledSlots, null)
+        val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedPrefs.zingTvScheduledSlots, zingTvTimeZone)
+        val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedPrefs.zingTvScheduledSlots, zingTvTimeZone)
+        _uiState.update {
+            it.copy(
+                preferences = updatedPrefs,
+                zingTvSnapshot = snap,
+                zingTvActiveWindow = win,
+                zingTvGuideEntries = guide
+            )
+        }
+        viewModelScope.launch {
+            prefWriteMutex.withLock {
+                if (synchronized(prefLock) { breakPromoWriteSeq == seq }) {
+                    prefsRepo.saveZingTvBreakPromo(null)
+                    cleanupUnusedScheduledCacheFile(previous.video.mediaUrl, updatedPrefs.zingTvScheduledSlots, null)
+                }
+            }
+        }
+        if (state.isZingTvActive) {
+            syncZingTvScheduleNow()
+        }
+        showToast("Break promo removed")
+    }
 
     fun scheduleCustomZingTvVideo(
         video: VideoItem,
@@ -1569,7 +1738,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         )
         val updatedSlots = (existing + slot).sortedBy { it.alignedStartEpochMs }
         val updatedPrefs = state.preferences.copy(zingTvScheduledSlots = updatedSlots)
-        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(updatedPrefs, nowMs)
+        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots, activePromo)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedSlots, zingTvTimeZone)
         val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedSlots, zingTvTimeZone)
         val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, updatedSlots)
@@ -1614,7 +1784,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val updatedSlots = state.preferences.zingTvScheduledSlots.filterNot { it.id == slotId }
         val updatedPrefs = state.preferences.copy(zingTvScheduledSlots = updatedSlots)
         val library = state.zingTvLibrary
-        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(updatedPrefs, nowMs)
+        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, updatedSlots, activePromo)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, updatedSlots, zingTvTimeZone)
         val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, updatedSlots, zingTvTimeZone)
         val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, updatedSlots)
@@ -1633,7 +1804,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch {
             prefsRepo.saveZingTvScheduledSlots(updatedSlots)
-            cleanupUnusedScheduledCacheFile(target.video.mediaUrl, updatedSlots)
+            cleanupUnusedScheduledCacheFile(target.video.mediaUrl, updatedSlots, updatedPrefs.zingTvBreakPromo)
         }
         if (state.isZingTvActive) {
             syncZingTvScheduleNow()
@@ -1641,8 +1812,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         showToast("Removed scheduled broadcast")
     }
 
-    private fun cleanupUnusedScheduledCacheFile(mediaUrl: String, remainingSlots: List<ZingTvScheduledSlot>) {
+    private fun cleanupUnusedScheduledCacheFile(
+        mediaUrl: String,
+        remainingSlots: List<ZingTvScheduledSlot>,
+        activeBreakPromo: ZingTvBreakPromoCampaign? = _uiState.value.preferences.zingTvBreakPromo
+    ) {
         if (remainingSlots.any { it.video.mediaUrl == mediaUrl }) return
+        if (activeBreakPromo?.video?.mediaUrl == mediaUrl) return
         val cacheDir = File(appContext.filesDir, "zing_tv_scheduled_media")
         val parsed = runCatching { Uri.parse(mediaUrl) }.getOrNull() ?: return
         if (parsed.scheme != "file") return
@@ -1855,6 +2031,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     pendingMaxConcurrentOverride = null
                 } else {
                     resolved = resolved.copy(maxConcurrentDownloads = targetMax)
+                }
+            }
+            if (hasPendingBreakPromoOverride) {
+                val targetPromo = pendingBreakPromoOverride
+                if (rawPrefs.zingTvBreakPromo == targetPromo) {
+                    hasPendingBreakPromoOverride = false
+                    pendingBreakPromoOverride = null
+                } else {
+                    resolved = resolved.copy(zingTvBreakPromo = targetPromo)
                 }
             }
             resolved
@@ -2505,7 +2690,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
         val tvLib = ZingTvScheduler.extractChannelLibrary(split.active)
         val nowMs = zingTvTimeProvider()
-        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(prefs, nowMs)
+        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots, activePromo)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
@@ -2541,7 +2727,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
         val tvLib = ZingTvScheduler.extractChannelLibrary(split.active)
         val nowMs = zingTvTimeProvider()
-        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(prefs, nowMs)
+        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots, activePromo)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
@@ -2583,7 +2770,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val filteredDeleted = filterDeletedVideosSync(split.deleted, _uiState.value.deletedSearchQuery)
         val tvLib = ZingTvScheduler.extractChannelLibrary(split.active)
         val nowMs = zingTvTimeProvider()
-        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(prefs, nowMs)
+        val tvSnap = ZingTvScheduler.resolveAt(nowMs, tvLib, zingTvTimeZone, prefs.zingTvScheduledSlots, activePromo)
         val tvWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         val tvGuide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, tvLib, prefs.zingTvScheduledSlots, zingTvTimeZone)
         _uiState.update { state ->
@@ -3287,6 +3475,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScrubbing = false
         zingTvLoadedVideoId = null
         zingTvWasInBreak = false
+        zingTvBreakPromoKey = null
+        zingTvBreakPromoFinishedKey = null
         zingKidsStreamResolveJob?.cancel()
         zingKidsLoadedVideoId = null
         zingKidsWasInBreak = false
@@ -3315,6 +3505,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScrubbing = false
         zingTvLoadedVideoId = null
         zingTvWasInBreak = false
+        zingTvBreakPromoKey = null
+        zingTvBreakPromoFinishedKey = null
 
         exoPlayer.playWhenReady = false
         exoPlayer.stop()
@@ -3375,6 +3567,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         isScrubbing = false
         zingTvLoadedVideoId = null
         zingTvWasInBreak = false
+        zingTvBreakPromoKey = null
+        zingTvBreakPromoFinishedKey = null
         zingKidsStreamResolveJob?.cancel()
         zingKidsLoadedVideoId = null
         zingKidsWasInBreak = false
@@ -3384,6 +3578,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val curBounds = ZingKidsScheduler.blockBoundsAt(nowMs, zingTvTimeZone)
         val curBlock = zingKidsBlocksByIndex[curBounds.blockIndex]
+        if (curBlock == null || curBlock.episodes.isEmpty()) {
+            zingKidsFailedBlocks.remove(curBounds.blockIndex)
+        }
 
         _uiState.update {
             it.copy(
@@ -3399,7 +3596,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsSeriesName = curBlock?.seriesName ?: it.zingKidsSeriesName
             )
         }
-        ensureZingKidsBlocksLoaded(nowMs)
+        ensureZingKidsBlocksLoaded(
+            nowMs = nowMs,
+            forceReloadCurrent = (curBlock == null || curBlock.episodes.isEmpty()) && zingKidsBlockLoadJob?.isActive != true
+        )
         syncZingKidsScheduleNow(forcePrepare = true)
     }
 
@@ -3829,8 +4029,25 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         zingKidsStreamResolveJob = viewModelScope.launch {
-            val resolved = zingKidsEpisodeFetcher.resolveStream(program, forceFresh = forceFresh)
+            var resolved = zingKidsEpisodeFetcher.resolveStream(program, forceFresh = forceFresh)
                 ?: if (!forceFresh) zingKidsEpisodeFetcher.resolveStream(program, forceFresh = true) else null
+
+            if (resolved == null) {
+                val curBounds = ZingKidsScheduler.blockBoundsAt(zingTvTimeProvider(), zingTvTimeZone)
+                val altEpisodes = zingKidsBlocksByIndex[curBounds.blockIndex]
+                    ?.episodes
+                    ?.filter { it.id != program.id && VideoDownloadManager.isYouTubeUrl(it.mediaUrl) }
+                    ?.take(4)
+                    .orEmpty()
+                for (altEp in altEpisodes) {
+                    if (!isActive) break
+                    val altStream = zingKidsEpisodeFetcher.resolveStream(altEp, forceFresh = false)
+                    if (altStream != null) {
+                        resolved = altStream
+                        break
+                    }
+                }
+            }
 
             val liveState = _uiState.value
             if (!liveState.isZingKidsActive || liveState.currentVideo?.id != program.id) {
@@ -3893,7 +4110,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val library = ZingTvScheduler.extractChannelLibrary(state.videos)
         val customSlots = state.preferences.zingTvScheduledSlots
         val nowMs = zingTvTimeProvider()
-        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(state.preferences, nowMs)
+        val snap = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots, activePromo)
         val win = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
         val guide = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
         val promo = ZingTvScheduler.resolveActivePromoOverlay(nowMs, customSlots)
@@ -3972,7 +4190,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
         val customSlots = state.preferences.zingTvScheduledSlots
         val nowMs = zingTvTimeProvider()
-        val snapshot = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots)
+        val activePromo = resolveActiveBreakPromoAndPrune(state.preferences, nowMs)
+        val snapshot = ZingTvScheduler.resolveAt(nowMs, library, zingTvTimeZone, customSlots, activePromo)
         val activeWin = ZingTvScheduler.resolveActiveWindowAt(nowMs, library, customSlots, zingTvTimeZone)
         val guideEntries = ZingTvScheduler.buildNineItemScheduleBar(nowMs, library, customSlots, zingTvTimeZone)
         val promoOverlay = ZingTvScheduler.resolveActivePromoOverlay(nowMs, customSlots)
@@ -4002,6 +4221,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.NoTvShows -> {
                 zingTvLoadedVideoId = null
                 zingTvWasInBreak = false
+                zingTvBreakPromoKey = null
+                zingTvBreakPromoFinishedKey = null
                 zingTvBufferingStallMs = 0L
                 if (exoPlayer.playbackState != Player.STATE_IDLE) {
                     exoPlayer.playWhenReady = false
@@ -4026,40 +4247,120 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.CommercialBreak -> {
                 val program = snapshot.program
                 val pausedMs = snapshot.pausedContentPositionMs
-                zingTvBufferingStallMs = 0L
-                if (zingTvLoadedVideoId == program.id) {
-                    if (!zingTvWasInBreak) {
+                val promoVideo = snapshot.activeBreakPromo
+                val promoKey = if (snapshot.isBreakPromoPlaying && promoVideo != null) {
+                    "${promoVideo.id}_b${snapshot.breakNumber}_${program.id}_${pausedMs}"
+                } else {
+                    null
+                }
+                zingTvWasInBreak = true
+
+                if (snapshot.isBreakPromoPlaying && promoVideo != null && promoKey != null) {
+                    zingTvLoadedVideoId = null
+                    zingTvBufferingStallMs = 0L
+                    val needsPromoLoad = zingTvBreakPromoKey != promoKey ||
+                        (zingTvBreakPromoFinishedKey != promoKey &&
+                            !_uiState.value.isPreviewFallbackMode &&
+                            exoPlayer.playbackState == Player.STATE_IDLE)
+
+                    if (needsPromoLoad && zingTvBreakPromoFinishedKey != promoKey) {
+                        zingTvBreakPromoKey = promoKey
+                        _uiState.update {
+                            it.copy(
+                                zingTvLibrary = library,
+                                zingTvSnapshot = snapshot,
+                                zingTvActiveWindow = activeWin,
+                                zingTvGuideEntries = guideEntries,
+                                zingTvPromoOverlay = promoOverlay,
+                                currentVideo = promoVideo,
+                                detectedPortrait = promoVideo.aspectHintPortrait,
+                                detectedAspectRatio = if (promoVideo.aspectHintPortrait) 9f / 16f else 16f / 9f,
+                                isPreviewFallbackMode = false,
+                                playbackErrorMessage = null,
+                                isPlayWhenReady = true,
+                                isBuffering = true
+                            )
+                        }
+                        prepareZingTvMedia(
+                            url = promoVideo.mediaUrl,
+                            positionMs = snapshot.breakPromoPositionMs,
+                            playWhenReady = true
+                        )
+                    } else {
+                        if (zingTvBreakPromoFinishedKey != promoKey &&
+                            !_uiState.value.isPreviewFallbackMode &&
+                            exoPlayer.playbackState == Player.STATE_READY
+                        ) {
+                            val driftMs = abs(exoPlayer.currentPosition - snapshot.breakPromoPositionMs)
+                            if (driftMs > 4_000L) {
+                                exoPlayer.seekTo(snapshot.breakPromoPositionMs)
+                            }
+                            if (!exoPlayer.playWhenReady) {
+                                exoPlayer.playWhenReady = true
+                                exoPlayer.play()
+                            }
+                        }
+                        _uiState.update {
+                            it.copy(
+                                zingTvLibrary = library,
+                                zingTvSnapshot = snapshot,
+                                zingTvActiveWindow = activeWin,
+                                zingTvGuideEntries = guideEntries,
+                                zingTvPromoOverlay = promoOverlay,
+                                currentVideo = promoVideo,
+                                isPlaying = if (it.isPreviewFallbackMode) true else it.isPlaying,
+                                isPlayWhenReady = true
+                            )
+                        }
+                    }
+                    _playbackProgress.value = PlaybackProgress(
+                        currentPositionSec = (snapshot.breakPromoPositionMs / 1000L).coerceAtLeast(0L),
+                        durationSec = (snapshot.breakPromoPlayableDurationMs / 1000L).coerceAtLeast(1L)
+                    )
+                } else {
+                    zingTvBufferingStallMs = 0L
+                    if (zingTvBreakPromoKey != null) {
+                        zingTvBreakPromoKey = null
+                        exoPlayer.playWhenReady = false
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                    } else if (zingTvLoadedVideoId == program.id) {
+                        if (exoPlayer.playWhenReady || exoPlayer.isPlaying) {
+                            exoPlayer.playWhenReady = false
+                            exoPlayer.pause()
+                        }
+                    } else {
+                        zingTvLoadedVideoId = null
                         exoPlayer.playWhenReady = false
                         exoPlayer.pause()
                     }
-                } else {
-                    zingTvLoadedVideoId = null
-                    exoPlayer.playWhenReady = false
-                    exoPlayer.pause()
-                }
-                zingTvWasInBreak = true
-                _uiState.update {
-                    it.copy(
-                        zingTvLibrary = library,
-                        zingTvSnapshot = snapshot,
-                        zingTvActiveWindow = activeWin,
-                        zingTvGuideEntries = guideEntries,
-                        zingTvPromoOverlay = promoOverlay,
-                        currentVideo = program,
-                        isPlaying = false,
-                        isPlayWhenReady = false,
-                        isBuffering = false
+                    _uiState.update {
+                        it.copy(
+                            zingTvLibrary = library,
+                            zingTvSnapshot = snapshot,
+                            zingTvActiveWindow = activeWin,
+                            zingTvGuideEntries = guideEntries,
+                            zingTvPromoOverlay = promoOverlay,
+                            currentVideo = program,
+                            isPreviewFallbackMode = false,
+                            playbackErrorMessage = null,
+                            isPlaying = false,
+                            isPlayWhenReady = false,
+                            isBuffering = false
+                        )
+                    }
+                    _playbackProgress.value = PlaybackProgress(
+                        currentPositionSec = (pausedMs / 1000L).coerceAtLeast(0L),
+                        durationSec = (snapshot.contentDurationMs / 1000L).coerceAtLeast(1L)
                     )
                 }
-                _playbackProgress.value = PlaybackProgress(
-                    currentPositionSec = (pausedMs / 1000L).coerceAtLeast(0L),
-                    durationSec = (snapshot.contentDurationMs / 1000L).coerceAtLeast(1L)
-                )
             }
 
             is ZingTvBroadcastSnapshot.Playing -> {
                 val program = snapshot.program
                 val targetPosMs = snapshot.contentPositionMs
+                zingTvBreakPromoKey = null
+                zingTvBreakPromoFinishedKey = null
                 val isNewProgram = zingTvLoadedVideoId != program.id
                 val needsLoad = isNewProgram || forcePrepare ||
                     (!_uiState.value.isPreviewFallbackMode && exoPlayer.playbackState == Player.STATE_IDLE)
@@ -4162,13 +4463,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.clearMediaItems()
         val uri = Uri.parse(url)
         val isHttp = uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)
-        if (isHttp && (headers.isNotEmpty() || !adaptiveAudioUrl.isNullOrBlank())) {
+        if (isHttp) {
             val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
                 ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             val extraHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
             val httpFactory = DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(20_000)
             if (extraHeaders.isNotEmpty()) {
                 httpFactory.setDefaultRequestProperties(extraHeaders)
             }

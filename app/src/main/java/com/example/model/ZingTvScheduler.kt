@@ -62,6 +62,24 @@ data class ZingTvGuideEntry(
     val isCustomScheduled: Boolean
 )
 
+data class ZingTvBreakPromoCampaign(
+    val id: String,
+    val video: VideoItem,
+    val promoDurationMs: Long,
+    val startedAtEpochMs: Long,
+    val durationDays: Int,
+    val expiresAtEpochMs: Long
+) {
+    fun isActiveAt(nowEpochMs: Long): Boolean =
+        durationDays >= 1 && nowEpochMs >= startedAtEpochMs && nowEpochMs < expiresAtEpochMs
+
+    fun remainingDaysRoundedUp(nowEpochMs: Long): Int {
+        val remainingMs = (expiresAtEpochMs - nowEpochMs).coerceAtLeast(0L)
+        if (remainingMs <= 0L) return 0
+        return ((remainingMs + 86_399_999L) / 86_400_000L).toInt().coerceAtLeast(1)
+    }
+}
+
 sealed interface ZingTvBroadcastSnapshot {
     val isMovieSlot: Boolean
 
@@ -87,7 +105,13 @@ sealed interface ZingTvBroadcastSnapshot {
         val contentDurationMs: Long,
         val remainingBreakMs: Long,
         val breakNumber: Int,
-        val totalBreaksInProgram: Int
+        val totalBreaksInProgram: Int,
+        val totalBreakDurationMs: Long = ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS,
+        val activeBreakPromo: VideoItem? = null,
+        val isBreakPromoPlaying: Boolean = false,
+        val breakPromoPositionMs: Long = 0L,
+        val breakPromoPlayableDurationMs: Long = 0L,
+        val isClosingInterlude: Boolean = false
     ) : ZingTvBroadcastSnapshot
 
     data class NoTvShows(
@@ -102,8 +126,12 @@ object ZingTvScheduler {
     const val COMMERCIAL_BREAK_DURATION_SEC: Long = 120L
     const val COMMERCIAL_BREAK_DURATION_MS: Long = COMMERCIAL_BREAK_DURATION_SEC * 1000L
     const val PRE_BREAK_BUMPER_WINDOW_MS: Long = 12_000L // Triggers 12s (within 10–15s) before every commercial break
+    const val HALF_HOUR_SLOT_SEC: Long = 1800L
+    const val HALF_HOUR_SLOT_MS: Long = HALF_HOUR_SLOT_SEC * 1000L
+    const val MAX_ALIGNED_MOVIE_SEC: Long = 10_800L // Movies up to 3 hours fit cleanly with breaks
+    const val DAY_MILLIS: Long = 86_400_000L
     private const val TARGET_CONTENT_CHUNK_SEC: Long = 540L // ~9 minutes between commercial breaks
-    private const val DEFAULT_TV_FALLBACK_SEC: Long = 1800L
+    private const val DEFAULT_TV_FALLBACK_SEC: Long = 1500L
     private const val DEFAULT_MOVIE_FALLBACK_SEC: Long = 5400L
 
     private val tvCueRegex = Regex(
@@ -249,13 +277,55 @@ object ZingTvScheduler {
         return result
     }
 
+    fun computeBreakPointsSecForSchedule(
+        contentDurationSec: Long,
+        type: ZingTvContentType
+    ): List<Long> {
+        val raw = computeBreakPointsSec(contentDurationSec)
+        if (type != ZingTvContentType.MOVIE || contentDurationSec <= 0L) {
+            return raw
+        }
+        val rawWithBreaksSec = contentDurationSec + raw.size * COMMERCIAL_BREAK_DURATION_SEC
+        if (contentDurationSec <= MAX_ALIGNED_MOVIE_SEC && rawWithBreaksSec > MAX_ALIGNED_MOVIE_SEC) {
+            val headroomSec = (MAX_ALIGNED_MOVIE_SEC - contentDurationSec).coerceAtLeast(0L)
+            val maxBreaks = (headroomSec / COMMERCIAL_BREAK_DURATION_SEC).toInt()
+            if (maxBreaks <= 0) return emptyList()
+            val result = ArrayList<Long>(maxBreaks)
+            var prev = 0L
+            for (i in 1..maxBreaks) {
+                val pt = ((contentDurationSec * i) / (maxBreaks + 1))
+                    .coerceIn(prev + 1L, contentDurationSec - (maxBreaks + 1 - i))
+                result.add(pt)
+                prev = pt
+            }
+            return result
+        }
+        return raw
+    }
+
+    fun rawProgramPlusBreaksDurationMs(
+        video: VideoItem,
+        type: ZingTvContentType
+    ): Long {
+        val contentSec = effectiveContentDurationSec(video, type)
+        val breakCount = computeBreakPointsSecForSchedule(contentSec, type).size
+        return contentSec * 1000L + breakCount * COMMERCIAL_BREAK_DURATION_MS
+    }
+
+    /**
+     * Rounds program + break runtime up to clean 30-minute (:00 / :30) broadcast slots so
+     * 20–25 min shows fit neatly into 30-min blocks and movies (up to 3 hours) end on :00 / :30.
+     */
     fun totalBroadcastSlotDurationMs(
         video: VideoItem,
         type: ZingTvContentType
     ): Long {
         val contentSec = effectiveContentDurationSec(video, type)
-        val breakCount = computeBreakPointsSec(contentSec).size
-        return contentSec * 1000L + breakCount * COMMERCIAL_BREAK_DURATION_MS
+        val breakCount = computeBreakPointsSecForSchedule(contentSec, type).size
+        val rawTotalSec = (contentSec + breakCount * COMMERCIAL_BREAK_DURATION_SEC).coerceAtLeast(1L)
+        val alignedSlotSec = ((rawTotalSec + HALF_HOUR_SLOT_SEC - 1L) / HALF_HOUR_SLOT_SEC)
+            .coerceAtLeast(1L) * HALF_HOUR_SLOT_SEC
+        return alignedSlotSec * 1000L
     }
 
     fun resolveActiveWindowAt(
@@ -580,7 +650,8 @@ object ZingTvScheduler {
         nowEpochMs: Long,
         library: ZingTvLibrary,
         timeZone: TimeZone = TimeZone.getDefault(),
-        customSchedules: List<ZingTvScheduledSlot> = emptyList()
+        customSchedules: List<ZingTvScheduledSlot> = emptyList(),
+        activeBreakPromo: ZingTvBreakPromoCampaign? = null
     ): ZingTvBroadcastSnapshot {
         val sortedCustom = if (customSchedules.size <= 1) {
             customSchedules
@@ -603,7 +674,10 @@ object ZingTvScheduler {
                 contentType = activeCustom.contentType,
                 isMovieSlot = activeCustom.contentType == ZingTvContentType.MOVIE,
                 elapsedInSlotMs = (nowEpochMs - activeCustom.alignedStartEpochMs).coerceAtLeast(0L),
-                upNextTitle = nextAfterCustom
+                upNextTitle = nextAfterCustom,
+                alignedSlotDurationMs = activeCustom.totalBroadcastDurationMs,
+                slotStartEpochMs = activeCustom.alignedStartEpochMs,
+                activeBreakPromo = activeBreakPromo
             )
         }
 
@@ -617,6 +691,7 @@ object ZingTvScheduler {
             timeInMillis = nowEpochMs
         }
         val today2000Ms = eightPmEpochMsForDay(todayCal)
+        val todayMidnightMs = midnightEpochMsForDay(todayCal)
         val todayDayKey = calendarDayKey(todayCal)
 
         val yesterdayCal = Calendar.getInstance(timeZone).apply {
@@ -638,7 +713,10 @@ object ZingTvScheduler {
                     contentType = ZingTvContentType.MOVIE,
                     isMovieSlot = true,
                     elapsedInSlotMs = nowEpochMs - yesterday2000Ms,
-                    upNextTitle = tvShows.firstOrNull()?.title
+                    upNextTitle = tvShows.firstOrNull()?.title,
+                    alignedSlotDurationMs = yesterdaySlotMs,
+                    slotStartEpochMs = yesterday2000Ms,
+                    activeBreakPromo = activeBreakPromo
                 )
             }
 
@@ -651,14 +729,17 @@ object ZingTvScheduler {
                     contentType = ZingTvContentType.MOVIE,
                     isMovieSlot = true,
                     elapsedInSlotMs = nowEpochMs - today2000Ms,
-                    upNextTitle = tvShows.firstOrNull()?.title
+                    upNextTitle = tvShows.firstOrNull()?.title,
+                    alignedSlotDurationMs = todaySlotMs,
+                    slotStartEpochMs = today2000Ms,
+                    activeBreakPromo = activeBreakPromo
                 )
             }
 
             lastMovieEndAnchorMs = when {
                 nowEpochMs >= todayMovieEndMs -> todayMovieEndMs
                 nowEpochMs >= yesterdayMovieEndMs -> yesterdayMovieEndMs
-                else -> 0L
+                else -> todayMidnightMs
             }
         }
 
@@ -687,16 +768,18 @@ object ZingTvScheduler {
             show to totalBroadcastSlotDurationMs(show, ZingTvContentType.TV_SHOW)
         }
         val totalLoopDurationMs = tvSlots.sumOf { it.second }.coerceAtLeast(1000L)
-        val loopAnchorMs = maxOf(lastMovieEndAnchorMs ?: 0L, lastCustomEndAnchorMs ?: 0L).coerceAtMost(nowEpochMs)
+        val baseClockAnchorMs = lastMovieEndAnchorMs ?: todayMidnightMs
+        val loopAnchorMs = maxOf(baseClockAnchorMs, lastCustomEndAnchorMs ?: baseClockAnchorMs).coerceAtMost(nowEpochMs)
         val rawElapsedSinceAnchor = (nowEpochMs - loopAnchorMs).coerceAtLeast(0L)
-        var loopPosMs = rawElapsedSinceAnchor % totalLoopDurationMs
+        val completedCycles = rawElapsedSinceAnchor / totalLoopDurationMs
+        var cursor = loopAnchorMs + completedCycles * totalLoopDurationMs
 
         for (idx in tvSlots.indices) {
             val (show, slotDurMs) = tvSlots[idx]
-            if (loopPosMs < slotDurMs || idx == tvSlots.lastIndex) {
-                val nextProgramStartMs = nowEpochMs + (slotDurMs - loopPosMs)
+            val slotEnd = cursor + slotDurMs
+            if (nowEpochMs < slotEnd || idx == tvSlots.lastIndex) {
                 val customNext = sortedCustom.firstOrNull {
-                    it.alignedStartEpochMs >= nowEpochMs && it.alignedStartEpochMs <= nextProgramStartMs
+                    it.alignedStartEpochMs >= nowEpochMs && it.alignedStartEpochMs <= slotEnd
                 }
                 val upNext = customNext?.video?.title ?: if (tvShows.size > 1) {
                     tvShows[(idx + 1) % tvShows.size].title
@@ -707,11 +790,14 @@ object ZingTvScheduler {
                     program = show,
                     contentType = ZingTvContentType.TV_SHOW,
                     isMovieSlot = false,
-                    elapsedInSlotMs = loopPosMs.coerceIn(0L, slotDurMs - 1L),
-                    upNextTitle = upNext
+                    elapsedInSlotMs = (nowEpochMs - cursor).coerceIn(0L, slotDurMs - 1L),
+                    upNextTitle = upNext,
+                    alignedSlotDurationMs = slotDurMs,
+                    slotStartEpochMs = cursor,
+                    activeBreakPromo = activeBreakPromo
                 )
             }
-            loopPosMs -= slotDurMs
+            cursor = slotEnd
         }
 
         return resolveSlotState(
@@ -719,7 +805,10 @@ object ZingTvScheduler {
             contentType = ZingTvContentType.TV_SHOW,
             isMovieSlot = false,
             elapsedInSlotMs = 0L,
-            upNextTitle = tvShows.getOrNull(1)?.title ?: tvShows.first().title
+            upNextTitle = tvShows.getOrNull(1)?.title ?: tvShows.first().title,
+            alignedSlotDurationMs = tvSlots.first().second,
+            slotStartEpochMs = nowEpochMs,
+            activeBreakPromo = activeBreakPromo
         )
     }
 
@@ -734,6 +823,7 @@ object ZingTvScheduler {
 
         val todayCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowEpochMs }
         val today2000Ms = eightPmEpochMsForDay(todayCal)
+        val todayMidnightMs = midnightEpochMsForDay(todayCal)
         val todayDayKey = calendarDayKey(todayCal)
 
         val yesterdayCal = Calendar.getInstance(timeZone).apply {
@@ -777,7 +867,7 @@ object ZingTvScheduler {
             lastMovieEndAnchorMs = when {
                 nowEpochMs >= todayMovieEndMs -> todayMovieEndMs
                 nowEpochMs >= yesterdayMovieEndMs -> yesterdayMovieEndMs
-                else -> 0L
+                else -> todayMidnightMs
             }
         }
 
@@ -787,7 +877,8 @@ object ZingTvScheduler {
             show to totalBroadcastSlotDurationMs(show, ZingTvContentType.TV_SHOW)
         }
         val totalLoopDurationMs = tvSlots.sumOf { it.second }.coerceAtLeast(1000L)
-        val loopAnchorMs = maxOf(lastMovieEndAnchorMs ?: 0L, lastCustomEndAnchorMs ?: 0L).coerceAtMost(nowEpochMs)
+        val baseClockAnchorMs = lastMovieEndAnchorMs ?: todayMidnightMs
+        val loopAnchorMs = maxOf(baseClockAnchorMs, lastCustomEndAnchorMs ?: baseClockAnchorMs).coerceAtMost(nowEpochMs)
         val rawElapsedSinceAnchor = (nowEpochMs - loopAnchorMs).coerceAtLeast(0L)
         val completedCycles = rawElapsedSinceAnchor / totalLoopDurationMs
         var cursor = loopAnchorMs + completedCycles * totalLoopDurationMs
@@ -815,11 +906,55 @@ object ZingTvScheduler {
         contentType: ZingTvContentType,
         isMovieSlot: Boolean,
         elapsedInSlotMs: Long,
-        upNextTitle: String?
+        upNextTitle: String?,
+        alignedSlotDurationMs: Long? = null,
+        slotStartEpochMs: Long? = null,
+        activeBreakPromo: ZingTvBreakPromoCampaign? = null
     ): ZingTvBroadcastSnapshot {
         val contentDurationSec = effectiveContentDurationSec(program, contentType)
         val contentDurationMs = contentDurationSec * 1000L
-        val breakPointsMs = computeBreakPointsSec(contentDurationSec).map { it * 1000L }
+        val breakPointsMs = computeBreakPointsSecForSchedule(contentDurationSec, contentType).map { it * 1000L }
+
+        fun buildCommercialBreakSnapshot(
+            pausedContentPositionMs: Long,
+            elapsedInBreakMs: Long,
+            totalBreakMs: Long,
+            breakNumber: Int,
+            totalBreaks: Int,
+            isClosingInterlude: Boolean
+        ): ZingTvBroadcastSnapshot.CommercialBreak {
+            val safeTotalBreakMs = totalBreakMs.coerceAtLeast(1_000L)
+            val safeElapsedMs = elapsedInBreakMs.coerceIn(0L, safeTotalBreakMs - 1L)
+            val remainingBreakMs = (safeTotalBreakMs - safeElapsedMs).coerceIn(1L, safeTotalBreakMs)
+
+            val promoCampaign = activeBreakPromo?.takeIf { campaign ->
+                val checkEpochMs = if (slotStartEpochMs != null) slotStartEpochMs + elapsedInSlotMs else campaign.startedAtEpochMs
+                campaign.isActiveAt(checkEpochMs)
+            }
+            val promoPlayableMs = if (promoCampaign != null) {
+                promoCampaign.promoDurationMs.coerceIn(1_000L, safeTotalBreakMs)
+            } else {
+                0L
+            }
+            val isPromoPlayingNow = promoCampaign != null && safeElapsedMs < promoPlayableMs
+
+            return ZingTvBroadcastSnapshot.CommercialBreak(
+                program = program,
+                contentType = contentType,
+                isMovieSlot = isMovieSlot,
+                pausedContentPositionMs = pausedContentPositionMs,
+                contentDurationMs = contentDurationMs,
+                remainingBreakMs = remainingBreakMs,
+                breakNumber = breakNumber,
+                totalBreaksInProgram = totalBreaks,
+                totalBreakDurationMs = safeTotalBreakMs,
+                activeBreakPromo = promoCampaign?.video,
+                isBreakPromoPlaying = isPromoPlayingNow,
+                breakPromoPositionMs = if (isPromoPlayingNow) safeElapsedMs else 0L,
+                breakPromoPlayableDurationMs = promoPlayableMs,
+                isClosingInterlude = isClosingInterlude
+            )
+        }
 
         var cursorContentMs = 0L
         var cursorSlotMs = 0L
@@ -849,21 +984,41 @@ object ZingTvScheduler {
             cursorContentMs = breakContentMs
 
             if (elapsedInSlotMs < cursorSlotMs + COMMERCIAL_BREAK_DURATION_MS) {
-                val remainingBreakMs = (cursorSlotMs + COMMERCIAL_BREAK_DURATION_MS - elapsedInSlotMs)
-                    .coerceIn(1L, COMMERCIAL_BREAK_DURATION_MS)
-                return ZingTvBroadcastSnapshot.CommercialBreak(
-                    program = program,
-                    contentType = contentType,
-                    isMovieSlot = isMovieSlot,
+                val elapsedInBreak = elapsedInSlotMs - cursorSlotMs
+                val totalBreaks = if (alignedSlotDurationMs != null &&
+                    alignedSlotDurationMs > contentDurationMs + breakPointsMs.size * COMMERCIAL_BREAK_DURATION_MS + 1_000L
+                ) {
+                    breakPointsMs.size + 1
+                } else {
+                    breakPointsMs.size
+                }
+                return buildCommercialBreakSnapshot(
                     pausedContentPositionMs = breakContentMs,
-                    contentDurationMs = contentDurationMs,
-                    remainingBreakMs = remainingBreakMs,
+                    elapsedInBreakMs = elapsedInBreak,
+                    totalBreakMs = COMMERCIAL_BREAK_DURATION_MS,
                     breakNumber = index + 1,
-                    totalBreaksInProgram = breakPointsMs.size
+                    totalBreaks = totalBreaks,
+                    isClosingInterlude = false
                 )
             }
             cursorSlotMs += COMMERCIAL_BREAK_DURATION_MS
             completedBreaks += 1
+        }
+
+        val finalChunkMs = (contentDurationMs - cursorContentMs).coerceAtLeast(0L)
+        val rawEndSlotMs = cursorSlotMs + finalChunkMs
+        val targetSlotEndMs = alignedSlotDurationMs ?: rawEndSlotMs
+        if (elapsedInSlotMs >= rawEndSlotMs && targetSlotEndMs > rawEndSlotMs + 1_000L) {
+            val closingTotalMs = (targetSlotEndMs - rawEndSlotMs).coerceAtLeast(1_000L)
+            val elapsedInClosingBreak = (elapsedInSlotMs - rawEndSlotMs).coerceAtLeast(0L)
+            return buildCommercialBreakSnapshot(
+                pausedContentPositionMs = contentDurationMs,
+                elapsedInBreakMs = elapsedInClosingBreak,
+                totalBreakMs = closingTotalMs,
+                breakNumber = breakPointsMs.size + 1,
+                totalBreaks = breakPointsMs.size + 1,
+                isClosingInterlude = true
+            )
         }
 
         val finalOffsetMs = cursorContentMs + (elapsedInSlotMs - cursorSlotMs)
@@ -924,8 +1079,7 @@ object ZingTvScheduler {
     }
 
     fun formatBreakCountdown(remainingBreakMs: Long): String {
-        val totalSeconds = ((remainingBreakMs.coerceAtLeast(0L) + 999L) / 1000L)
-            .coerceIn(0L, COMMERCIAL_BREAK_DURATION_SEC)
+        val totalSeconds = ((remainingBreakMs.coerceAtLeast(0L) + 999L) / 1000L).coerceAtLeast(0L)
         val mins = totalSeconds / 60L
         val secs = totalSeconds % 60L
         return "%02d:%02d".format(mins, secs)
@@ -1023,6 +1177,85 @@ object ZingTvScheduler {
         }.getOrElse { emptyList() }
     }
 
+    fun serializeBreakPromoCampaign(campaign: ZingTvBreakPromoCampaign?): String {
+        if (campaign == null) return ""
+        val v = campaign.video
+        return JSONObject().apply {
+            put("id", campaign.id)
+            put("promoDurationMs", campaign.promoDurationMs)
+            put("startedAtEpochMs", campaign.startedAtEpochMs)
+            put("durationDays", campaign.durationDays)
+            put("expiresAtEpochMs", campaign.expiresAtEpochMs)
+            put("videoId", v.id)
+            put("title", v.title)
+            put("folderName", v.folderName)
+            put("isRecent", v.isRecent)
+            put("mediaUrl", v.mediaUrl)
+            put("durationSec", v.durationSec)
+            put("durationText", v.durationText)
+            put("hasKnownDuration", v.hasKnownDuration)
+            put("fallbackCaption", v.fallbackCaption)
+            put("aspectHintPortrait", v.aspectHintPortrait)
+            put("isDeviceVideo", v.isDeviceVideo)
+            put("relativePath", v.relativePath ?: JSONObject.NULL)
+        }.toString()
+    }
+
+    fun deserializeBreakPromoCampaign(raw: String?): ZingTvBreakPromoCampaign? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val id = obj.optString("id")
+            val mediaUrl = obj.optString("mediaUrl")
+            val durationDays = obj.optInt("durationDays", 0)
+            if (id.isBlank() || mediaUrl.isBlank() || durationDays < 1) return null
+
+            val videoId = obj.optString("videoId", id)
+            val title = obj.optString("title", "Channel Promo")
+            val durSec = obj.optLong("durationSec", 30L).coerceAtLeast(0L)
+            val durText = obj.optString("durationText", formatDurationClock(durSec))
+            val isDevice = obj.optBoolean("isDeviceVideo", true)
+            val hasKnownDuration = obj.optBoolean("hasKnownDuration", durSec > 0L)
+            val thumbnail = if (isDevice) {
+                ThumbnailSource.LocalVideoUri(Uri.parse(mediaUrl))
+            } else {
+                ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO)
+            }
+            val relPath = if (obj.isNull("relativePath")) null else obj.optString("relativePath").takeIf { it.isNotBlank() }
+
+            val video = VideoItem(
+                id = videoId,
+                title = title,
+                folderName = obj.optString("folderName", "Promo"),
+                isRecent = obj.optBoolean("isRecent", true),
+                durationSec = durSec,
+                durationText = durText,
+                aspectHintPortrait = obj.optBoolean("aspectHintPortrait", false),
+                mediaUrl = mediaUrl,
+                thumbnail = thumbnail,
+                fallbackCaption = obj.optString("fallbackCaption", title),
+                isDeviceVideo = isDevice,
+                hasKnownDuration = hasKnownDuration,
+                relativePath = relPath
+            )
+            val startedAt = obj.optLong("startedAtEpochMs", 0L)
+            val expiresAt = obj.optLong("expiresAtEpochMs", startedAt + durationDays * DAY_MILLIS)
+            val promoDurationMs = obj.optLong(
+                "promoDurationMs",
+                if (durSec > 0L) durSec * 1000L else 30_000L
+            ).coerceAtLeast(1_000L)
+
+            ZingTvBreakPromoCampaign(
+                id = id,
+                video = video,
+                promoDurationMs = promoDurationMs,
+                startedAtEpochMs = startedAt,
+                durationDays = durationDays,
+                expiresAtEpochMs = expiresAt
+            )
+        }.getOrNull()
+    }
+
     private fun pickDailyMovie(movies: List<VideoItem>, dayKey: Long): VideoItem {
         val idx = (((dayKey % movies.size) + movies.size) % movies.size).toInt()
         return movies[idx]
@@ -1031,6 +1264,15 @@ object ZingTvScheduler {
     private fun eightPmEpochMsForDay(source: Calendar): Long {
         return (source.clone() as Calendar).apply {
             set(Calendar.HOUR_OF_DAY, 20)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    private fun midnightEpochMsForDay(source: Calendar): Long {
+        return (source.clone() as Calendar).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)

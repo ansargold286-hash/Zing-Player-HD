@@ -69,4 +69,7 @@
     <string name="zing_kids_watermark_desc">Zing Kids channel logo watermark</string>
     <string name="zing_kids_loading">Curating 3-hour YouTube cartoon block…</string>
     <string name="zing_kids_retry">Retry</string>
+    <string name="tv_schedule_promo_button">Promo</string>
+    <string name="tv_promo_panel_title">Commercial Break Promo</string>
+    <string name="zing_tv_break_promo_badge">AD • PROMO</string>
 </resources>
