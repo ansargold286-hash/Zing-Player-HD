@@ -855,16 +855,22 @@ class ExampleUnitTest {
         assertEquals("s20", at1200.program.id)
         assertEquals(0L, at1200.contentPositionMs)
 
-        // Inside show20 final content chunk (before 12:24:00): msUntilNextBreak == null, no spurious break bumper
-        val at1220 = ZingTvScheduler.resolveAt(utcAt(12, 20, 0), lib, tz) as ZingTvBroadcastSnapshot.Playing
+        // Inside show20's 2nd evenly-distributed break (12:18:20–12:23:20): totalBreaks == 2, 05:00 each
+        val at1220 = ZingTvScheduler.resolveAt(utcAt(12, 20, 0), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
         assertEquals("s20", at1220.program.id)
-        assertNull(at1220.msUntilNextBreak)
-        assertFalse(at1220.isPreBreakBumperActive)
+        assertFalse(at1220.isClosingInterlude)
+        assertEquals(2, at1220.breakNumber)
+        assertEquals(2, at1220.totalBreaksInProgram)
+        assertEquals(300_000L, at1220.totalBreakDurationMs)
+        assertEquals("03:20", ZingTvScheduler.formatBreakCountdown(at1220.remainingBreakMs))
 
-        // Closing break fill 12:24:00–12:30:00
-        val at1225 = ZingTvScheduler.resolveAt(utcAt(12, 25, 0), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
-        assertTrue(at1225.isClosingInterlude)
-        assertEquals("05:00", ZingTvScheduler.formatBreakCountdown(at1225.remainingBreakMs))
+        // Final part of show20 (12:23:20–12:30:00) plays cleanly up to 12:30:00 with NO 3rd closing break
+        val at1225 = ZingTvScheduler.resolveAt(utcAt(12, 25, 0), lib, tz) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("s20", at1225.program.id)
+        assertNull(at1225.msUntilNextBreak)
+        assertFalse(at1225.isPreBreakBumperActive)
+        assertEquals(2, at1225.totalBreaksInProgram)
+        assertEquals(900_000L, at1225.contentPositionMs)
 
         val at1230 = ZingTvScheduler.resolveAt(utcAt(12, 30, 0), lib, tz) as ZingTvBroadcastSnapshot.Playing
         assertEquals("s25", at1230.program.id)
@@ -940,7 +946,7 @@ class ExampleUnitTest {
         val lib = ZingTvScheduler.extractChannelLibrary(listOf(show))
         val break1StartMs = utcDayHour(11, 12, 6, 40)
 
-        // At 0:00 into the 2:00 break -> Promo plays with background timer at 02:00
+        // At 0:00 into the 5:00 distributed break -> Promo plays with background timer at 05:00
         val atBreak0 = ZingTvScheduler.resolveAt(
             nowEpochMs = break1StartMs,
             library = lib,
@@ -950,9 +956,9 @@ class ExampleUnitTest {
         assertTrue(atBreak0.isBreakPromoPlaying)
         assertEquals("promo_ad_1", atBreak0.activeBreakPromo?.id)
         assertEquals(0L, atBreak0.breakPromoPositionMs)
-        assertEquals(120_000L, atBreak0.remainingBreakMs)
+        assertEquals(300_000L, atBreak0.remainingBreakMs)
 
-        // At 0:15 into break -> Promo continues at 15s; background timer is already at 01:45
+        // At 0:15 into break -> Promo continues at 15s; background timer is already at 04:45
         val atBreak15 = ZingTvScheduler.resolveAt(
             nowEpochMs = break1StartMs + 15_000L,
             library = lib,
@@ -961,9 +967,9 @@ class ExampleUnitTest {
         ) as ZingTvBroadcastSnapshot.CommercialBreak
         assertTrue(atBreak15.isBreakPromoPlaying)
         assertEquals(15_000L, atBreak15.breakPromoPositionMs)
-        assertEquals(105_000L, atBreak15.remainingBreakMs)
+        assertEquals(285_000L, atBreak15.remainingBreakMs)
 
-        // At 0:30 into break -> Promo ended; bumper screen shows remaining 01:30 countdown!
+        // At 0:30 into break -> Promo ended; bumper screen shows remaining 04:30 countdown!
         val atBreak30 = ZingTvScheduler.resolveAt(
             nowEpochMs = break1StartMs + 30_000L,
             library = lib,
@@ -971,12 +977,12 @@ class ExampleUnitTest {
             activeBreakPromo = campaign
         ) as ZingTvBroadcastSnapshot.CommercialBreak
         assertFalse(atBreak30.isBreakPromoPlaying)
-        assertEquals(90_000L, atBreak30.remainingBreakMs)
-        assertEquals("01:30", ZingTvScheduler.formatBreakCountdown(atBreak30.remainingBreakMs))
+        assertEquals(270_000L, atBreak30.remainingBreakMs)
+        assertEquals("04:30", ZingTvScheduler.formatBreakCountdown(atBreak30.remainingBreakMs))
 
-        // At 2:00 (break ends) -> Show resumes at exact paused timestamp (400_000ms)
+        // At 5:00 (break ends) -> Show resumes at exact paused timestamp (400_000ms)
         val afterBreak = ZingTvScheduler.resolveAt(
-            nowEpochMs = break1StartMs + 120_000L,
+            nowEpochMs = break1StartMs + 300_000L,
             library = lib,
             timeZone = tz,
             activeBreakPromo = campaign
@@ -994,7 +1000,7 @@ class ExampleUnitTest {
         ) as ZingTvBroadcastSnapshot.CommercialBreak
         assertFalse(afterExpiry.isBreakPromoPlaying)
         assertNull(afterExpiry.activeBreakPromo)
-        assertEquals(120_000L, afterExpiry.remainingBreakMs)
+        assertEquals(300_000L, afterExpiry.remainingBreakMs)
     }
 
     @Test
@@ -1014,9 +1020,9 @@ class ExampleUnitTest {
             hasKnownDuration = true
         )
 
-        val v0 = plVideo("yt0", "Cartoon Ep 1", 600L) // 10 min -> 2 breaks (4m) = 14 min slot
-        val v1 = plVideo("yt1", "Cartoon Ep 2", 300L) // 5 min -> 1 break (2m) = 7 min slot
-        val v2 = plVideo("yt2", "Cartoon Ep 3", 180L) // 3 min -> 0 breaks = 3 min slot
+        val v0 = plVideo("yt0", "Cartoon Ep 1", 600L) // 10 min uninterrupted slot
+        val v1 = plVideo("yt1", "Cartoon Ep 2", 300L) // 5 min uninterrupted slot
+        val v2 = plVideo("yt2", "Cartoon Ep 3", 180L) // 3 min uninterrupted slot
 
         val startEpoch = 1_765_454_400_000L // exact clean timestamp
         val schedule = ZingKidsPlaylistSchedule(
@@ -1030,9 +1036,9 @@ class ExampleUnitTest {
         val d0 = ZingKidsScheduler.playlistSlotDurationMs(v0)
         val d1 = ZingKidsScheduler.playlistSlotDurationMs(v1)
         val d2 = ZingKidsScheduler.playlistSlotDurationMs(v2)
-        assertTrue(d0 > 600_000L)
-        assertEquals(420_000L, d1) // 5m content + 2m break
-        assertEquals(300_000L, d2) // 3m content + 2m break
+        assertEquals(600_000L, d0)
+        assertEquals(300_000L, d1)
+        assertEquals(180_000L, d2)
 
         val totalCycleMs = d0 + d1 + d2
 
@@ -1083,6 +1089,176 @@ class ExampleUnitTest {
         assertEquals(1, guide.count { it.isLiveNow })
         assertEquals(4, guide.count { !it.isPast && !it.isLiveNow })
         assertEquals("yt0", guide.first { it.isLiveNow }.program.id)
+    }
+
+    @Test
+    fun zingKidsSingleWatchVideoLoopsContinuouslyAndPreservesAnchorAcrossEdits() {
+        fun watchItem(id: String, title: String, durSec: Long) = VideoItem(
+            id = id,
+            title = title,
+            folderName = "Zing Kids Links",
+            isRecent = true,
+            durationSec = durSec,
+            durationText = formatDurationClock(durSec),
+            aspectHintPortrait = false,
+            mediaUrl = "https://www.youtube.com/watch?v=$id",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = title,
+            isDeviceVideo = false,
+            hasKnownDuration = true
+        )
+
+        val single = watchItem("single00001", "Solo Cartoon Watch", 120L)
+        val startMs = 1_765_454_400_000L
+        val singleSchedule = ZingKidsPlaylistSchedule(
+            playlistUrl = single.mediaUrl,
+            playlistId = "zing_kids_custom_watch_links",
+            playlistTitle = "Zing Kids Links",
+            updatedAtEpochMs = startMs,
+            episodes = listOf(single)
+        )
+
+        val midCycle = ZingKidsScheduler.resolveAt(
+            nowEpochMs = startMs + 45_000L,
+            blocksByIndex = emptyMap(),
+            timeZone = TimeZone.getTimeZone("UTC"),
+            customPlaylist = singleSchedule
+        ) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("single00001", midCycle.program.id)
+        assertEquals(45_000L, midCycle.contentPositionMs)
+        assertEquals(0, midCycle.totalBreaksInProgram)
+        assertNull(midCycle.msUntilNextBreak)
+        assertFalse(midCycle.isPreBreakBumperActive)
+
+        // Exact cycle boundary after 7 full loops -> cleanly resets to position 0
+        val cycle7 = ZingKidsScheduler.resolveAt(
+            nowEpochMs = startMs + (7L * 120_000L),
+            blocksByIndex = emptyMap(),
+            timeZone = TimeZone.getTimeZone("UTC"),
+            customPlaylist = singleSchedule
+        ) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("single00001", cycle7.program.id)
+        assertEquals(0L, cycle7.contentPositionMs)
+
+        // Adding a 2nd link while preserving elapsed playback offset of item #0
+        val second = watchItem("second00002", "Second Watch", 180L)
+        val editNowMs = startMs + 45_000L
+        val anchoredForTwo = ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+            nowEpochMs = editNowMs,
+            targetIndex = 0,
+            elapsedInSlotMs = 45_000L,
+            episodes = listOf(single, second)
+        )
+        val twoSchedule = singleSchedule.copy(
+            updatedAtEpochMs = anchoredForTwo,
+            episodes = listOf(single, second)
+        )
+        val resolvedSlot = ZingKidsScheduler.resolvePlaylistSlotAt(editNowMs, twoSchedule)
+        assertNotNull(resolvedSlot)
+        assertEquals(0, resolvedSlot!!.first)
+        assertEquals("single00001", resolvedSlot.second.program.id)
+        assertEquals(45_000L, editNowMs - resolvedSlot.second.startEpochMs)
+    }
+
+    @Test
+    fun zingTvThirtyMinuteSlotsUseTwoDistributedBreaksAndTwelveSecondEndingTeaser() {
+        val tz = TimeZone.getTimeZone("UTC")
+        fun utcAt(hour: Int, minute: Int = 0, second: Int = 0): Long {
+            return Calendar.getInstance(tz).apply {
+                set(2026, Calendar.DECEMBER, 11, hour, minute, second)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        fun show(id: String, title: String, durSec: Long) = VideoItem(
+            id = id,
+            title = title,
+            folderName = "TV Shows",
+            isRecent = true,
+            durationSec = durSec,
+            durationText = formatDurationClock(durSec),
+            aspectHintPortrait = false,
+            mediaUrl = "content://media/external/video/media/$id",
+            thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+            fallbackCaption = title,
+            isDeviceVideo = true,
+            hasKnownDuration = true
+        )
+
+        // 25-min show (1500s) -> 5-min remaining -> 2 breaks of 2m30s (150s) each -> ends at 12:30:00
+        // 27-min show (1620s) -> 3-min remaining -> 2 breaks of 1m30s (90s) each -> ends at 13:00:00
+        val show25 = show("s25", "Evening Drama Ep 1", 1500L)
+        val show27 = show("s27", "Midnight Mystery Ep 2", 1620L)
+        assertEquals(1_800_000L, ZingTvScheduler.totalBroadcastSlotDurationMs(show25, ZingTvContentType.TV_SHOW))
+        assertEquals(1_800_000L, ZingTvScheduler.totalBroadcastSlotDurationMs(show27, ZingTvContentType.TV_SHOW))
+
+        val lib = ZingTvScheduler.extractChannelLibrary(listOf(show25, show27))
+
+        // Break #1 for show25 starts at 500s (12:08:20), lasts 2m30s (150s) until 12:10:50
+        val b1Start = ZingTvScheduler.resolveAt(utcAt(12, 8, 20), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
+        assertEquals(1, b1Start.breakNumber)
+        assertEquals(2, b1Start.totalBreaksInProgram)
+        assertEquals(150_000L, b1Start.totalBreakDurationMs)
+        assertEquals("02:30", ZingTvScheduler.formatBreakCountdown(b1Start.remainingBreakMs))
+        assertFalse(b1Start.isClosingInterlude)
+
+        // Ending teaser is 12s (within 10–15s, never 60s) from near the climax/ending scene (~88%)
+        assertTrue(b1Start.isEndingTeaserPlaying)
+        assertEquals(12_000L, b1Start.endingTeaserDurationMs)
+        assertEquals(1_320_000L, b1Start.endingTeaserStartMs)
+        assertEquals(1_320_000L, b1Start.endingTeaserPositionMs)
+
+        // At 11s into break -> still in 12s teaser; at 12s -> teaser ends cleanly while countdown stays synced
+        val b1At11s = ZingTvScheduler.resolveAt(utcAt(12, 8, 31), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
+        assertTrue(b1At11s.isEndingTeaserPlaying)
+        assertEquals(1_331_000L, b1At11s.endingTeaserPositionMs)
+
+        val b1At12s = ZingTvScheduler.resolveAt(utcAt(12, 8, 32), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
+        assertFalse(b1At12s.isEndingTeaserPlaying)
+        assertEquals("02:18", ZingTvScheduler.formatBreakCountdown(b1At12s.remainingBreakMs))
+
+        // Break #2 starts at 500 + 150 + 500 = 1150s (12:19:10), lasts 2m30s until 12:21:40
+        val b2Start = ZingTvScheduler.resolveAt(utcAt(12, 19, 10), lib, tz) as ZingTvBroadcastSnapshot.CommercialBreak
+        assertEquals(2, b2Start.breakNumber)
+        assertEquals(2, b2Start.totalBreaksInProgram)
+        assertEquals("02:30", ZingTvScheduler.formatBreakCountdown(b2Start.remainingBreakMs))
+
+        // At 12:29:59 -> final second of show25 Part 3 (1499s content, NO 3rd break); at 12:30:00 -> show27 starts
+        val endOfShow25 = ZingTvScheduler.resolveAt(utcAt(12, 29, 59), lib, tz) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("s25", endOfShow25.program.id)
+        assertEquals(1_499_000L, endOfShow25.contentPositionMs)
+        assertEquals(2, endOfShow25.totalBreaksInProgram)
+
+        val nextSlotStart = ZingTvScheduler.resolveAt(utcAt(12, 30, 0), lib, tz) as ZingTvBroadcastSnapshot.Playing
+        assertEquals("s27", nextSlotStart.program.id)
+        assertEquals(0L, nextSlotStart.contentPositionMs)
+
+        // Verify Break Promo plays FIRST during Break #1 (0..30s), then 12s Ending Teaser plays (30..42s), then countdown!
+        val promoVideo = show("promo_1", "New Drama Promo", 30L)
+        val campaign = ZingTvBreakPromoCampaign(
+            id = "c1",
+            video = promoVideo,
+            promoDurationMs = 30_000L,
+            startedAtEpochMs = utcAt(12, 0, 0),
+            durationDays = 1,
+            expiresAtEpochMs = utcAt(12, 0, 0) + ZingTvScheduler.DAY_MILLIS
+        )
+        val atPromoStart = ZingTvScheduler.resolveAt(utcAt(12, 8, 20), lib, tz, activeBreakPromo = campaign)
+            as ZingTvBroadcastSnapshot.CommercialBreak
+        assertTrue(atPromoStart.isBreakPromoPlaying)
+        assertFalse(atPromoStart.isEndingTeaserPlaying)
+
+        val atTeaserAfterPromo = ZingTvScheduler.resolveAt(utcAt(12, 8, 50), lib, tz, activeBreakPromo = campaign)
+            as ZingTvBroadcastSnapshot.CommercialBreak
+        assertFalse(atTeaserAfterPromo.isBreakPromoPlaying)
+        assertTrue(atTeaserAfterPromo.isEndingTeaserPlaying)
+        assertEquals("02:00", ZingTvScheduler.formatBreakCountdown(atTeaserAfterPromo.remainingBreakMs))
+
+        val afterTeaser = ZingTvScheduler.resolveAt(utcAt(12, 9, 2), lib, tz, activeBreakPromo = campaign)
+            as ZingTvBroadcastSnapshot.CommercialBreak
+        assertFalse(afterTeaser.isBreakPromoPlaying)
+        assertFalse(afterTeaser.isEndingTeaserPlaying)
+        assertEquals("01:48", ZingTvScheduler.formatBreakCountdown(afterTeaser.remainingBreakMs))
     }
 }
 

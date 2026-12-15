@@ -47,8 +47,10 @@
     <string name="zing_tv_subtitle">24/7 Live Broadcast • TV Shows All Day &amp; Movies at 8 PM</string>
     <string name="zing_tv_live_badge">LIVE</string>
     <string name="zing_tv_watermark_desc">Zing TV channel logo watermark</string>
-    <string name="zing_tv_break_headline">COMMERCIAL BREAK</string>
+    <string name="zing_tv_break_headline">BREAK</string>
     <string name="zing_tv_break_subtext">Your program will resume shortly</string>
+    <string name="zing_tv_break_teaser_badge">COMING UP NEAR THE END</string>
+    <string name="zing_tv_break_teaser_hint">Ending Scene Preview</string>
     <string name="zing_tv_no_shows">No TV shows detected on device yet</string>
     <string name="zing_tv_rotate_to_landscape">Rotate to 16:9 landscape</string>
     <string name="zing_tv_rotate_to_portrait">Rotate to 9:16 portrait</string>
@@ -72,12 +74,18 @@
     <string name="tv_schedule_promo_button">Promo</string>
     <string name="tv_promo_panel_title">Commercial Break Promo</string>
     <string name="zing_tv_break_promo_badge">AD • PROMO</string>
-    <string name="zing_kids_playlist_button">Playlist</string>
-    <string name="zing_kids_playlist_dialog_title">Zing Kids YouTube Playlist</string>
-    <string name="zing_kids_playlist_dialog_subtitle">Paste a YouTube playlist URL to auto-build the timetable and loop all videos continuously until updated.</string>
-    <string name="zing_kids_playlist_url_hint">https://youtube.com/playlist?list=…</string>
+    <string name="zing_kids_playlist_button">Video Links</string>
+    <string name="zing_kids_playlist_dialog_title">Zing Kids Video Links</string>
+    <string name="zing_kids_playlist_dialog_subtitle">Add any YouTube watch or playlist URLs to loop continuously on Zing Kids. Edit or delete any saved link anytime.</string>
+    <string name="zing_kids_playlist_url_hint">https://www.youtube.com/watch?v=…</string>
     <string name="zing_kids_playlist_paste">Paste</string>
-    <string name="zing_kids_playlist_submit">Load &amp; Loop</string>
+    <string name="zing_kids_playlist_submit">Add &amp; Save</string>
+    <string name="zing_kids_playlist_save_edit">Save Update</string>
+    <string name="zing_kids_playlist_cancel_edit">Cancel Edit</string>
     <string name="zing_kids_playlist_reset_ai">Use 3h AI Blocks</string>
-    <string name="cd_zing_kids_playlist">Set or update Zing Kids YouTube playlist</string>
+    <string name="cd_zing_kids_playlist">Add, edit, or delete Zing Kids YouTube video links</string>
+    <string name="cd_zing_kids_edit_link">Edit YouTube video link</string>
+    <string name="cd_zing_kids_delete_link">Delete YouTube video link</string>
+    <string name="zing_kids_offline_title">Internet Connection Required</string>
+    <string name="zing_kids_offline_subtitle">Connect to Wi-Fi or mobile data to stream Zing Kids live. Your saved video links remain safely stored.</string>
 </resources>

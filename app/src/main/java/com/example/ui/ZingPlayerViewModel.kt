@@ -9,6 +9,10 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -258,6 +262,9 @@ data class ZingUiState(
     val zingKidsPlaylistUrl: String? = null,
     val zingKidsPlaylistTitle: String? = null,
     val zingKidsPlaylistVideoCount: Int = 0,
+    val zingKidsSavedVideos: List<VideoItem> = emptyList(),
+    val zingKidsEditingItemId: String? = null,
+    val zingKidsIsOffline: Boolean = false,
     val zingKidsIsUpdatingPlaylist: Boolean = false,
     val zingKidsPlaylistError: String? = null,
     val showZingKidsPlaylistDialog: Boolean = false
@@ -388,6 +395,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             playlistUrlOrId = url
         )
     }
+    private var zingKidsWatchMetadataResolver: suspend (String) -> YouTubePlaylistEntry? = { url ->
+        VideoDownloadManager.resolveYouTubeWatchVideoMetadata(
+            context = appContext,
+            watchUrlOrId = url
+        )
+    }
+    private var zingKidsInternetCheck: () -> Boolean = ::isSystemInternetConnected
+    private var zingKidsNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val zingKidsBlocksByIndex = LinkedHashMap<Long, ZingKidsBlockSchedule>()
     private val zingKidsInFlightBlockIndices = HashSet<Long>()
     private val zingKidsFailedBlocks = HashMap<Long, String>()
@@ -395,9 +410,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var zingKidsPlaylistLoadJob: Job? = null
     private var zingKidsStreamResolveJob: Job? = null
     private var zingKidsLoadedVideoId: String? = null
+    private var zingKidsLoadedSlotStartMs: Long = Long.MIN_VALUE
     private var zingKidsWasInBreak: Boolean = false
     private var zingKidsBufferingStallMs: Long = 0L
     private var zingKidsResolvingVideoId: String? = null
+    private var zingKidsItemSeq: Long = 0L
     private val zingKidsResolvedStreamsById = HashMap<String, CachedResolvedKidsStream>()
     private val zingKidsRetriedVideoIds = HashSet<String>()
     private var zingKidsHomePrefetchRequested: Boolean = false
@@ -427,6 +444,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             if (realDurationSec != _playbackProgress.value.durationSec) {
                 _playbackProgress.update { it.copy(durationSec = realDurationSec) }
             }
+            if (playbackState == Player.STATE_READY && !_uiState.value.isPreviewFallbackMode) {
+                val curState = _uiState.value
+                if (curState.isZingKidsActive) {
+                    reconcileActiveKidsPlaylistDurationFromPlayer()
+                }
+            }
             if (playbackState == Player.STATE_ENDED && !_uiState.value.isPreviewFallbackMode) {
                 val curState = _uiState.value
                 if (curState.isZingTvActive) {
@@ -438,7 +461,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     syncZingTvScheduleNow()
                 } else if (curState.isZingKidsActive) {
-                    syncZingKidsScheduleNow()
+                    handleZingKidsVideoEnded()
                 } else if (curState.isShortsActive) {
                     handleShortVideoEnded()
                 } else if (curState.repeatMode == Player.REPEAT_MODE_OFF) {
@@ -598,12 +621,16 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             zingKidsPlaylistUrl = customKidsPlaylist?.playlistUrl,
                             zingKidsPlaylistTitle = customKidsPlaylist?.playlistTitle,
                             zingKidsPlaylistVideoCount = customKidsPlaylist?.episodes?.size ?: 0,
+                            zingKidsSavedVideos = customKidsPlaylist?.episodes.orEmpty(),
+                            zingKidsEditingItemId = state.zingKidsEditingItemId?.takeIf { editId ->
+                                customKidsPlaylist?.episodes?.any { it.id == editId } == true
+                            },
                             zingKidsSeriesName = customKidsPlaylist?.playlistTitle ?: state.zingKidsSeriesName,
                             zingKidsSnapshot = updatedKidsSnap ?: state.zingKidsSnapshot,
                             zingKidsActiveWindow = updatedKidsWin ?: state.zingKidsActiveWindow,
                             zingKidsGuideEntries = updatedKidsGuide ?: state.zingKidsGuideEntries,
                             zingKidsAiNotice = if (customKidsPlaylist != null) {
-                                "Playlist Loop • ${customKidsPlaylist.episodes.size} Videos • Auto Schedule"
+                                "Unlimited Loop • ${customKidsPlaylist.episodes.size} Saved Video${if (customKidsPlaylist.episodes.size == 1) "" else "s"} • Live Schedule"
                             } else {
                                 state.zingKidsAiNotice
                             }
@@ -619,6 +646,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             zingKidsPlaylistUrl = customKidsPlaylist?.playlistUrl,
                             zingKidsPlaylistTitle = customKidsPlaylist?.playlistTitle,
                             zingKidsPlaylistVideoCount = customKidsPlaylist?.episodes?.size ?: 0,
+                            zingKidsSavedVideos = customKidsPlaylist?.episodes.orEmpty(),
+                            zingKidsEditingItemId = state.zingKidsEditingItemId?.takeIf { editId ->
+                                customKidsPlaylist?.episodes?.any { it.id == editId } == true
+                            },
                             zingKidsSeriesName = if (kidsPlaylistChanged) {
                                 customKidsPlaylist?.playlistTitle
                             } else {
@@ -626,7 +657,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             },
                             zingKidsSnapshot = updatedKidsSnap ?: state.zingKidsSnapshot,
                             zingKidsActiveWindow = updatedKidsWin ?: state.zingKidsActiveWindow,
-                            zingKidsGuideEntries = updatedKidsGuide ?: state.zingKidsGuideEntries
+                            zingKidsGuideEntries = updatedKidsGuide ?: state.zingKidsGuideEntries,
+                            zingKidsAiNotice = if (kidsPlaylistChanged && customKidsPlaylist != null) {
+                                "Unlimited Loop • ${customKidsPlaylist.episodes.size} Saved Video${if (customKidsPlaylist.episodes.size == 1) "" else "s"} • Live Schedule"
+                            } else {
+                                state.zingKidsAiNotice
+                            }
                         )
                     }
                 }
@@ -3644,6 +3680,97 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         zingKidsPlaylistResolver = resolver
     }
 
+    @VisibleForTesting
+    fun setZingKidsWatchMetadataResolverForTest(
+        resolver: suspend (String) -> YouTubePlaylistEntry?
+    ) {
+        zingKidsWatchMetadataResolver = resolver
+    }
+
+    @VisibleForTesting
+    fun setZingKidsInternetCheckForTest(check: () -> Boolean) {
+        zingKidsInternetCheck = check
+        if (_uiState.value.isZingKidsActive) {
+            syncZingKidsScheduleNow(forcePrepare = check())
+        }
+    }
+
+    private fun isSystemInternetConnected(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val network = cm.activeNetwork
+            val caps = network?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+            if (caps != null) {
+                val hasKnownTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                if (hasKnownTransport && !hasInternet) return false
+                if (hasKnownTransport || hasInternet) return true
+            }
+        }
+        @Suppress("DEPRECATION")
+        val info = runCatching { cm.activeNetworkInfo }.getOrNull()
+        @Suppress("DEPRECATION")
+        return info?.isConnected == true
+    }
+
+    private fun registerZingKidsNetworkCallback() {
+        if (zingKidsNetworkCallback != null) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                viewModelScope.launch {
+                    if (_uiState.value.isZingKidsActive && zingKidsInternetCheck()) {
+                        if (_uiState.value.zingKidsIsOffline) {
+                            syncZingKidsScheduleNow(forcePrepare = true)
+                        }
+                    }
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                viewModelScope.launch {
+                    if (_uiState.value.isZingKidsActive) {
+                        val online = zingKidsInternetCheck()
+                        if (!online) {
+                            syncZingKidsScheduleNow(forcePrepare = false)
+                        } else if (_uiState.value.zingKidsIsOffline) {
+                            syncZingKidsScheduleNow(forcePrepare = true)
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                viewModelScope.launch {
+                    if (_uiState.value.isZingKidsActive && !zingKidsInternetCheck()) {
+                        syncZingKidsScheduleNow(forcePrepare = false)
+                    }
+                }
+            }
+        }
+        val registered = runCatching {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, callback)
+            true
+        }.getOrDefault(false)
+        if (registered) {
+            zingKidsNetworkCallback = callback
+        }
+    }
+
+    private fun unregisterZingKidsNetworkCallback() {
+        val cb = zingKidsNetworkCallback ?: return
+        zingKidsNetworkCallback = null
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
     fun openZingKidsPlaylistDialog() {
         _uiState.update {
             it.copy(
@@ -3657,28 +3784,151 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 showZingKidsPlaylistDialog = false,
+                zingKidsEditingItemId = null,
                 zingKidsPlaylistError = null
             )
         }
     }
 
+    fun startEditZingKidsVideoItem(itemId: String) {
+        val exists = _uiState.value.zingKidsSavedVideos.any { it.id == itemId }
+        if (!exists) return
+        _uiState.update {
+            it.copy(
+                zingKidsEditingItemId = itemId,
+                zingKidsPlaylistError = null
+            )
+        }
+    }
+
+    fun cancelEditZingKidsVideoItem() {
+        _uiState.update {
+            it.copy(
+                zingKidsEditingItemId = null,
+                zingKidsPlaylistError = null
+            )
+        }
+    }
+
+    fun deleteZingKidsVideoItem(itemId: String) {
+        val existing = _uiState.value.preferences.zingKidsPlaylistSchedule ?: return
+        val remaining = existing.episodes.filterNot { it.id == itemId }
+        if (remaining.size == existing.episodes.size) return
+
+        zingKidsResolvedStreamsById.remove(itemId)
+        if (remaining.isEmpty()) {
+            clearZingKidsPlaylist(keepDialogOpen = true)
+            showToast("Removed last link — switched to AI schedule")
+            return
+        }
+
+        val nowMs = zingTvTimeProvider()
+        val deletedActiveItem = (_uiState.value.currentVideo?.id == itemId)
+        val activeSlot = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, existing)
+        val anchorMs = when {
+            activeSlot == null -> nowMs
+            deletedActiveItem -> {
+                val targetIdx = activeSlot.first.coerceAtMost(remaining.lastIndex)
+                ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                    nowEpochMs = nowMs,
+                    targetIndex = targetIdx,
+                    elapsedInSlotMs = 0L,
+                    episodes = remaining
+                )
+            }
+            else -> {
+                val survivingIdx = remaining.indexOfFirst { it.id == activeSlot.second.program.id }
+                if (survivingIdx >= 0) {
+                    ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                        nowEpochMs = nowMs,
+                        targetIndex = survivingIdx,
+                        elapsedInSlotMs = (nowMs - activeSlot.second.startEpochMs).coerceAtLeast(0L),
+                        episodes = remaining
+                    )
+                } else {
+                    nowMs
+                }
+            }
+        }
+
+        val updatedSchedule = existing.copy(
+            playlistUrl = if (existing.playlistId == CUSTOM_ZING_KIDS_WATCH_LIST_ID) {
+                remaining.first().mediaUrl
+            } else {
+                existing.playlistUrl
+            },
+            updatedAtEpochMs = anchorMs,
+            episodes = remaining
+        )
+        if (!deletedActiveItem) {
+            val preservedWin = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, updatedSchedule)?.second
+            if (preservedWin != null && preservedWin.program.id == zingKidsLoadedVideoId) {
+                zingKidsLoadedSlotStartMs = preservedWin.startEpochMs
+            }
+        }
+        applyAndPersistCustomKidsSchedule(
+            schedule = updatedSchedule,
+            closeDialog = false,
+            resetPlayerState = deletedActiveItem,
+            toastMessage = "Removed link from Zing Kids (${remaining.size} saved)"
+        )
+    }
+
     fun submitZingKidsPlaylistUrl(rawUrl: String) {
+        if (!zingKidsInternetCheck()) {
+            _uiState.update {
+                it.copy(
+                    zingKidsIsOffline = true,
+                    zingKidsIsUpdatingPlaylist = false,
+                    zingKidsPlaylistError = "Internet connection required to verify and stream Zing Kids YouTube links."
+                )
+            }
+            return
+        }
+
         val trimmed = rawUrl.trim()
-        val extractedId = VideoDownloadManager.extractYouTubePlaylistId(trimmed)
-            ?: trimmed.takeIf { it.matches(Regex("[A-Za-z0-9_-]{10,}")) }
-        if (extractedId.isNullOrBlank()) {
+        val editingId = _uiState.value.zingKidsEditingItemId
+        val firstUrl = VideoDownloadManager.extractFirstUrl(trimmed) ?: trimmed
+        val extractedVideoId = VideoDownloadManager.extractYouTubeVideoId(firstUrl)
+            ?: trimmed.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+        val extractedListId = VideoDownloadManager.extractYouTubePlaylistId(firstUrl)
+            ?: trimmed.takeIf { it.matches(Regex("[A-Za-z0-9_-]{12,}")) }
+
+        // If user is editing an existing item, OR submitted a watch/shorts/youtu.be link
+        // (including watch?v=VIDEO_ID&list=...), save/update as an individual watch link!
+        if (extractedVideoId != null && (editingId != null || !firstUrl.contains("/playlist", ignoreCase = true))) {
+            val canonicalWatchUrl = "https://www.youtube.com/watch?v=$extractedVideoId"
+            submitZingKidsWatchVideoUrl(
+                canonicalWatchUrl = canonicalWatchUrl,
+                extractedVideoId = extractedVideoId,
+                editingItemId = editingId
+            )
+            return
+        }
+
+        if (editingId != null) {
             _uiState.update {
                 it.copy(
                     zingKidsIsUpdatingPlaylist = false,
-                    zingKidsPlaylistError = "Enter a valid YouTube playlist link (e.g. youtube.com/playlist?list=...)"
+                    zingKidsPlaylistError = "Enter a valid YouTube watch link (e.g. youtube.com/watch?v=... or youtu.be/...)"
+                )
+            }
+            return
+        }
+
+        if (extractedListId.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    zingKidsIsUpdatingPlaylist = false,
+                    zingKidsPlaylistError = "Enter a valid YouTube watch link or playlist URL"
                 )
             }
             return
         }
         val canonicalUrl = if (VideoDownloadManager.extractYouTubePlaylistId(trimmed) != null) {
-            VideoDownloadManager.extractFirstUrl(trimmed) ?: trimmed
+            firstUrl
         } else {
-            "https://www.youtube.com/playlist?list=$extractedId"
+            "https://www.youtube.com/playlist?list=$extractedListId"
         }
 
         zingKidsPlaylistLoadJob?.cancel()
@@ -3693,7 +3943,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsPlaylistResolver(canonicalUrl)
             }.getOrElse {
                 YouTubePlaylistResolvedResult(
-                    playlistId = extractedId,
+                    playlistId = extractedListId,
                     playlistTitle = null,
                     entries = emptyList()
                 )
@@ -3709,13 +3959,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
 
-            val finalId = resolved.playlistId.ifBlank { extractedId }
+            val finalId = resolved.playlistId.ifBlank { extractedListId }
             val playlistTitle = resolved.playlistTitle
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?: "YouTube Kids Playlist"
 
-            val episodes = resolved.entries.mapIndexed { idx, entry ->
+            val importedEpisodes = resolved.entries.mapIndexed { idx, entry ->
                 val durSec = when {
                     entry.durationSec > 0L -> entry.durationSec
                     !entry.durationText.isNullOrBlank() ->
@@ -3724,6 +3974,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             ?: ZingKidsScheduler.DEFAULT_PLAYLIST_VIDEO_DURATION_SEC
                     else -> ZingKidsScheduler.DEFAULT_PLAYLIST_VIDEO_DURATION_SEC
                 }
+                val hasKnownDur = entry.durationSec > 0L || !entry.durationText.isNullOrBlank()
                 val cleanTitle = entry.title.trim().ifBlank { "Playlist Video ${idx + 1}" }
                 VideoItem(
                     id = "yt_kids_pl_${finalId}_${entry.videoId}",
@@ -3737,79 +3988,297 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
                     fallbackCaption = "$playlistTitle • $cleanTitle",
                     isDeviceVideo = false,
-                    hasKnownDuration = true,
+                    hasKnownDuration = hasKnownDur,
                     relativePath = "YouTube Playlist / $playlistTitle"
                 )
             }
 
+            val existing = _uiState.value.preferences.zingKidsPlaylistSchedule
             val nowMs = zingTvTimeProvider()
+            val mergedEpisodes: List<VideoItem>
+            val finalScheduleId: String
+            val finalScheduleUrl: String
+            val finalScheduleTitle: String
+            val finalAnchorMs: Long
+            val resetPlayback: Boolean
+
+            if (existing != null && existing.playlistId == CUSTOM_ZING_KIDS_WATCH_LIST_ID && existing.episodes.isNotEmpty()) {
+                val activeSlot = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, existing)
+                val deduplicatedNew = importedEpisodes.mapIndexed { idx, ep ->
+                    zingKidsItemSeq += 1L
+                    ep.copy(id = "yt_kids_watch_${ep.id.substringAfterLast('_')}_${nowMs}_${zingKidsItemSeq}_$idx")
+                }
+                mergedEpisodes = existing.episodes + deduplicatedNew
+                finalScheduleId = existing.playlistId
+                finalScheduleUrl = existing.playlistUrl
+                finalScheduleTitle = existing.playlistTitle
+                finalAnchorMs = if (activeSlot != null) {
+                    ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                        nowEpochMs = nowMs,
+                        targetIndex = activeSlot.first,
+                        elapsedInSlotMs = (nowMs - activeSlot.second.startEpochMs).coerceAtLeast(0L),
+                        episodes = mergedEpisodes
+                    )
+                } else {
+                    nowMs
+                }
+                resetPlayback = false
+            } else {
+                mergedEpisodes = importedEpisodes
+                finalScheduleId = finalId
+                finalScheduleUrl = canonicalUrl
+                finalScheduleTitle = playlistTitle
+                finalAnchorMs = nowMs
+                resetPlayback = true
+            }
+
             val schedule = ZingKidsPlaylistSchedule(
-                playlistUrl = canonicalUrl,
-                playlistId = finalId,
-                playlistTitle = playlistTitle,
-                updatedAtEpochMs = nowMs,
-                episodes = episodes
+                playlistUrl = finalScheduleUrl,
+                playlistId = finalScheduleId,
+                playlistTitle = finalScheduleTitle,
+                updatedAtEpochMs = finalAnchorMs,
+                episodes = mergedEpisodes
             )
 
-            zingKidsBlockLoadJob?.cancel()
+            applyAndPersistCustomKidsSchedule(
+                schedule = schedule,
+                closeDialog = true,
+                resetPlayerState = resetPlayback,
+                toastMessage = "Zing Kids playlist loaded (${mergedEpisodes.size} videos) • Looping continuously"
+            )
+        }
+    }
+
+    private fun submitZingKidsWatchVideoUrl(
+        canonicalWatchUrl: String,
+        extractedVideoId: String,
+        editingItemId: String?
+    ) {
+        zingKidsPlaylistLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                zingKidsIsUpdatingPlaylist = true,
+                zingKidsPlaylistError = null
+            )
+        }
+        zingKidsPlaylistLoadJob = viewModelScope.launch {
+            val resolvedEntry = runCatching {
+                zingKidsWatchMetadataResolver(canonicalWatchUrl)
+            }.getOrNull() ?: YouTubePlaylistEntry(
+                videoId = extractedVideoId,
+                title = "YouTube Video ($extractedVideoId)",
+                durationText = null,
+                watchUrl = canonicalWatchUrl,
+                durationSec = 0L
+            )
+
+            val durSec = when {
+                resolvedEntry.durationSec > 0L -> resolvedEntry.durationSec
+                !resolvedEntry.durationText.isNullOrBlank() ->
+                    VideoDownloadManager.parseDurationClockToSeconds(resolvedEntry.durationText)
+                        .takeIf { it > 0L }
+                        ?: ZingKidsScheduler.DEFAULT_PLAYLIST_VIDEO_DURATION_SEC
+                else -> ZingKidsScheduler.DEFAULT_PLAYLIST_VIDEO_DURATION_SEC
+            }
+            val hasKnownDur = resolvedEntry.durationSec > 0L || !resolvedEntry.durationText.isNullOrBlank()
+            val cleanTitle = resolvedEntry.title.trim().ifBlank { "YouTube Video ($extractedVideoId)" }
+            val existing = _uiState.value.preferences.zingKidsPlaylistSchedule
+            val existingEpisodes = existing?.episodes.orEmpty()
+            val nowMs = zingTvTimeProvider()
+
+            val updatedSchedule: ZingKidsPlaylistSchedule
+            val resetPlayback: Boolean
+            val toastMessage: String
+
+            if (editingItemId != null && existing != null && existingEpisodes.any { it.id == editingItemId }) {
+                val editIdx = existingEpisodes.indexOfFirst { it.id == editingItemId }
+                zingKidsItemSeq += 1L
+                val newItemId = "yt_kids_watch_${resolvedEntry.videoId}_${nowMs}_${zingKidsItemSeq}"
+                val targetFolder = existing.playlistTitle.ifBlank { "Zing Kids Links" }
+                val updatedItem = VideoItem(
+                    id = newItemId,
+                    title = cleanTitle,
+                    folderName = targetFolder,
+                    isRecent = true,
+                    durationSec = durSec,
+                    durationText = formatDurationClock(durSec),
+                    aspectHintPortrait = false,
+                    mediaUrl = resolvedEntry.watchUrl,
+                    thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                    fallbackCaption = "$targetFolder • $cleanTitle",
+                    isDeviceVideo = false,
+                    hasKnownDuration = hasKnownDur,
+                    relativePath = "YouTube / Zing Kids"
+                )
+                val updatedEpisodes = existingEpisodes.toMutableList().apply {
+                    set(editIdx, updatedItem)
+                }
+                val activeSlot = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, existing)
+                val editedActiveItem = activeSlot != null && activeSlot.second.program.id == editingItemId
+                val newAnchorMs = if (activeSlot != null) {
+                    val targetIdx = activeSlot.first.coerceIn(0, updatedEpisodes.lastIndex)
+                    val elapsedMs = if (editedActiveItem) 0L else (nowMs - activeSlot.second.startEpochMs).coerceAtLeast(0L)
+                    ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                        nowEpochMs = nowMs,
+                        targetIndex = targetIdx,
+                        elapsedInSlotMs = elapsedMs,
+                        episodes = updatedEpisodes
+                    )
+                } else {
+                    nowMs
+                }
+                zingKidsResolvedStreamsById.remove(editingItemId)
+                updatedSchedule = existing.copy(
+                    updatedAtEpochMs = newAnchorMs,
+                    episodes = updatedEpisodes
+                )
+                if (!editedActiveItem) {
+                    val preservedWin = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, updatedSchedule)?.second
+                    if (preservedWin != null && preservedWin.program.id == zingKidsLoadedVideoId) {
+                        zingKidsLoadedSlotStartMs = preservedWin.startEpochMs
+                    }
+                }
+                resetPlayback = editedActiveItem
+                toastMessage = "Updated link in Zing Kids (${updatedEpisodes.size} saved)"
+            } else {
+                val targetTitle = existing?.playlistTitle
+                    ?.takeIf { it.isNotBlank() && existingEpisodes.isNotEmpty() }
+                    ?: "Zing Kids Links"
+                val targetId = existing?.playlistId
+                    ?.takeIf { it.isNotBlank() && existingEpisodes.isNotEmpty() }
+                    ?: CUSTOM_ZING_KIDS_WATCH_LIST_ID
+                val targetUrl = existing?.playlistUrl
+                    ?.takeIf { it.isNotBlank() && existingEpisodes.isNotEmpty() }
+                    ?: canonicalWatchUrl
+                zingKidsItemSeq += 1L
+                val newItem = VideoItem(
+                    id = "yt_kids_watch_${resolvedEntry.videoId}_${nowMs}_${zingKidsItemSeq}",
+                    title = cleanTitle,
+                    folderName = targetTitle,
+                    isRecent = true,
+                    durationSec = durSec,
+                    durationText = formatDurationClock(durSec),
+                    aspectHintPortrait = false,
+                    mediaUrl = resolvedEntry.watchUrl,
+                    thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                    fallbackCaption = "$targetTitle • $cleanTitle",
+                    isDeviceVideo = false,
+                    hasKnownDuration = hasKnownDur,
+                    relativePath = "YouTube / Zing Kids"
+                )
+                val updatedEpisodes = existingEpisodes + newItem
+                val activeSlot = existing?.takeIf { existingEpisodes.isNotEmpty() }
+                    ?.let { ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, it) }
+                val newAnchorMs = if (activeSlot != null) {
+                    ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                        nowEpochMs = nowMs,
+                        targetIndex = activeSlot.first,
+                        elapsedInSlotMs = (nowMs - activeSlot.second.startEpochMs).coerceAtLeast(0L),
+                        episodes = updatedEpisodes
+                    )
+                } else {
+                    nowMs
+                }
+                updatedSchedule = ZingKidsPlaylistSchedule(
+                    playlistUrl = targetUrl,
+                    playlistId = targetId,
+                    playlistTitle = targetTitle,
+                    updatedAtEpochMs = newAnchorMs,
+                    episodes = updatedEpisodes
+                )
+                if (existingEpisodes.isNotEmpty()) {
+                    val preservedWin = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, updatedSchedule)?.second
+                    if (preservedWin != null && preservedWin.program.id == zingKidsLoadedVideoId) {
+                        zingKidsLoadedSlotStartMs = preservedWin.startEpochMs
+                    }
+                }
+                resetPlayback = existingEpisodes.isEmpty()
+                toastMessage = "Added to Zing Kids (${updatedEpisodes.size} saved • Looping continuously)"
+            }
+
+            applyAndPersistCustomKidsSchedule(
+                schedule = updatedSchedule,
+                closeDialog = false,
+                resetPlayerState = resetPlayback,
+                toastMessage = toastMessage
+            )
+        }
+    }
+
+    private fun applyAndPersistCustomKidsSchedule(
+        schedule: ZingKidsPlaylistSchedule,
+        closeDialog: Boolean,
+        resetPlayerState: Boolean,
+        toastMessage: String?
+    ) {
+        val nowMs = zingTvTimeProvider()
+        zingKidsBlockLoadJob?.cancel()
+        if (resetPlayerState) {
             zingKidsStreamResolveJob?.cancel()
             zingKidsLoadedVideoId = null
+            zingKidsLoadedSlotStartMs = Long.MIN_VALUE
             zingKidsWasInBreak = false
             zingKidsResolvingVideoId = null
             zingKidsBufferingStallMs = 0L
             zingKidsRetriedVideoIds.clear()
+        }
 
-            val seq = synchronized(prefLock) {
-                kidsPlaylistWriteSeq += 1L
-                hasPendingKidsPlaylistOverride = true
-                pendingKidsPlaylistOverride = schedule
-                kidsPlaylistWriteSeq
-            }
+        val seq = synchronized(prefLock) {
+            kidsPlaylistWriteSeq += 1L
+            hasPendingKidsPlaylistOverride = true
+            pendingKidsPlaylistOverride = schedule
+            kidsPlaylistWriteSeq
+        }
 
-            val updatedPrefs = _uiState.value.preferences.copy(zingKidsPlaylistSchedule = schedule)
-            val snap = ZingKidsScheduler.resolveAt(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
-            val win = ZingKidsScheduler.resolveActiveWindowAt(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
-            val guide = ZingKidsScheduler.buildNineItemScheduleBar(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
-            val notice = "Playlist Loop • ${episodes.size} Videos • Auto Schedule"
+        val updatedPrefs = _uiState.value.preferences.copy(zingKidsPlaylistSchedule = schedule)
+        val snap = ZingKidsScheduler.resolveAt(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
+        val win = ZingKidsScheduler.resolveActiveWindowAt(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
+        val guide = ZingKidsScheduler.buildNineItemScheduleBar(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, schedule)
+        val count = schedule.episodes.size
+        val notice = "Unlimited Loop • $count Saved Video${if (count == 1) "" else "s"} • Live Schedule"
 
-            _uiState.update {
-                it.copy(
-                    preferences = updatedPrefs,
-                    zingKidsPlaylistUrl = canonicalUrl,
-                    zingKidsPlaylistTitle = playlistTitle,
-                    zingKidsPlaylistVideoCount = episodes.size,
-                    zingKidsSeriesName = playlistTitle,
-                    zingKidsSnapshot = snap,
-                    zingKidsActiveWindow = win,
-                    zingKidsGuideEntries = guide,
-                    zingKidsIsLoading = false,
-                    zingKidsErrorMessage = null,
-                    zingKidsAiNotice = notice,
-                    zingKidsIsUpdatingPlaylist = false,
-                    zingKidsPlaylistError = null,
-                    showZingKidsPlaylistDialog = false
-                )
-            }
+        _uiState.update {
+            it.copy(
+                preferences = updatedPrefs,
+                zingKidsPlaylistUrl = schedule.playlistUrl,
+                zingKidsPlaylistTitle = schedule.playlistTitle,
+                zingKidsPlaylistVideoCount = count,
+                zingKidsSavedVideos = schedule.episodes,
+                zingKidsEditingItemId = null,
+                zingKidsSeriesName = schedule.playlistTitle,
+                zingKidsSnapshot = snap,
+                zingKidsActiveWindow = win,
+                zingKidsGuideEntries = guide,
+                zingKidsIsLoading = false,
+                zingKidsErrorMessage = null,
+                zingKidsAiNotice = notice,
+                zingKidsIsUpdatingPlaylist = false,
+                zingKidsPlaylistError = null,
+                showZingKidsPlaylistDialog = if (closeDialog) false else it.showZingKidsPlaylistDialog
+            )
+        }
 
-            viewModelScope.launch {
-                prefWriteMutex.withLock {
-                    if (synchronized(prefLock) { kidsPlaylistWriteSeq == seq }) {
-                        prefsRepo.saveZingKidsPlaylistSchedule(schedule)
-                    }
+        viewModelScope.launch {
+            prefWriteMutex.withLock {
+                if (synchronized(prefLock) { kidsPlaylistWriteSeq == seq }) {
+                    prefsRepo.saveZingKidsPlaylistSchedule(schedule)
                 }
             }
+        }
 
-            if (_uiState.value.isZingKidsActive) {
-                syncZingKidsScheduleNow(forcePrepare = true)
-            }
-            showToast("Zing Kids playlist loaded (${episodes.size} videos) • Looping continuously")
+        if (_uiState.value.isZingKidsActive) {
+            syncZingKidsScheduleNow(forcePrepare = resetPlayerState)
+        }
+        if (!toastMessage.isNullOrBlank()) {
+            showToast(toastMessage)
         }
     }
 
-    fun clearZingKidsPlaylist() {
+    fun clearZingKidsPlaylist(keepDialogOpen: Boolean = false) {
         zingKidsPlaylistLoadJob?.cancel()
         zingKidsStreamResolveJob?.cancel()
         zingKidsLoadedVideoId = null
+        zingKidsLoadedSlotStartMs = Long.MIN_VALUE
         zingKidsWasInBreak = false
         zingKidsResolvingVideoId = null
         zingKidsBufferingStallMs = 0L
@@ -3836,6 +4305,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsPlaylistUrl = null,
                 zingKidsPlaylistTitle = null,
                 zingKidsPlaylistVideoCount = 0,
+                zingKidsSavedVideos = emptyList(),
+                zingKidsEditingItemId = null,
                 zingKidsSeriesName = curBlock?.seriesName,
                 zingKidsSnapshot = snap,
                 zingKidsActiveWindow = win,
@@ -3845,7 +4316,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsAiNotice = curBlock?.curatorNotice?.takeIf { c -> curBlock.isAiPlaceholder && c.isNotBlank() },
                 zingKidsIsUpdatingPlaylist = false,
                 zingKidsPlaylistError = null,
-                showZingKidsPlaylistDialog = false
+                showZingKidsPlaylistDialog = if (keepDialogOpen) it.showZingKidsPlaylistDialog else false
             )
         }
 
@@ -3861,7 +4332,108 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (_uiState.value.isZingKidsActive) {
             syncZingKidsScheduleNow(forcePrepare = true)
         }
-        showToast("Switched back to AI 3-hour cartoon schedule")
+        if (!keepDialogOpen) {
+            showToast("Switched back to AI 3-hour cartoon schedule")
+        }
+    }
+
+    private fun reconcileActiveKidsPlaylistDurationFromPlayer() {
+        val customSchedule = _uiState.value.preferences.zingKidsPlaylistSchedule
+            ?.takeIf { it.episodes.isNotEmpty() } ?: return
+        val activeId = _uiState.value.currentVideo?.id ?: return
+        val actualDurMs = exoPlayer.duration
+        if (actualDurMs == C.TIME_UNSET || actualDurMs < 2_000L) return
+        val actualDurSec = ((actualDurMs + 500L) / 1000L).coerceAtLeast(2L)
+
+        val idx = customSchedule.episodes.indexOfFirst { it.id == activeId }
+        if (idx < 0) return
+        val ep = customSchedule.episodes[idx]
+        if (ep.hasKnownDuration && abs(ep.durationSec - actualDurSec) <= 3L) return
+
+        val nowMs = zingTvTimeProvider()
+        val curElapsedMs = exoPlayer.currentPosition.coerceIn(0L, (actualDurMs - 1_000L).coerceAtLeast(0L))
+        val updatedEp = ep.copy(
+            durationSec = actualDurSec,
+            durationText = formatDurationClock(actualDurSec),
+            hasKnownDuration = true
+        )
+        val updatedEpisodes = customSchedule.episodes.toMutableList().apply { set(idx, updatedEp) }
+        val newAnchorMs = ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+            nowEpochMs = nowMs,
+            targetIndex = idx,
+            elapsedInSlotMs = curElapsedMs,
+            episodes = updatedEpisodes
+        )
+        val updatedSchedule = customSchedule.copy(
+            updatedAtEpochMs = newAnchorMs,
+            episodes = updatedEpisodes
+        )
+        val updatedWin = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, updatedSchedule)?.second
+        if (updatedWin != null && updatedWin.program.id == zingKidsLoadedVideoId) {
+            zingKidsLoadedSlotStartMs = updatedWin.startEpochMs
+        }
+
+        applyAndPersistCustomKidsSchedule(
+            schedule = updatedSchedule,
+            closeDialog = false,
+            resetPlayerState = false,
+            toastMessage = null
+        )
+    }
+
+    private fun handleZingKidsVideoEnded() {
+        val customSchedule = _uiState.value.preferences.zingKidsPlaylistSchedule
+            ?.takeIf { it.episodes.isNotEmpty() }
+        if (customSchedule == null) {
+            syncZingKidsScheduleNow()
+            return
+        }
+        val nowMs = zingTvTimeProvider()
+        val slot = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, customSchedule)
+        if (slot != null) {
+            val (idx, _) = slot
+            val nextIdx = (idx + 1) % customSchedule.episodes.size
+            val newAnchorMs = ZingKidsScheduler.computeAnchorEpochMsForSlotPosition(
+                nowEpochMs = nowMs,
+                targetIndex = nextIdx,
+                elapsedInSlotMs = 0L,
+                episodes = customSchedule.episodes
+            )
+            val reanchored = customSchedule.copy(updatedAtEpochMs = newAnchorMs)
+            val seq = synchronized(prefLock) {
+                kidsPlaylistWriteSeq += 1L
+                hasPendingKidsPlaylistOverride = true
+                pendingKidsPlaylistOverride = reanchored
+                kidsPlaylistWriteSeq
+            }
+            val updatedPrefs = _uiState.value.preferences.copy(zingKidsPlaylistSchedule = reanchored)
+            _uiState.update {
+                it.copy(
+                    preferences = updatedPrefs,
+                    zingKidsSavedVideos = reanchored.episodes
+                )
+            }
+            viewModelScope.launch {
+                prefWriteMutex.withLock {
+                    if (synchronized(prefLock) { kidsPlaylistWriteSeq == seq }) {
+                        prefsRepo.saveZingKidsPlaylistSchedule(reanchored)
+                    }
+                }
+            }
+            if (customSchedule.episodes.size == 1 &&
+                zingKidsLoadedVideoId == customSchedule.episodes[0].id &&
+                exoPlayer.playbackState == Player.STATE_ENDED
+            ) {
+                val newWin = ZingKidsScheduler.resolvePlaylistSlotAt(nowMs, reanchored)?.second
+                zingKidsLoadedSlotStartMs = newWin?.startEpochMs ?: nowMs
+                exoPlayer.seekTo(0L)
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
+                syncZingKidsScheduleNow()
+                return
+            }
+        }
+        syncZingKidsScheduleNow()
     }
 
     fun openZingKids() {
@@ -3876,9 +4448,12 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         zingTvBreakPromoFinishedKey = null
         zingKidsStreamResolveJob?.cancel()
         zingKidsLoadedVideoId = null
+        zingKidsLoadedSlotStartMs = Long.MIN_VALUE
         zingKidsWasInBreak = false
         zingKidsResolvingVideoId = null
         zingKidsBufferingStallMs = 0L
+
+        registerZingKidsNetworkCallback()
 
         val nowMs = zingTvTimeProvider()
         val customPlaylist = _uiState.value.preferences.zingKidsPlaylistSchedule
@@ -3887,6 +4462,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (customPlaylist == null && (curBlock == null || curBlock.episodes.isEmpty())) {
             zingKidsFailedBlocks.remove(curBounds.blockIndex)
         }
+        val onlineNow = zingKidsInternetCheck()
 
         _uiState.update {
             it.copy(
@@ -3897,8 +4473,15 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 isPreviewFallbackMode = false,
                 playbackErrorMessage = null,
                 liveCueText = null,
-                zingKidsErrorMessage = null,
-                zingKidsIsLoading = if (customPlaylist != null && customPlaylist.episodes.isNotEmpty()) {
+                zingKidsIsOffline = !onlineNow,
+                zingKidsErrorMessage = if (!onlineNow) {
+                    "Internet connection required for Zing Kids live playback"
+                } else {
+                    null
+                },
+                zingKidsIsLoading = if (!onlineNow) {
+                    false
+                } else if (customPlaylist != null && customPlaylist.episodes.isNotEmpty()) {
                     false
                 } else {
                     curBlock == null || curBlock.episodes.isEmpty()
@@ -3906,10 +4489,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsSeriesName = customPlaylist?.playlistTitle ?: curBlock?.seriesName ?: it.zingKidsSeriesName,
                 zingKidsPlaylistUrl = customPlaylist?.playlistUrl,
                 zingKidsPlaylistTitle = customPlaylist?.playlistTitle,
-                zingKidsPlaylistVideoCount = customPlaylist?.episodes?.size ?: 0
+                zingKidsPlaylistVideoCount = customPlaylist?.episodes?.size ?: 0,
+                zingKidsSavedVideos = customPlaylist?.episodes.orEmpty()
             )
         }
-        if (customPlaylist == null) {
+        if (onlineNow && customPlaylist == null) {
             ensureZingKidsBlocksLoaded(
                 nowMs = nowMs,
                 forceReloadCurrent = (curBlock == null || curBlock.episodes.isEmpty()) && zingKidsBlockLoadJob?.isActive != true
@@ -3924,8 +4508,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         speedBeforeBoost = null
         shouldResumeOnForeground = false
         isScrubbing = false
+        unregisterZingKidsNetworkCallback()
         zingKidsStreamResolveJob?.cancel()
         zingKidsLoadedVideoId = null
+        zingKidsLoadedSlotStartMs = Long.MIN_VALUE
         zingKidsWasInBreak = false
         zingKidsResolvingVideoId = null
         zingKidsBufferingStallMs = 0L
@@ -3940,6 +4526,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 isZingKidsActive = false,
                 showZingKidsPlaylistDialog = false,
+                zingKidsEditingItemId = null,
+                zingKidsIsOffline = false,
                 currentVideo = null,
                 isPlaying = false,
                 isPlayWhenReady = false,
@@ -3954,9 +4542,28 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun retryZingKids() {
         val nowMs = zingTvTimeProvider()
+        val onlineNow = zingKidsInternetCheck()
+        if (!onlineNow) {
+            _uiState.update {
+                it.copy(
+                    zingKidsIsOffline = true,
+                    zingKidsIsLoading = false,
+                    zingKidsErrorMessage = "Internet connection required for Zing Kids live playback"
+                )
+            }
+            showToast("Connect to internet to play Zing Kids")
+            return
+        }
+        _uiState.update {
+            it.copy(
+                zingKidsIsOffline = false,
+                zingKidsErrorMessage = null
+            )
+        }
         val customPlaylist = _uiState.value.preferences.zingKidsPlaylistSchedule
         if (customPlaylist != null && customPlaylist.episodes.isNotEmpty()) {
             zingKidsLoadedVideoId = null
+            zingKidsLoadedSlotStartMs = Long.MIN_VALUE
             zingKidsResolvingVideoId = null
             zingKidsRetriedVideoIds.clear()
             syncZingKidsScheduleNow(forcePrepare = true)
@@ -3967,6 +4574,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         zingKidsFailedBlocks.remove(curBounds.blockIndex - 1L)
         zingKidsFailedBlocks.remove(curBounds.blockIndex + 1L)
         zingKidsLoadedVideoId = null
+        zingKidsLoadedSlotStartMs = Long.MIN_VALUE
         zingKidsResolvingVideoId = null
         _uiState.update {
             it.copy(
@@ -3987,7 +4595,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val guide = ZingKidsScheduler.buildNineItemScheduleBar(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, customPlaylist)
         val seriesName = customPlaylist?.playlistTitle ?: curBlock?.seriesName
         val aiNotice = if (customPlaylist != null) {
-            "Playlist Loop • ${customPlaylist.episodes.size} Videos • Auto Schedule"
+            "Unlimited Loop • ${customPlaylist.episodes.size} Saved Video${if (customPlaylist.episodes.size == 1) "" else "s"} • Live Schedule"
         } else {
             curBlock?.curatorNotice?.takeIf { curBlock.isAiPlaceholder && it.isNotBlank() }
         }
@@ -4008,7 +4616,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 zingKidsAiNotice = aiNotice ?: state.zingKidsAiNotice,
                 zingKidsPlaylistUrl = customPlaylist?.playlistUrl,
                 zingKidsPlaylistTitle = customPlaylist?.playlistTitle,
-                zingKidsPlaylistVideoCount = customPlaylist?.episodes?.size ?: 0
+                zingKidsPlaylistVideoCount = customPlaylist?.episodes?.size ?: 0,
+                zingKidsSavedVideos = customPlaylist?.episodes.orEmpty()
             )
         }
     }
@@ -4018,6 +4627,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         forceReloadCurrent: Boolean = false
     ) {
         if (_uiState.value.preferences.zingKidsPlaylistSchedule?.episodes?.isNotEmpty() == true) {
+            return
+        }
+        if (!zingKidsInternetCheck()) {
             return
         }
         val prevBounds = ZingKidsScheduler.adjacentBlockBounds(nowMs, -1, zingTvTimeZone)
@@ -4119,7 +4731,8 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val nowMs = zingTvTimeProvider()
         val customPlaylist = state.preferences.zingKidsPlaylistSchedule
             ?.takeIf { it.episodes.isNotEmpty() }
-        if (customPlaylist == null) {
+        val onlineNow = zingKidsInternetCheck()
+        if (customPlaylist == null && onlineNow) {
             ensureZingKidsBlocksLoaded(nowMs)
         }
 
@@ -4130,13 +4743,17 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         val guideEntries = ZingKidsScheduler.buildNineItemScheduleBar(nowMs, zingKidsBlocksByIndex, zingTvTimeZone, customPlaylist)
         val seriesName = customPlaylist?.playlistTitle ?: curBlock?.seriesName ?: state.zingKidsSeriesName
         val aiNotice = if (customPlaylist != null) {
-            "Playlist Loop • ${customPlaylist.episodes.size} Videos • Auto Schedule"
+            "Unlimited Loop • ${customPlaylist.episodes.size} Saved Video${if (customPlaylist.episodes.size == 1) "" else "s"} • Live Schedule"
         } else {
             curBlock?.curatorNotice?.takeIf { curBlock.isAiPlaceholder && it.isNotBlank() }
                 ?: state.zingKidsAiNotice
         }
-        val errorMsg = if (customPlaylist == null && curBlock == null) zingKidsFailedBlocks[bounds.blockIndex] else null
-        val isLoading = customPlaylist == null && curBlock == null && errorMsg == null
+        val errorMsg = when {
+            !onlineNow && state.isZingKidsActive -> "Internet connection required for Zing Kids live playback"
+            customPlaylist == null && curBlock == null -> zingKidsFailedBlocks[bounds.blockIndex]
+            else -> null
+        }
+        val isLoading = onlineNow && customPlaylist == null && curBlock == null && errorMsg == null
 
         if (!state.isZingKidsActive) {
             if (snapshot != state.zingKidsSnapshot ||
@@ -4154,16 +4771,53 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         zingKidsGuideEntries = guideEntries,
                         zingKidsIsLoading = isLoading,
                         zingKidsErrorMessage = errorMsg,
-                        zingKidsAiNotice = aiNotice
+                        zingKidsAiNotice = aiNotice,
+                        zingKidsSavedVideos = customPlaylist?.episodes.orEmpty()
                     )
                 }
             }
             return
         }
 
+        if (!onlineNow) {
+            zingKidsStreamResolveJob?.cancel()
+            zingKidsResolvingVideoId = null
+            zingKidsLoadedVideoId = null
+            zingKidsLoadedSlotStartMs = Long.MIN_VALUE
+            zingKidsWasInBreak = false
+            zingKidsBufferingStallMs = 0L
+            if (!state.isPreviewFallbackMode && exoPlayer.playbackState != Player.STATE_IDLE) {
+                exoPlayer.playWhenReady = false
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+            }
+            _uiState.update {
+                it.copy(
+                    zingKidsIsOffline = true,
+                    zingKidsSeriesName = seriesName,
+                    zingKidsSnapshot = snapshot,
+                    zingKidsActiveWindow = activeWin,
+                    zingKidsGuideEntries = guideEntries,
+                    zingKidsIsLoading = false,
+                    zingKidsErrorMessage = "Internet connection required for Zing Kids live playback",
+                    zingKidsAiNotice = aiNotice,
+                    zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
+                    currentVideo = null,
+                    isPlaying = false,
+                    isPlayWhenReady = false,
+                    isBuffering = false,
+                    isPreviewFallbackMode = false
+                )
+            }
+            return
+        }
+
+        val recoveredFromOffline = state.zingKidsIsOffline
+
         when (snapshot) {
             is ZingTvBroadcastSnapshot.NoTvShows -> {
                 zingKidsLoadedVideoId = null
+                zingKidsLoadedSlotStartMs = Long.MIN_VALUE
                 zingKidsWasInBreak = false
                 zingKidsBufferingStallMs = 0L
                 zingKidsResolvingVideoId = null
@@ -4174,6 +4828,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 _uiState.update {
                     it.copy(
+                        zingKidsIsOffline = false,
                         zingKidsSeriesName = seriesName,
                         zingKidsSnapshot = snapshot,
                         zingKidsActiveWindow = activeWin,
@@ -4181,6 +4836,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         zingKidsIsLoading = isLoading,
                         zingKidsErrorMessage = errorMsg,
                         zingKidsAiNotice = aiNotice,
+                        zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
                         currentVideo = null,
                         isPlaying = false,
                         isPlayWhenReady = false,
@@ -4200,12 +4856,14 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 } else {
                     zingKidsLoadedVideoId = null
+                    zingKidsLoadedSlotStartMs = Long.MIN_VALUE
                     exoPlayer.playWhenReady = false
                     exoPlayer.pause()
                 }
                 zingKidsWasInBreak = true
                 _uiState.update {
                     it.copy(
+                        zingKidsIsOffline = false,
                         zingKidsSeriesName = seriesName,
                         zingKidsSnapshot = snapshot,
                         zingKidsActiveWindow = activeWin,
@@ -4213,6 +4871,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                         zingKidsIsLoading = false,
                         zingKidsErrorMessage = null,
                         zingKidsAiNotice = aiNotice,
+                        zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
                         currentVideo = program,
                         isPlaying = false,
                         isPlayWhenReady = false,
@@ -4228,18 +4887,31 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             is ZingTvBroadcastSnapshot.Playing -> {
                 val program = snapshot.program
                 val targetPosMs = snapshot.contentPositionMs
-                val isNewProgram = zingKidsLoadedVideoId != program.id
-                val needsLoad = isNewProgram || forcePrepare ||
+                val activeSlotStartMs = activeWin?.startEpochMs ?: Long.MIN_VALUE
+                val isCycleWrapSameId = zingKidsLoadedVideoId == program.id &&
+                    activeSlotStartMs != Long.MIN_VALUE &&
+                    zingKidsLoadedSlotStartMs != Long.MIN_VALUE &&
+                    zingKidsLoadedSlotStartMs != activeSlotStartMs
+                val isNewProgram = zingKidsLoadedVideoId != program.id || isCycleWrapSameId
+                val needsLoad = isNewProgram || forcePrepare || recoveredFromOffline ||
                     (!_uiState.value.isPreviewFallbackMode &&
                         zingKidsResolvingVideoId != program.id &&
                         exoPlayer.playbackState == Player.STATE_IDLE)
 
                 if (needsLoad) {
+                    val canSeekRestartInPlace = isCycleWrapSameId &&
+                        !forcePrepare &&
+                        !recoveredFromOffline &&
+                        !_uiState.value.isPreviewFallbackMode &&
+                        (exoPlayer.playbackState == Player.STATE_READY || exoPlayer.playbackState == Player.STATE_ENDED)
+
                     zingKidsLoadedVideoId = program.id
+                    zingKidsLoadedSlotStartMs = activeSlotStartMs
                     zingKidsWasInBreak = false
                     zingKidsBufferingStallMs = 0L
                     _uiState.update {
                         it.copy(
+                            zingKidsIsOffline = false,
                             zingKidsSeriesName = seriesName,
                             zingKidsSnapshot = snapshot,
                             zingKidsActiveWindow = activeWin,
@@ -4247,16 +4919,21 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             zingKidsIsLoading = false,
                             zingKidsErrorMessage = null,
                             zingKidsAiNotice = aiNotice,
+                            zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
                             currentVideo = program,
                             detectedPortrait = program.aspectHintPortrait,
                             detectedAspectRatio = if (program.aspectHintPortrait) 9f / 16f else 16f / 9f,
                             isPreviewFallbackMode = false,
                             playbackErrorMessage = null,
                             isPlayWhenReady = true,
-                            isBuffering = true
+                            isBuffering = !canSeekRestartInPlace
                         )
                     }
-                    if (VideoDownloadManager.isYouTubeUrl(program.mediaUrl)) {
+                    if (canSeekRestartInPlace) {
+                        exoPlayer.seekTo(targetPosMs)
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    } else if (VideoDownloadManager.isYouTubeUrl(program.mediaUrl)) {
                         resolveAndPlayZingKidsEpisode(
                             program = program,
                             targetPosMs = targetPosMs,
@@ -4279,6 +4956,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     _uiState.update {
                         it.copy(
+                            zingKidsIsOffline = false,
                             zingKidsSeriesName = seriesName,
                             zingKidsSnapshot = snapshot,
                             zingKidsActiveWindow = activeWin,
@@ -4286,6 +4964,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             zingKidsIsLoading = false,
                             zingKidsErrorMessage = null,
                             zingKidsAiNotice = aiNotice,
+                            zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
                             currentVideo = program,
                             isPlaying = if (it.isPreviewFallbackMode) true else it.isPlaying,
                             isPlayWhenReady = true
@@ -4303,6 +4982,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                                 exoPlayer.playWhenReady = true
                                 exoPlayer.play()
                             }
+                        } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                            exoPlayer.seekTo(targetPosMs)
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.play()
                         } else if (exoPlayer.playbackState == Player.STATE_BUFFERING) {
                             zingKidsBufferingStallMs += 250L
                             if (zingKidsBufferingStallMs >= 8_000L) {
@@ -4325,6 +5008,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     _uiState.update {
                         it.copy(
+                            zingKidsIsOffline = false,
                             zingKidsSeriesName = seriesName,
                             zingKidsSnapshot = snapshot,
                             zingKidsActiveWindow = activeWin,
@@ -4332,6 +5016,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             zingKidsIsLoading = false,
                             zingKidsErrorMessage = null,
                             zingKidsAiNotice = aiNotice,
+                            zingKidsSavedVideos = customPlaylist?.episodes.orEmpty(),
                             currentVideo = program,
                             isPlaying = if (it.isPreviewFallbackMode) true else it.isPlaying,
                             isPlayWhenReady = true
@@ -4351,6 +5036,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         targetPosMs: Long,
         forceFresh: Boolean
     ) {
+        if (!zingKidsInternetCheck()) {
+            zingKidsResolvingVideoId = null
+            return
+        }
         val nowWallMs = System.currentTimeMillis()
         val cached = if (!forceFresh) {
             zingKidsResolvedStreamsById[program.id]?.takeIf {
@@ -4379,10 +5068,10 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             var resolved = zingKidsEpisodeFetcher.resolveStream(program, forceFresh = forceFresh)
                 ?: if (!forceFresh) zingKidsEpisodeFetcher.resolveStream(program, forceFresh = true) else null
 
-            if (resolved == null) {
+            val customPlaylist = _uiState.value.preferences.zingKidsPlaylistSchedule
+            if (resolved == null && customPlaylist == null) {
                 val curBounds = ZingKidsScheduler.blockBoundsAt(zingTvTimeProvider(), zingTvTimeZone)
-                val customPlaylist = _uiState.value.preferences.zingKidsPlaylistSchedule
-                val pool = customPlaylist?.episodes ?: zingKidsBlocksByIndex[curBounds.blockIndex]?.episodes
+                val pool = zingKidsBlocksByIndex[curBounds.blockIndex]?.episodes
                 val altEpisodes = pool
                     ?.filter { it.id != program.id && VideoDownloadManager.isYouTubeUrl(it.mediaUrl) }
                     ?.take(4)
@@ -4398,7 +5087,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             val liveState = _uiState.value
-            if (!liveState.isZingKidsActive || liveState.currentVideo?.id != program.id) {
+            if (!liveState.isZingKidsActive || liveState.zingKidsIsOffline || liveState.currentVideo?.id != program.id) {
                 if (zingKidsResolvingVideoId == program.id) {
                     zingKidsResolvingVideoId = null
                 }
@@ -5327,6 +6016,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         filterJob?.cancel()
         seekDebounceJob?.cancel()
         inspectQualitiesJob?.cancel()
+        unregisterZingKidsNetworkCallback()
         zingTvPrebufferJob?.cancel()
         zingKidsBlockLoadJob?.cancel()
         zingKidsPlaylistLoadJob?.cancel()
@@ -5334,5 +6024,9 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()
+    }
+
+    companion object {
+        const val CUSTOM_ZING_KIDS_WATCH_LIST_ID = "zing_kids_custom_watch_list"
     }
 }

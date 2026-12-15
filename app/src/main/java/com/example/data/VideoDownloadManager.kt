@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import com.example.audio.AudioToMp3Converter
+import com.example.model.formatDurationClock
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -4296,6 +4297,124 @@ object VideoDownloadManager {
             playlistId = listId,
             playlistTitle = playlistTitle,
             entries = outMap.values.toList()
+        )
+    }
+
+    suspend fun resolveYouTubeWatchVideoMetadata(
+        context: Context,
+        watchUrlOrId: String
+    ): YouTubePlaylistEntry? = withContext(Dispatchers.IO) {
+        val raw = watchUrlOrId.trim()
+        val videoId = extractYouTubeVideoId(raw)
+            ?: raw.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+            ?: return@withContext null
+        val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
+
+        var foundTitle: String? = null
+        var hasStructuredTitle = false
+        var foundDurationSec = 0L
+
+        fun isGenericYouTubeTitle(candidate: String): Boolean {
+            val clean = candidate.trim().lowercase()
+            return clean.isBlank() ||
+                clean == "youtube" ||
+                clean == "- youtube" ||
+                clean.startsWith("before you continue")
+        }
+
+        fun inspectPlayerJson(jsonText: String) {
+            runCatching {
+                val vd = JSONObject(jsonText).optJSONObject("videoDetails") ?: return@runCatching
+                val candidateTitle = vd.optString("title").trim()
+                if (!isGenericYouTubeTitle(candidateTitle) && (foundTitle.isNullOrBlank() || !hasStructuredTitle)) {
+                    foundTitle = candidateTitle
+                    hasStructuredTitle = true
+                }
+                if (foundDurationSec <= 0L) {
+                    foundDurationSec = vd.optString("lengthSeconds").toLongOrNull()
+                        ?: vd.optLong("lengthSeconds", 0L)
+                }
+            }
+        }
+
+        getCachedSnapshots(videoId).forEach { inspectPlayerJson(it.playerJson) }
+
+        if (!hasStructuredTitle || foundDurationSec <= 0L) {
+            val tier1 = fetchInnerTubeBatchParallel(
+                videoId = videoId,
+                clients = buildInnerTubeClients(videoId, stsBlock = "", includeSecondary = false),
+                apiKey = null,
+                visitorData = cachedVisitorData?.takeIf {
+                    (System.currentTimeMillis() - it.second) < VISITOR_DATA_TTL_MS
+                }?.first,
+                cookieHeader = ""
+            )
+            if (tier1.isNotEmpty()) {
+                cacheSnapshots(videoId, tier1)
+                tier1.forEach { inspectPlayerJson(it.playerJson) }
+            }
+        }
+
+        if (!hasStructuredTitle || foundDurationSec <= 0L) {
+            val cfg = fetchYouTubePageConfig(context, videoId, "")
+            if (cfg.html.isNotBlank()) {
+                if (foundDurationSec <= 0L) {
+                    val lenSec = Regex(""""lengthSeconds"\s*:\s*"(\d+)"""").find(cfg.html)
+                        ?.groupValues?.getOrNull(1)?.toLongOrNull()
+                        ?: Regex(""""approxDurationMs"\s*:\s*"(\d+)"""").find(cfg.html)
+                            ?.groupValues?.getOrNull(1)?.toLongOrNull()?.div(1000L)
+                    if (lenSec != null && lenSec > 0L) {
+                        foundDurationSec = lenSec
+                    }
+                }
+                if (!hasStructuredTitle) {
+                    val rawTitle = Regex("""ytInitialPlayerResponse\s*=\s*\{""").find(cfg.html)
+                        ?.let { extractBalancedJsonObject(cfg.html, it.range.last) }
+                        ?.let(::jsonVideoTitle)
+                        ?.takeIf { !isGenericYouTubeTitle(it) }
+                    if (!rawTitle.isNullOrBlank()) {
+                        foundTitle = rawTitle
+                        hasStructuredTitle = true
+                    }
+                }
+            }
+            if (foundTitle.isNullOrBlank()) {
+                foundTitle = cfg.htmlTitle
+                    ?.removeSuffix(" - YouTube")
+                    ?.trim()
+                    ?.takeIf { !isGenericYouTubeTitle(it) }
+            }
+        }
+
+        if (!hasStructuredTitle || foundTitle.isNullOrBlank()) {
+            val oEmbedBase = youtubeApiBaseUrlOverrideForTest ?: "https://www.youtube.com"
+            val oEmbedUrl = "$oEmbedBase/oembed?url=${URLEncoder.encode(canonicalUrl, "UTF-8")}&format=json"
+            val oEmbedBody = fetchTextBody(
+                url = oEmbedUrl,
+                headers = mapOf("User-Agent" to CHROME_MOBILE_UA, "Accept" to "application/json"),
+                maxChars = 64_000,
+                connectTimeoutMs = 4_000,
+                readTimeoutMs = 5_000,
+                maxConnectAttempts = 1
+            )
+            if (oEmbedBody.isNotBlank()) {
+                runCatching {
+                    val oTitle = JSONObject(oEmbedBody).optString("title").trim()
+                    if (!isGenericYouTubeTitle(oTitle)) {
+                        foundTitle = oTitle
+                        hasStructuredTitle = true
+                    }
+                }
+            }
+        }
+
+        val finalTitle = foundTitle?.takeIf { !isGenericYouTubeTitle(it) } ?: "YouTube Video ($videoId)"
+        YouTubePlaylistEntry(
+            videoId = videoId,
+            title = finalTitle,
+            durationText = if (foundDurationSec > 0L) formatDurationClock(foundDurationSec) else null,
+            watchUrl = canonicalUrl,
+            durationSec = foundDurationSec.coerceAtLeast(0L)
         )
     }
 

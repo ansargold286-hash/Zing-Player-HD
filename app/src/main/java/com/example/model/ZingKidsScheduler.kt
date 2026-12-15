@@ -93,17 +93,7 @@ object ZingKidsScheduler {
 
     fun playlistSlotDurationMs(video: VideoItem): Long {
         val effectiveSec = if (video.durationSec > 0L) video.durationSec else DEFAULT_PLAYLIST_VIDEO_DURATION_SEC
-        val normalized = if (video.hasKnownDuration && video.durationSec > 0L) {
-            video
-        } else {
-            video.copy(
-                durationSec = effectiveSec,
-                durationText = formatDurationClock(effectiveSec),
-                hasKnownDuration = true
-            )
-        }
-        return ZingTvScheduler.rawProgramPlusBreaksDurationMs(normalized, ZingTvContentType.TV_SHOW)
-            .coerceAtLeast(1_000L)
+        return (effectiveSec * 1_000L).coerceAtLeast(1_000L)
     }
 
     fun totalPlaylistCycleDurationMs(playlist: ZingKidsPlaylistSchedule): Long {
@@ -115,10 +105,10 @@ object ZingKidsScheduler {
         return total.coerceAtLeast(1_000L)
     }
 
-    private fun resolvePlaylistWindowAndNext(
+    fun resolvePlaylistSlotAt(
         probeEpochMs: Long,
         playlist: ZingKidsPlaylistSchedule
-    ): EpisodeWindowMatch? {
+    ): Pair<Int, ZingTvActiveWindow>? {
         if (playlist.episodes.isEmpty()) return null
         val anchorMs = playlist.updatedAtEpochMs - (playlist.updatedAtEpochMs % 1_000L)
         val slotDurations = playlist.episodes.map(::playlistSlotDurationMs)
@@ -133,34 +123,54 @@ object ZingKidsScheduler {
             val ep = playlist.episodes[idx]
             val slotEnd = cursor + slotDurations[idx]
             if (probeEpochMs < slotEnd) {
-                val upNext = playlist.episodes[(idx + 1) % playlist.episodes.size].title
-                return EpisodeWindowMatch(
-                    window = ZingTvActiveWindow(
-                        startEpochMs = cursor,
-                        endEpochMs = slotEnd,
-                        program = ep,
-                        contentType = ZingTvContentType.TV_SHOW,
-                        isMovieSlot = false,
-                        isCustomScheduled = false
-                    ),
-                    upNextTitle = upNext
+                return idx to ZingTvActiveWindow(
+                    startEpochMs = cursor,
+                    endEpochMs = slotEnd,
+                    program = ep,
+                    contentType = ZingTvContentType.TV_SHOW,
+                    isMovieSlot = false,
+                    isCustomScheduled = false
                 )
             }
             cursor = slotEnd
         }
 
         val firstEp = playlist.episodes.first()
-        return EpisodeWindowMatch(
-            window = ZingTvActiveWindow(
-                startEpochMs = cycleStartMs,
-                endEpochMs = cycleStartMs + slotDurations.first(),
-                program = firstEp,
-                contentType = ZingTvContentType.TV_SHOW,
-                isMovieSlot = false,
-                isCustomScheduled = false
-            ),
-            upNextTitle = playlist.episodes[1 % playlist.episodes.size].title
+        return 0 to ZingTvActiveWindow(
+            startEpochMs = cycleStartMs,
+            endEpochMs = cycleStartMs + slotDurations.first(),
+            program = firstEp,
+            contentType = ZingTvContentType.TV_SHOW,
+            isMovieSlot = false,
+            isCustomScheduled = false
         )
+    }
+
+    fun computeAnchorEpochMsForSlotPosition(
+        nowEpochMs: Long,
+        targetIndex: Int,
+        elapsedInSlotMs: Long,
+        episodes: List<VideoItem>
+    ): Long {
+        if (episodes.isEmpty()) return nowEpochMs
+        val clampedIdx = targetIndex.coerceIn(0, episodes.lastIndex)
+        var offsetBefore = 0L
+        for (i in 0 until clampedIdx) {
+            offsetBefore += playlistSlotDurationMs(episodes[i])
+        }
+        val slotDur = playlistSlotDurationMs(episodes[clampedIdx])
+        val clampedElapsed = elapsedInSlotMs.coerceIn(0L, (slotDur - 1_000L).coerceAtLeast(0L))
+        val rawAnchor = nowEpochMs - offsetBefore - clampedElapsed
+        return rawAnchor - (rawAnchor % 1_000L)
+    }
+
+    private fun resolvePlaylistWindowAndNext(
+        probeEpochMs: Long,
+        playlist: ZingKidsPlaylistSchedule
+    ): EpisodeWindowMatch? {
+        val (idx, win) = resolvePlaylistSlotAt(probeEpochMs, playlist) ?: return null
+        val upNext = playlist.episodes[(idx + 1) % playlist.episodes.size].title
+        return EpisodeWindowMatch(window = win, upNextTitle = upNext)
     }
 
     private fun resolveEpisodeWindowWithinBlock(
@@ -232,13 +242,20 @@ object ZingKidsScheduler {
         if (customPlaylist != null && customPlaylist.episodes.isNotEmpty()) {
             val match = resolvePlaylistWindowAndNext(nowEpochMs, customPlaylist)
                 ?: return ZingTvBroadcastSnapshot.NoTvShows(isMovieSlot = false, moviesAvailableCount = 0)
-            return ZingTvScheduler.resolveSlotState(
+            val slotDurMs = playlistSlotDurationMs(match.window.program)
+            val posMs = (nowEpochMs - match.window.startEpochMs).coerceIn(0L, slotDurMs - 1L)
+            return ZingTvBroadcastSnapshot.Playing(
                 program = match.window.program,
                 contentType = ZingTvContentType.TV_SHOW,
                 isMovieSlot = false,
-                elapsedInSlotMs = (nowEpochMs - match.window.startEpochMs).coerceAtLeast(0L),
+                contentPositionMs = posMs,
+                contentDurationMs = slotDurMs,
                 upNextTitle = match.upNextTitle,
-                activeBreakPromo = validPromo
+                totalBreaksInProgram = 0,
+                completedBreaksInProgram = 0,
+                msUntilNextBreak = null,
+                upcomingBreakIndex = null,
+                isPreBreakBumperActive = false
             )
         }
         val bounds = blockBoundsAt(nowEpochMs, timeZone)

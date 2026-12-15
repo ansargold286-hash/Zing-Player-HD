@@ -23,6 +23,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -63,6 +64,7 @@ import com.example.model.VideoItem
 import com.example.model.ZingChannel
 import com.example.model.ZingKidsBlockSchedule
 import com.example.model.ZingKidsScheduler
+import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvContentType
 import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
@@ -4604,21 +4606,24 @@ class ExampleRobolectricTest {
 
             val videos = sampleVideos()
             val library = ZingTvScheduler.extractChannelLibrary(videos)
-            // Find an exact moment during normal playback right before a commercial break in tv1/tv2 loop
+            // Find an exact moment during normal playback right before a commercial break in tv1 loop
             var playingMs = dayStartMs + (14 * 3600) * 1000L
             var breakMs: Long? = null
+            var breakDurationMs = ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
             for (stepSec in 0..3600 step 30) {
                 val probe = playingMs + stepSec * 1000L
                 val snap = ZingTvScheduler.resolveAt(probe, library, tz)
                 if (snap is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak) {
-                    breakMs = probe
-                    playingMs = probe - 120_000L
+                    val elapsedInBreak = snap.totalBreakDurationMs - snap.remainingBreakMs
+                    breakMs = probe - elapsedInBreak
+                    breakDurationMs = snap.totalBreakDurationMs
+                    playingMs = breakMs - 120_000L
                     break
                 }
             }
             assertNotNull("Expected a commercial break window in test fixtures", breakMs)
             val confirmedBreakMs = breakMs!!
-            val resumedAfterBreakMs = confirmedBreakMs + ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS + 5_000L
+            val resumedAfterBreakMs = confirmedBreakMs + breakDurationMs + 5_000L
 
             var mockNowMs = playingMs
             viewModel.setZingTvClockForTest({ mockNowMs }, tz)
@@ -4726,17 +4731,20 @@ class ExampleRobolectricTest {
             val library = ZingTvScheduler.extractChannelLibrary(videos)
             var playingMs = dayStartMs + (14 * 3600) * 1000L
             var breakMs: Long? = null
+            var breakDurationMs = ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
             for (stepSec in 0..3600 step 30) {
                 val probe = playingMs + stepSec * 1000L
                 val snap = ZingTvScheduler.resolveAt(probe, library, tz)
                 if (snap is com.example.model.ZingTvBroadcastSnapshot.CommercialBreak) {
-                    breakMs = probe
-                    playingMs = probe - 120_000L
+                    val elapsedInBreak = snap.totalBreakDurationMs - snap.remainingBreakMs
+                    breakMs = probe - elapsedInBreak
+                    breakDurationMs = snap.totalBreakDurationMs
+                    playingMs = breakMs - 120_000L
                     break
                 }
             }
             val confirmedBreakMs = breakMs!!
-            val resumedAfterBreakMs = confirmedBreakMs + ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS + 5_000L
+            val resumedAfterBreakMs = confirmedBreakMs + breakDurationMs + 5_000L
 
             var mockNowMs = playingMs
             viewModel.setZingTvClockForTest({ mockNowMs }, tz)
@@ -4823,9 +4831,10 @@ class ExampleRobolectricTest {
         val tvWindow = ZingTvScheduler.resolveActiveWindowAt(daytimeLoopStartMs, library, emptyList(), tz)!!
         val tvProgramStartMs = tvWindow.startEpochMs
         assertEquals(tvShow.id, tvWindow.program.id)
+        val tvBreakDurationMs = (ZingTvScheduler.HALF_HOUR_SLOT_MS - tvShow.durationSec * 1000L) / 2L
 
         tvBreaksSec.forEachIndexed { idx, breakContentSec ->
-            val slotOffsetMs = breakContentSec * 1000L + idx * ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
+            val slotOffsetMs = breakContentSec * 1000L + idx * tvBreakDurationMs
             val breakEpochMs = tvProgramStartMs + slotOffsetMs
 
             // 18s before break -> outside 12s pre-break window
@@ -4906,10 +4915,11 @@ class ExampleRobolectricTest {
             val tvBreaksSec = ZingTvScheduler.computeBreakPointsSec(tvWindow.program.durationSec)
             assertTrue(tvBreaksSec.size >= 2)
 
+            val tvBreakDurationMs = (ZingTvScheduler.HALF_HOUR_SLOT_MS - tvWindow.program.durationSec * 1000L) / 2L
             val break1Ms = tvWindow.startEpochMs + tvBreaksSec[0] * 1000L
             val break2Ms = tvWindow.startEpochMs +
                 tvBreaksSec[1] * 1000L +
-                ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS
+                tvBreakDurationMs
 
             // Daily 8:00 PM Movie Break #1
             val movie = library.movies.first { it.id == "movie1" }
@@ -5435,9 +5445,11 @@ class ExampleRobolectricTest {
                 hasKnownDuration = true
             )
 
-            // tv1 = 1320s -> break 1 at 440s (14:07:20), break 2 at 880s + 120s break = 1000s (14:16:40)
+            // tv1 = 1320s in 30-min slot -> 2 evenly-distributed breaks of 240s (04:00) each:
+            // break 1 at 440s (14:07:20), break 2 at 880s + 240s = 1120s (14:18:40)
+            val breakDurationMs = 240_000L
             val break1StartMs = dayStartMs + (14 * 3600 + 440) * 1000L
-            val break2StartMs = dayStartMs + (14 * 3600 + 1000) * 1000L
+            val break2StartMs = dayStartMs + (14 * 3600 + 1120) * 1000L
             var mockNowMs = break1StartMs - 20_000L
 
             viewModel.setZingTvClockForTest({ mockNowMs }, tz)
@@ -5475,17 +5487,18 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
 
-            // Advance 30s -> Promo finishes, bumper countdown screen appears showing remaining 01:30!
+            // Advance 30s -> Promo finishes, bumper countdown screen appears showing remaining 03:30 + 12s teaser!
             mockNowMs = break1StartMs + 30_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_break_countdown").assertIsDisplayed()
-            composeTestRule.onNodeWithText("01:30").assertIsDisplayed()
+            composeTestRule.onNodeWithText("03:30").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_break_promo_stage").assertDoesNotExist()
 
             // Break finishes -> Resumes exact paused show position (440_000ms)
-            mockNowMs = break1StartMs + 120_000L
+            mockNowMs = break1StartMs + breakDurationMs
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
             val resumedSnap = viewModel.uiState.value.zingTvSnapshot as com.example.model.ZingTvBroadcastSnapshot.Playing
@@ -5506,6 +5519,12 @@ class ExampleRobolectricTest {
     @Test
     fun `zing kids recovers using alternate episode stream in block when primary episode stream returns null`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+        val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+        org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
         val viewModel = ZingPlayerViewModel(app)
         try {
             val tz = java.util.TimeZone.getTimeZone("UTC")
@@ -5697,6 +5716,12 @@ class ExampleRobolectricTest {
     @Config(qualifiers = "w360dp-h780dp-port")
     fun `zing kids header playlist button loads loops persists and updates youtube playlist`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+        val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+        org.robolectric.Shadows.shadowOf(caps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
             val port = server.address.port
@@ -5890,8 +5915,8 @@ class ExampleRobolectricTest {
                     viewModel.uiState.value.currentVideo?.id
                 )
                 val plSchedule = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!
-                val slot1Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[0]) // 5m + 2m break = 7m
-                val slot2Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[1]) // 4m = 4m
+                val slot1Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[0]) // 5m uninterrupted slot
+                val slot2Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[1]) // 4m uninterrupted slot
 
                 clockMs += slot1Ms + 10_000L
                 viewModel.syncZingKidsScheduleNow()
@@ -6052,6 +6077,490 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-port")
+    fun `zing kids unlimited watch links add edit pencil delete single loop and internet gate leaving zing tv untouched`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking { UserPreferencesRepository(app).saveZingKidsPlaylistSchedule(null) }
+
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            var clockMs = 1_765_454_400_000L
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            viewModel.setZingTvClockForTest({ clockMs }, tz)
+
+            var isOnline = true
+            viewModel.setZingKidsInternetCheckForTest { isOnline }
+
+            val fakeAiRepo = object : ZingKidsAiRepository {
+                override suspend fun planThreeHourBlock(blockIndex: Long, recentlyAiredSeries: List<String>) =
+                    ZingKidsBlockPlan(blockIndex, "Cartoon AI Block", listOf("cartoon"), true, "AI")
+            }
+            val fakeFetcher = object : ZingKidsEpisodeFetcher {
+                override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan) =
+                    ZingKidsEpisodeFetchResult.Error(plan, "No AI episodes needed")
+                override suspend fun resolveStream(episode: VideoItem, forceFresh: Boolean) =
+                    ResolvedPlayableYouTubeStream(
+                        primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                        adaptiveAudioUrl = null,
+                        titleHint = episode.title,
+                        headers = emptyMap()
+                    )
+            }
+            viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+            viewModel.setZingKidsWatchMetadataResolverForTest { url ->
+                val vid = VideoDownloadManager.extractYouTubeVideoId(url) ?: "Unknown00001"
+                YouTubePlaylistEntry(
+                    videoId = vid,
+                    title = "Kids Video $vid",
+                    durationText = "2:00",
+                    watchUrl = "https://www.youtube.com/watch?v=$vid",
+                    durationSec = 120L
+                )
+            }
+
+            // 1. Verify Zing TV stays completely untouched (no Zing Kids playlist button or dialog)
+            var activeChannel by mutableStateOf(ZingChannel.ZING_TV)
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState.copy(isPreviewFallbackMode = true),
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        zingTvTimeZone = tz,
+                        channel = activeChannel,
+                        onRetryZingKids = viewModel::retryZingKids,
+                        onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
+                        onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
+                        onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
+                        onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
+                        onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
+                        onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
+                        onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertDoesNotExist()
+
+            // 2. Switch to Zing Kids and add unlimited watch links (15 links via watch, youtu.be, shorts, & watch+list)
+            viewModel.openZingKids()
+            activeChannel = ZingChannel.ZING_KIDS
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertIsDisplayed()
+
+            val uiSeedUrls = listOf(
+                "https://www.youtube.com/watch?v=WatchVid001",
+                "https://youtu.be/WatchVid002?si=sharetag",
+                "https://youtube.com/shorts/WatchVid003"
+            )
+            uiSeedUrls.forEachIndexed { idx, link ->
+                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(link)
+                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+                val expectedCount = idx + 1
+                val waitEnd = System.currentTimeMillis() + 5_000L
+                while (viewModel.uiState.value.zingKidsPlaylistVideoCount != expectedCount &&
+                    System.currentTimeMillis() < waitEnd
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(15)
+                }
+                composeTestRule.waitForIdle()
+            }
+
+            // Add 12 more watch links (including watch?v=...&list=...) to verify unlimited count (15 total)
+            for (i in 4..15) {
+                val id = "WatchVid${i.toString().padStart(3, '0')}"
+                val link = if (i == 5) {
+                    "https://www.youtube.com/watch?v=$id&list=PLIGNORELIST123456"
+                } else {
+                    "https://www.youtube.com/watch?v=$id"
+                }
+                viewModel.submitZingKidsPlaylistUrl(link)
+                val waitEnd = System.currentTimeMillis() + 5_000L
+                while (viewModel.uiState.value.zingKidsPlaylistVideoCount != i &&
+                    System.currentTimeMillis() < waitEnd
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(10)
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            assertEquals(15, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            assertEquals(15, viewModel.uiState.value.zingKidsSavedVideos.size)
+            assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
+            val dlgBounds = composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").getBoundsInRoot()
+            val listBounds = composeTestRule.onNodeWithTag("zing_kids_saved_links_list").getBoundsInRoot()
+            assertTrue(
+                "Saved links list not visible: listBounds=$listBounds dlgBounds=$dlgBounds " +
+                    "showDialog=${viewModel.uiState.value.showZingKidsPlaylistDialog} err=${viewModel.uiState.value.zingKidsPlaylistError}",
+                listBounds.bottom > listBounds.top && listBounds.top < dlgBounds.bottom
+            )
+            composeTestRule.onNodeWithTag("zing_kids_saved_links_list").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_saved_item_0").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_link_edit_0").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_link_delete_0").assertIsDisplayed()
+
+            // Verify scrolling reveals item #15 (index 14)
+            composeTestRule.onNodeWithTag("zing_kids_saved_links_list")
+                .performScrollToNode(hasTestTag("zing_kids_saved_item_14"))
+            composeTestRule.onNodeWithTag("zing_kids_saved_item_14").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_saved_links_list")
+                .performScrollToNode(hasTestTag("zing_kids_saved_item_0"))
+
+            // 3. Click pencil icon on item #2 (index 1) -> verify editing banner & replace URL
+            composeTestRule.onNodeWithTag("zing_kids_link_edit_1").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_editing_banner").assertIsDisplayed()
+            assertNotNull(viewModel.uiState.value.zingKidsEditingItemId)
+
+            composeTestRule.onNodeWithTag("zing_kids_playlist_url_input")
+                .performTextReplacement("https://youtu.be/EditedVid99")
+            composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+
+            val editWait = System.currentTimeMillis() + 5_000L
+            while (viewModel.uiState.value.zingKidsEditingItemId != null && System.currentTimeMillis() < editWait) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(15)
+            }
+            composeTestRule.waitForIdle()
+            assertEquals(15, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            assertEquals("Kids Video EditedVid99", viewModel.uiState.value.zingKidsSavedVideos[1].title)
+            assertEquals("https://www.youtube.com/watch?v=EditedVid99", viewModel.uiState.value.zingKidsSavedVideos[1].mediaUrl)
+
+            // 4. Delete item #2 (index 1) via delete icon -> drops from 15 to 14
+            composeTestRule.onNodeWithTag("zing_kids_link_delete_1").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(14, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            assertFalse(viewModel.uiState.value.zingKidsSavedVideos.any { it.mediaUrl.contains("EditedVid99") })
+
+            // Delete remaining items except the first so 1 link stays -> verify continuous 1-video loop
+            val idsToRemove = viewModel.uiState.value.zingKidsSavedVideos.drop(1).map { it.id }
+            idsToRemove.forEach { viewModel.deleteZingKidsVideoItem(it) }
+            composeTestRule.waitForIdle()
+            assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            val soloId = viewModel.uiState.value.zingKidsSavedVideos.first().id
+
+            // Advance clock across exact 120s duration -> loops back smoothly to pos 0 of soloId
+            clockMs = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!.updatedAtEpochMs + 120_000L
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            val soloSnap = viewModel.uiState.value.zingKidsSnapshot as ZingTvBroadcastSnapshot.Playing
+            assertEquals(soloId, soloSnap.program.id)
+            assertEquals(0L, soloSnap.contentPositionMs)
+            assertEquals(0, soloSnap.totalBreaksInProgram)
+
+            // 5. Internet requirement gate: offline disables playback & blocks adding while keeping saved link
+            composeTestRule.onNodeWithTag("zing_kids_playlist_url_input")
+                .performTextReplacement("https://www.youtube.com/watch?v=OfflineBlocked")
+            isOnline = false
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            assertTrue(viewModel.uiState.value.zingKidsIsOffline)
+
+            composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_error").assertIsDisplayed()
+            assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+
+            composeTestRule.onNodeWithTag("zing_kids_playlist_close_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_offline_overlay").assertIsDisplayed()
+
+            // Reconnect internet -> offline banner disappears & playback resumes automatically
+            isOnline = true
+            viewModel.syncZingKidsScheduleNow()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.zingKidsIsOffline)
+            composeTestRule.onNodeWithTag("zing_kids_offline_overlay").assertDoesNotExist()
+
+            // Persisted in DataStore
+            val savedPrefs = runBlocking { UserPreferencesRepository(app).preferencesFlow.first() }
+            assertEquals(1, savedPrefs.zingKidsPlaylistSchedule?.episodes?.size)
+            assertEquals("https://www.youtube.com/watch?v=WatchVid001", savedPrefs.zingKidsPlaylistSchedule?.episodes?.first()?.mediaUrl)
+        } finally {
+            disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-port")
+    fun `zing kids resolves and plays a real YouTube watch link via InnerTube and media pipeline`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        VideoDownloadManager.clearInternalCachesForTest()
+        runBlocking { UserPreferencesRepository(app).saveZingKidsPlaylistSchedule(null) }
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        val mediaHitCount = AtomicInteger(0)
+        val innerTubeHitCount = AtomicInteger(0)
+        val mp4Stub = run {
+            val sampleRate = 8000
+            val numSamples = 4000 // 0.5s audio
+            val dataSize = numSamples * 2
+            val header = ByteArray(44)
+            fun writeAscii(offset: Int, s: String) = s.toByteArray(Charsets.US_ASCII).copyInto(header, offset)
+            fun writeLe32(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+                header[offset + 2] = ((v ushr 16) and 0xFF).toByte()
+                header[offset + 3] = ((v ushr 24) and 0xFF).toByte()
+            }
+            fun writeLe16(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+            writeAscii(0, "RIFF")
+            writeLe32(4, 36 + dataSize)
+            writeAscii(8, "WAVE")
+            writeAscii(12, "fmt ")
+            writeLe32(16, 16) // PCM chunk size
+            writeLe16(20, 1) // PCM format
+            writeLe16(22, 1) // mono
+            writeLe32(24, sampleRate)
+            writeLe32(28, sampleRate * 2) // byte rate
+            writeLe16(32, 2) // block align
+            writeLe16(34, 16) // bits per sample
+            writeAscii(36, "data")
+            writeLe32(40, dataSize)
+            header + ByteArray(dataSize)
+        }
+        val baseUrl: String
+        server.createContext("/media/bbb.mp4") { exchange ->
+            mediaHitCount.incrementAndGet()
+            exchange.responseHeaders.add("Content-Type", "video/mp4")
+            exchange.sendResponseHeaders(200, mp4Stub.size.toLong())
+            exchange.responseBody.use { it.write(mp4Stub) }
+        }
+        server.createContext("/oembed") { exchange ->
+            val body = """{"title":"Big Buck Bunny 60fps 4K"}""".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.createContext("/watch") { exchange ->
+            val html = """<html><head><title>Big Buck Bunny 60fps 4K - YouTube</title></head><body>"lengthSeconds":"596"</body></html>"""
+                .toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/html")
+            exchange.sendResponseHeaders(200, html.size.toLong())
+            exchange.responseBody.use { it.write(html) }
+        }
+        server.createContext("/youtubei/v1/player") { exchange ->
+            innerTubeHitCount.incrementAndGet()
+            val port = server.address.port
+            val json = """
+                {
+                  "playabilityStatus": { "status": "OK" },
+                  "videoDetails": {
+                    "videoId": "aqz-KE-bpKQ",
+                    "title": "Big Buck Bunny 60fps 4K",
+                    "lengthSeconds": "596"
+                  },
+                  "streamingData": {
+                    "formats": [
+                      {
+                        "itag": 18,
+                        "url": "http://127.0.0.1:$port/media/bbb.mp4",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "qualityLabel": "360p",
+                        "contentLength": "${mp4Stub.size}"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, json.size.toLong())
+            exchange.responseBody.use { it.write(json) }
+        }
+        server.start()
+        baseUrl = "http://127.0.0.1:${server.address.port}"
+
+        try {
+            VideoDownloadManager.youtubeApiBaseUrlOverrideForTest = baseUrl
+            val viewModel = ZingPlayerViewModel(app)
+            try {
+                val clockMs = 1_765_454_400_000L
+                val tz = java.util.TimeZone.getTimeZone("UTC")
+                viewModel.setZingTvClockForTest({ clockMs }, tz)
+                viewModel.setZingKidsInternetCheckForTest { true }
+
+                // Open Zing Kids using the REAL production YouTube metadata & stream resolvers
+                viewModel.openZingKids()
+                composeTestRule.setContent {
+                    ZingPlayerTheme {
+                        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                        ZingTvScreen(
+                            player = viewModel.exoPlayer,
+                            uiState = uiState,
+                            onBack = {},
+                            onAppBackgrounded = {},
+                            onAppForegrounded = {},
+                            zingTvTimeZone = tz,
+                            channel = ZingChannel.ZING_KIDS,
+                            onRetryZingKids = viewModel::retryZingKids,
+                            onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
+                            onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
+                            onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
+                            onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
+                            onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
+                            onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
+                            onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem
+                        )
+                    }
+                }
+                composeTestRule.waitForIdle()
+
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
+                composeTestRule.waitForIdle()
+
+                val realWatchLink = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(realWatchLink)
+                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+
+                val deadline = System.currentTimeMillis() + 8_000L
+                while (
+                    (viewModel.uiState.value.zingKidsPlaylistVideoCount != 1 ||
+                        viewModel.exoPlayer.mediaItemCount == 0 ||
+                        !viewModel.exoPlayer.playWhenReady) &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    Thread.sleep(25)
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                composeTestRule.waitForIdle()
+
+                assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+                val saved = viewModel.uiState.value.zingKidsSavedVideos.first()
+                assertEquals("Big Buck Bunny 60fps 4K", saved.title)
+                assertEquals(596L, saved.durationSec)
+                assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", saved.mediaUrl)
+                assertTrue("Expected InnerTube resolver to be invoked", innerTubeHitCount.get() >= 1)
+                assertTrue(
+                    "Expected ExoPlayer to load resolved media item (mediaHits=${mediaHitCount.get()}, " +
+                        "count=${viewModel.exoPlayer.mediaItemCount}, pwr=${viewModel.exoPlayer.playWhenReady}, " +
+                        "state=${viewModel.exoPlayer.playbackState}, fallback=${viewModel.uiState.value.isPreviewFallbackMode}, " +
+                        "err=${viewModel.uiState.value.playbackErrorMessage}, curVid=${viewModel.uiState.value.currentVideo?.id}, " +
+                        "offline=${viewModel.uiState.value.zingKidsIsOffline})",
+                    viewModel.exoPlayer.mediaItemCount > 0
+                )
+                val loadedUri = viewModel.exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+                assertEquals("http://127.0.0.1:${server.address.port}/media/bbb.mp4", loadedUri)
+                assertTrue("Expected Zing Kids ExoPlayer to start playing automatically", viewModel.exoPlayer.playWhenReady)
+                assertFalse(viewModel.uiState.value.isPreviewFallbackMode)
+                assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
+            } finally {
+                disposeViewModelForTest(viewModel)
+            }
+        } finally {
+            VideoDownloadManager.clearInternalCachesForTest()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `zing tv displays lower-left blue banner with show name only, English BREAK stripe, 12s ending teaser, and 2 breaks in 30-min slot`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val slotStartMs = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 11, 12, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val drama25 = VideoItem(
+                id = "drama_25",
+                title = "Starlight Romance Ep 12",
+                folderName = "TV Shows",
+                isRecent = true,
+                durationSec = 1500L, // 25 min show -> 30-min slot (2 breaks of 02:30 each)
+                durationText = "25:00",
+                aspectHintPortrait = false,
+                mediaUrl = "content://media/external/video/media/drama_25",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Starlight Romance Ep 12",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            )
+
+            var mockNowMs = slotStartMs + 30_000L
+            viewModel.setZingTvClockForTest({ mockNowMs }, tz)
+            viewModel.applyScannedVideosForTest(listOf(drama25))
+            viewModel.openZingTv()
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = uiState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        initialFullScreen = false,
+                        zingTvTimeZone = tz
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // 1. Lower-left blue banner renders show name ONLY (no date, day, or time text) and sits cleanly at lower-left
+            val frameBounds = composeTestRule.onNodeWithTag("zing_tv_preview_frame").assertIsDisplayed().getBoundsInRoot()
+            val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertIsDisplayed().getBoundsInRoot()
+            val fsBtnBounds = composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(
+                "Lower-left banner left (${bannerBounds.left}) must sit near preview left (${frameBounds.left})",
+                bannerBounds.left >= frameBounds.left && (bannerBounds.left - frameBounds.left) <= 24.dp
+            )
+            assertTrue(
+                "Lower-left banner bottom (${bannerBounds.bottom}) must sit near preview bottom (${frameBounds.bottom})",
+                bannerBounds.bottom <= frameBounds.bottom && (frameBounds.bottom - bannerBounds.bottom) <= 24.dp
+            )
+            assertTrue(
+                "Lower-left banner right (${bannerBounds.right}) must clear fullscreen button (${fsBtnBounds.left})",
+                bannerBounds.right <= fsBtnBounds.left + 4.dp
+            )
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_title")
+                .assertIsDisplayed()
+                .assertTextEquals("Starlight Romance Ep 12")
+
+            // 2. Enter Break #1 (500s = 12:08:20) -> English "BREAK" stripe (no Hindi), 02:30 timer, 12s ending teaser
+            mockNowMs = slotStartMs + 500_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("BREAK").assertIsDisplayed()
+            composeTestRule.onNodeWithText("• 1/2").assertIsDisplayed()
+            composeTestRule.onNodeWithText("02:30").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_teaser_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
+
+            // 3. After 12s teaser finishes (512s) -> teaser hides cleanly while break countdown continues ("02:18")
+            mockNowMs = slotStartMs + 512_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertDoesNotExist()
+            composeTestRule.onNodeWithText("02:18").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
         } finally {
             disposeViewModelForTest(viewModel)
         }
