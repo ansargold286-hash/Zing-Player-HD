@@ -8,6 +8,7 @@ import com.example.audio.RealMp3Encoder
 import com.example.data.DownloadProgressInfo
 import com.example.data.GitHubUpdateChecker
 import com.example.data.VideoDownloadManager
+import com.example.media.CornerWatermarkBlurGlEffect
 import com.example.model.AspectMode
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
@@ -1259,6 +1260,32 @@ class ExampleUnitTest {
         assertFalse(afterTeaser.isBreakPromoPlaying)
         assertFalse(afterTeaser.isEndingTeaserPlaying)
         assertEquals("01:48", ZingTvScheduler.formatBreakCountdown(afterTeaser.remainingBreakMs))
+    }
+
+    @Test
+    fun cornerWatermarkBlurShaderTargetsAllFourCornersWithoutDarkSpotsOrCenterQualityLoss() {
+        // 1. All four external corner logo zones receive full smooth Gaussian blur (weight == 1.0f)
+        assertEquals(1.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.05f, 0.05f), 0.001f)
+        assertEquals(1.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.95f, 0.05f), 0.001f)
+        assertEquals(1.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.05f, 0.95f), 0.001f)
+        assertEquals(1.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.95f, 0.95f), 0.001f)
+
+        // 2. Main viewing area, faces, and bottom-center subtitles pass through 1:1 untouched (weight == 0.0f)
+        assertEquals(0.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.50f, 0.50f), 0.001f)
+        assertEquals(0.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.50f, 0.35f), 0.001f)
+        assertEquals(0.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.50f, 0.92f), 0.001f)
+        assertEquals(0.0f, CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.04f, 0.50f), 0.001f)
+
+        // 3. Feather boundary tapers smoothly between 0 and 1 without hard blocky edges
+        val edgeWeight = CornerWatermarkBlurGlEffect.computeCornerBlurWeight(0.18f, 0.125f)
+        assertTrue("Expected smooth feather weight inside (0, 1), was $edgeWeight", edgeWeight > 0.05f && edgeWeight < 0.95f)
+
+        // 4. Shader preserves original pixel colors via pure clamped neighborhood sampling (no dark/black pigment blobs)
+        val shader = CornerWatermarkBlurGlEffect.FRAGMENT_SHADER
+        assertTrue(shader.contains("if (blurWeight <= 0.002)"))
+        assertTrue(shader.contains("gl_FragColor = baseColor;"))
+        assertTrue(shader.contains("clamp(uv, vec2(0.002, 0.002), vec2(0.998, 0.998))"))
+        assertFalse(shader.contains("0x0A") || shader.contains("vec3(0.0"))
     }
 }
 

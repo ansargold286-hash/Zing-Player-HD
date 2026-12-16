@@ -94,7 +94,12 @@ sealed interface ZingTvBroadcastSnapshot {
         val completedBreaksInProgram: Int,
         val msUntilNextBreak: Long? = null,
         val upcomingBreakIndex: Int? = null,
-        val isPreBreakBumperActive: Boolean = false
+        val isPreBreakBumperActive: Boolean = false,
+        val upcomingBreakDurationMs: Long = ZingTvScheduler.COMMERCIAL_BREAK_DURATION_MS,
+        val preBreakWindowDurationMs: Long = ZingTvScheduler.PRE_BREAK_BUMPER_WINDOW_MS,
+        val preBreakTeaserStartMs: Long = 0L,
+        val preBreakTeaserDurationMs: Long = 0L,
+        val preBreakTeaserPositionMs: Long = 0L
     ) : ZingTvBroadcastSnapshot
 
     data class CommercialBreak(
@@ -130,7 +135,7 @@ object ZingTvScheduler {
     const val COMMERCIAL_BREAK_DURATION_SEC: Long = 120L
     const val COMMERCIAL_BREAK_DURATION_MS: Long = COMMERCIAL_BREAK_DURATION_SEC * 1000L
     const val BREAK_ENDING_TEASER_DURATION_MS: Long = 12_000L // 12s ending-scene teaser (within 10–15s, never 60s)
-    const val PRE_BREAK_BUMPER_WINDOW_MS: Long = 12_000L // Triggers 12s (within 10–15s) before every commercial break
+    const val PRE_BREAK_BUMPER_WINDOW_MS: Long = 15_000L // Triggers ~15s before every commercial break
     const val HALF_HOUR_SLOT_SEC: Long = 1800L
     const val HALF_HOUR_SLOT_MS: Long = HALF_HOUR_SLOT_SEC * 1000L
     const val MAX_ALIGNED_MOVIE_SEC: Long = 10_800L // Movies up to 3 hours fit cleanly with breaks
@@ -1015,6 +1020,22 @@ object ZingTvScheduler {
         var cursorSlotMs = 0L
         var completedBreaks = 0
         val totalScheduledBreakMs = breakDurationsMs.sum()
+        val hasClosingInterludeBreak = alignedSlotDurationMs != null &&
+            alignedSlotDurationMs > contentDurationMs + totalScheduledBreakMs + 1_000L
+        val resolvedTotalBreaks = if (hasClosingInterludeBreak) {
+            breakPointsMs.size + 1
+        } else {
+            breakPointsMs.size
+        }
+
+        val rawPreBreakTeaserStartMs = if (contentDurationMs >= 20_000L) {
+            (contentDurationMs * 88L) / 100L
+        } else {
+            contentDurationMs / 2L
+        }
+        val maxPreBreakTeaserStartMs = (contentDurationMs - BREAK_ENDING_TEASER_DURATION_MS - 4_000L).coerceAtLeast(0L)
+        val preBreakTeaserStartMs = rawPreBreakTeaserStartMs.coerceIn(0L, maxPreBreakTeaserStartMs)
+        val maxPreBreakTeaserClipMs = (contentDurationMs - preBreakTeaserStartMs).coerceAtLeast(1_000L)
 
         for ((index, breakContentMs) in breakPointsMs.withIndex()) {
             val breakDurationMs = breakDurationsMs[index]
@@ -1023,6 +1044,22 @@ object ZingTvScheduler {
                 val contentOffsetMs = cursorContentMs + (elapsedInSlotMs - cursorSlotMs)
                 val msToBreak = (breakContentMs - contentOffsetMs).coerceAtLeast(0L)
                 val effectivePreBreakWindowMs = minOf(PRE_BREAK_BUMPER_WINDOW_MS, chunkMs)
+                val isPreBreakActive = msToBreak in 1L..effectivePreBreakWindowMs
+                val preBreakTeaserDurMs = if (isPreBreakActive) {
+                    minOf(BREAK_ENDING_TEASER_DURATION_MS, maxPreBreakTeaserClipMs).coerceAtLeast(1_000L)
+                } else {
+                    0L
+                }
+                val elapsedInPreBreakMs = if (isPreBreakActive) {
+                    (effectivePreBreakWindowMs - msToBreak).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val preBreakTeaserPosMs = if (isPreBreakActive && preBreakTeaserDurMs > 0L) {
+                    (preBreakTeaserStartMs + (elapsedInPreBreakMs % preBreakTeaserDurMs)).coerceIn(0L, contentDurationMs)
+                } else {
+                    preBreakTeaserStartMs
+                }
                 return ZingTvBroadcastSnapshot.Playing(
                     program = program,
                     contentType = contentType,
@@ -1030,11 +1067,16 @@ object ZingTvScheduler {
                     contentPositionMs = contentOffsetMs.coerceIn(0L, contentDurationMs),
                     contentDurationMs = contentDurationMs,
                     upNextTitle = upNextTitle,
-                    totalBreaksInProgram = breakPointsMs.size,
+                    totalBreaksInProgram = resolvedTotalBreaks,
                     completedBreaksInProgram = completedBreaks,
                     msUntilNextBreak = msToBreak,
                     upcomingBreakIndex = index + 1,
-                    isPreBreakBumperActive = msToBreak in 1L..effectivePreBreakWindowMs
+                    isPreBreakBumperActive = isPreBreakActive,
+                    upcomingBreakDurationMs = breakDurationMs,
+                    preBreakWindowDurationMs = effectivePreBreakWindowMs,
+                    preBreakTeaserStartMs = preBreakTeaserStartMs,
+                    preBreakTeaserDurationMs = preBreakTeaserDurMs,
+                    preBreakTeaserPositionMs = preBreakTeaserPosMs
                 )
             }
             cursorSlotMs += chunkMs

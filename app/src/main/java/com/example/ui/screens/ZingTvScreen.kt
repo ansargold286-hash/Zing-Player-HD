@@ -108,7 +108,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -146,6 +145,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.example.R
+import com.example.media.CornerWatermarkBlurGlEffect
 import com.example.model.VideoItem
 import com.example.model.ZingChannel
 import com.example.model.ZingTvBroadcastSnapshot
@@ -153,6 +153,7 @@ import com.example.model.ZingTvGuideEntry
 import com.example.model.ZingTvPromoOverlayState
 import com.example.model.ZingTvScheduler
 import com.example.ui.ZingUiState
+import com.example.ui.components.ChannelOtherLogoBlurOverlay
 import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ZingScreenProfile
@@ -438,7 +439,10 @@ fun ZingTvScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                val hideCornerOverlaysForBreak =
+                    snapshot is ZingTvBroadcastSnapshot.CommercialBreak ||
+                        (!isKidsChannel && snapshot is ZingTvBroadcastSnapshot.Playing && snapshot.isPreBreakBumperActive)
+                if (!hideCornerOverlaysForBreak) {
                     activePromoOverlay?.let { promo ->
                         ZingTvCornerPromoOverlay(
                             promo = promo,
@@ -702,12 +706,15 @@ private fun ZingTvGuideBroadcastLayout(
                             modifier = Modifier.fillMaxSize()
                         )
 
+                        val isBreakOrZingTvPreBreak =
+                            snapshot is ZingTvBroadcastSnapshot.CommercialBreak ||
+                                (!isKidsChannel && snapshot is ZingTvBroadcastSnapshot.Playing && snapshot.isPreBreakBumperActive)
                         ZingTvPreviewFrameControls(
                             profile = profile,
                             showLiveOverlay = showLiveOverlay,
                             isLandscapeOrientation = isLandscapeOrientation,
                             isMovieSlot = !isKidsChannel && snapshot?.isMovieSlot == true,
-                            showLiveAndRotate = snapshot !is ZingTvBroadcastSnapshot.CommercialBreak,
+                            showLiveAndRotate = !isBreakOrZingTvPreBreak,
                             onLiveClick = onLiveClick,
                             onToggleRotate = onToggleRotate,
                             onToggleFullScreen = onToggleFullScreen,
@@ -717,7 +724,7 @@ private fun ZingTvGuideBroadcastLayout(
                                 .padding(end = 10.dp, bottom = 10.dp)
                         )
 
-                        if (!isKidsChannel && snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                        if (!isKidsChannel && !isBreakOrZingTvPreBreak) {
                             uiState.zingTvPromoOverlay?.let { promo ->
                                 ZingTvCornerPromoOverlay(
                                     promo = promo,
@@ -805,13 +812,16 @@ private fun ZingTvGuideBroadcastLayout(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                val isBreakOrZingTvPreBreak =
+                    snapshot is ZingTvBroadcastSnapshot.CommercialBreak ||
+                        (!isKidsChannel && snapshot is ZingTvBroadcastSnapshot.Playing && snapshot.isPreBreakBumperActive)
                 // Expand / Full-screen button stays permanently visible during portrait playback AND breaks
                 ZingTvPreviewFrameControls(
                     profile = profile,
                     showLiveOverlay = showLiveOverlay,
                     isLandscapeOrientation = isLandscapeOrientation,
                     isMovieSlot = !isKidsChannel && snapshot?.isMovieSlot == true,
-                    showLiveAndRotate = snapshot !is ZingTvBroadcastSnapshot.CommercialBreak,
+                    showLiveAndRotate = !isBreakOrZingTvPreBreak,
                     onLiveClick = onLiveClick,
                     onToggleRotate = onToggleRotate,
                     onToggleFullScreen = onToggleFullScreen,
@@ -821,7 +831,7 @@ private fun ZingTvGuideBroadcastLayout(
                         .padding(end = 10.dp, bottom = 10.dp)
                 )
 
-                if (!isKidsChannel && snapshot !is ZingTvBroadcastSnapshot.CommercialBreak) {
+                if (!isKidsChannel && !isBreakOrZingTvPreBreak) {
                     uiState.zingTvPromoOverlay?.let { promo ->
                         ZingTvCornerPromoOverlay(
                             promo = promo,
@@ -1124,13 +1134,59 @@ private fun ZingTvStageOrBreakContent(
     label: String,
     modifier: Modifier = Modifier
 ) {
-    var lastBreakSnapshot by remember { mutableStateOf<ZingTvBroadcastSnapshot.CommercialBreak?>(null) }
-    if (snapshot is ZingTvBroadcastSnapshot.CommercialBreak) {
-        lastBreakSnapshot = snapshot
+    val isPreBreakSecondLayout =
+        channel == ZingChannel.ZING_TV &&
+            snapshot is ZingTvBroadcastSnapshot.Playing &&
+            snapshot.isPreBreakBumperActive
+    val isPromoPlayingInBreak = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak)?.isBreakPromoPlaying == true
+    val showCountdownScreen =
+        isPreBreakSecondLayout ||
+            (snapshot is ZingTvBroadcastSnapshot.CommercialBreak && !isPromoPlayingInBreak)
+
+    val activeBumperState = when {
+        snapshot is ZingTvBroadcastSnapshot.CommercialBreak && !snapshot.isBreakPromoPlaying -> {
+            val teaserTotalSec = (snapshot.endingTeaserDurationMs / 1000L).coerceIn(1L, 15L)
+            val elapsedInTeaserMs = (snapshot.endingTeaserPositionMs - snapshot.endingTeaserStartMs).coerceAtLeast(0L)
+            val teaserRemainingSec = ((snapshot.endingTeaserDurationMs - elapsedInTeaserMs + 999L) / 1000L)
+                .coerceIn(1L, teaserTotalSec)
+            CommercialBreakBumperUiState(
+                program = snapshot.program,
+                breakNumber = snapshot.breakNumber,
+                totalBreaksInProgram = snapshot.totalBreaksInProgram,
+                remainingBreakMs = snapshot.remainingBreakMs,
+                totalSpanMs = snapshot.totalBreakDurationMs.coerceAtLeast(1_000L),
+                showEndingTeaser = channel == ZingChannel.ZING_TV && snapshot.isEndingTeaserPlaying,
+                endingTeaserStartMs = snapshot.endingTeaserStartMs,
+                endingTeaserDurationMs = snapshot.endingTeaserDurationMs,
+                endingTeaserPositionMs = snapshot.endingTeaserPositionMs,
+                endingTeaserCountdownSec = teaserRemainingSec
+            )
+        }
+        isPreBreakSecondLayout && snapshot is ZingTvBroadcastSnapshot.Playing -> {
+            val msToBreak = (snapshot.msUntilNextBreak ?: 0L).coerceAtLeast(1L)
+            val teaserTotalSec = (snapshot.preBreakTeaserDurationMs / 1000L).coerceIn(1L, 15L)
+            val secToBreak = ((msToBreak + 999L) / 1000L).coerceAtLeast(1L)
+            val teaserRemainingSec = minOf(teaserTotalSec, secToBreak).coerceIn(1L, teaserTotalSec)
+            CommercialBreakBumperUiState(
+                program = snapshot.program,
+                breakNumber = snapshot.upcomingBreakIndex ?: 1,
+                totalBreaksInProgram = snapshot.totalBreaksInProgram,
+                remainingBreakMs = msToBreak + snapshot.upcomingBreakDurationMs,
+                totalSpanMs = (snapshot.preBreakWindowDurationMs + snapshot.upcomingBreakDurationMs).coerceAtLeast(1_000L),
+                showEndingTeaser = snapshot.preBreakTeaserDurationMs > 0L,
+                endingTeaserStartMs = snapshot.preBreakTeaserStartMs,
+                endingTeaserDurationMs = snapshot.preBreakTeaserDurationMs,
+                endingTeaserPositionMs = snapshot.preBreakTeaserPositionMs,
+                endingTeaserCountdownSec = teaserRemainingSec
+            )
+        }
+        else -> null
     }
 
-    val isPromoPlayingInBreak = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak)?.isBreakPromoPlaying == true
-    val showCountdownScreen = snapshot is ZingTvBroadcastSnapshot.CommercialBreak && !isPromoPlayingInBreak
+    var lastBumperState by remember { mutableStateOf<CommercialBreakBumperUiState?>(null) }
+    if (activeBumperState != null) {
+        lastBumperState = activeBumperState
+    }
 
     AnimatedContent(
         targetState = showCountdownScreen,
@@ -1141,10 +1197,10 @@ private fun ZingTvStageOrBreakContent(
         label = label,
         modifier = modifier
     ) { inBreakCountdown ->
-        val breakSnapshot = (snapshot as? ZingTvBroadcastSnapshot.CommercialBreak) ?: lastBreakSnapshot
-        if (inBreakCountdown && breakSnapshot != null) {
+        val bumperState = activeBumperState ?: lastBumperState
+        if (inBreakCountdown && bumperState != null) {
             CommercialBreakBumperScreen(
-                snapshot = breakSnapshot,
+                bumperState = bumperState,
                 channel = channel,
                 compactInPreview = compactInPreview,
                 isPreviewFallbackMode = uiState.isPreviewFallbackMode,
@@ -1201,7 +1257,7 @@ private fun ZingTvLiveVideoStageBox(
 ) {
     val activeBreakPromoVideo = breakPromoSnapshot?.activeBreakPromo
     val isBreakPromoMode = breakPromoSnapshot != null && activeBreakPromoVideo != null
-    val isPreBreakActive = !isBreakPromoMode && snapshot?.isPreBreakBumperActive == true
+    val isPreBreakActive = channel == ZingChannel.ZING_KIDS && !isBreakPromoMode && snapshot?.isPreBreakBumperActive == true
     val msUntilNextBreak = snapshot?.msUntilNextBreak
     val preBreakTriggerKey = "${snapshot?.program?.id.orEmpty()}_${snapshot?.upcomingBreakIndex ?: 0}"
 
@@ -1260,7 +1316,12 @@ private fun ZingTvLiveVideoStageBox(
             snapshot == null ||
             (!uiState.isPlaying && !uiState.isBuffering && !(uiState.isPreviewFallbackMode && uiState.isPlayWhenReady))
         )
-    val isKidsBlurActive = isKidsChannel && !isKidsNoSignal && snapshot != null
+    val isOtherLogoBlurActive = if (isKidsChannel) {
+        !isKidsNoSignal && snapshot != null
+    } else {
+        snapshot != null || isBreakPromoMode
+    }
+    val otherLogoBlurTagPrefix = if (isKidsChannel) "zing_kids" else "zing_tv"
 
     val cutFlashAlpha = if (isPreBreakActive && msUntilNextBreak != null && msUntilNextBreak in 1L..700L) {
         ((700L - msUntilNextBreak) / 700f).coerceIn(0f, 1f) * 0.48f
@@ -1335,6 +1396,16 @@ private fun ZingTvLiveVideoStageBox(
                             modifier = Modifier.padding(horizontal = 24.dp)
                         )
                     }
+
+                    if (isOtherLogoBlurActive) {
+                        ChannelOtherLogoBlurOverlay(
+                            tagPrefix = otherLogoBlurTagPrefix,
+                            compact = compactHeaderMode,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1.2f)
+                        )
+                    }
                 }
             } else {
                 Box(
@@ -1357,8 +1428,9 @@ private fun ZingTvLiveVideoStageBox(
                         )
                     }
 
-                    if (isKidsBlurActive) {
-                        ZingKidsOtherChannelLogoBlurMasks(
+                    if (isOtherLogoBlurActive) {
+                        ChannelOtherLogoBlurOverlay(
+                            tagPrefix = otherLogoBlurTagPrefix,
                             compact = compactHeaderMode,
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1596,17 +1668,9 @@ private fun ZingTvLiveVideoStageBox(
             }
         }
 
-        // Zing TV Lower-Left Slanted Blue Banner:
-        // Triggers with blue cut motion ONLY 10–15s before an ad/commercial break starts, then hides cleanly.
+        // First screenshot lower-left pre-break stripe is disabled on Zing TV (Zing TV switches directly to the dark-blue second break layout ~15s before break).
         var lastLowerLeftTitle by remember { mutableStateOf("") }
-        if (snapshot != null && snapshot.isPreBreakBumperActive) {
-            lastLowerLeftTitle = snapshot.program.title
-        }
-        val showLowerLeftPreBreakBanner =
-            channel == ZingChannel.ZING_TV &&
-                !isBreakPromoMode &&
-                snapshot != null &&
-                snapshot.isPreBreakBumperActive
+        val showLowerLeftPreBreakBanner = false
         val lowerLeftTriggerKey = "${snapshot?.program?.id.orEmpty()}_${snapshot?.upcomingBreakIndex ?: 0}"
 
         AnimatedVisibility(
@@ -2539,25 +2603,42 @@ private fun ZingTvBackIconButton(onBack: () -> Unit) {
     }
 }
 
+private data class CommercialBreakBumperUiState(
+    val program: VideoItem,
+    val breakNumber: Int,
+    val totalBreaksInProgram: Int,
+    val remainingBreakMs: Long,
+    val totalSpanMs: Long,
+    val showEndingTeaser: Boolean,
+    val endingTeaserStartMs: Long,
+    val endingTeaserDurationMs: Long,
+    val endingTeaserPositionMs: Long,
+    val endingTeaserCountdownSec: Long
+)
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun CommercialBreakBumperScreen(
-    snapshot: ZingTvBroadcastSnapshot.CommercialBreak,
+    bumperState: CommercialBreakBumperUiState,
     channel: ZingChannel = ZingChannel.ZING_TV,
     compactInPreview: Boolean,
     isPreviewFallbackMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val countdownText = ZingTvScheduler.formatBreakCountdown(snapshot.remainingBreakMs)
-    val totalBreakMs = snapshot.totalBreakDurationMs
+    val countdownText = ZingTvScheduler.formatBreakCountdown(bumperState.remainingBreakMs)
+    val totalSpanMs = bumperState.totalSpanMs
         .coerceAtLeast(1_000L)
         .toFloat()
     val elapsedFraction = (
-        1f - (snapshot.remainingBreakMs.toFloat() / totalBreakMs)
+        1f - (bumperState.remainingBreakMs.toFloat() / totalSpanMs)
         ).coerceIn(0f, 1f)
-    val showEndingTeaser = channel == ZingChannel.ZING_TV && snapshot.isEndingTeaserPlaying
+    val showEndingTeaser = channel == ZingChannel.ZING_TV && bumperState.showEndingTeaser
+    val breakLogoResId = if (channel == ZingChannel.ZING_KIDS) R.drawable.zing_kids_logo else R.drawable.zing_tv_logo
+    val breakLogoContentDesc = stringResource(
+        if (channel == ZingChannel.ZING_KIDS) R.string.zing_kids_title else R.string.zing_tv_title
+    )
 
-    Box(
+    Column(
         modifier = modifier
             .background(
                 Brush.verticalGradient(
@@ -2577,12 +2658,13 @@ private fun CommercialBreakBumperScreen(
                     .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
                     .padding(horizontal = 24.dp, vertical = 18.dp)
             )
-            .testTag("zing_tv_commercial_break_screen")
+            .testTag("zing_tv_commercial_break_screen"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
     ) {
         // Bold English "BREAK" Stripe Banner at top center
         Row(
             modifier = Modifier
-                .align(Alignment.TopCenter)
                 .clip(RoundedCornerShape(999.dp))
                 .background(
                     Brush.horizontalGradient(
@@ -2609,9 +2691,9 @@ private fun CommercialBreakBumperScreen(
                 fontWeight = FontWeight.Black,
                 letterSpacing = 1.6.sp
             )
-            if (snapshot.totalBreaksInProgram > 1) {
+            if (bumperState.totalBreaksInProgram > 1) {
                 Text(
-                    text = "• ${snapshot.breakNumber}/${snapshot.totalBreaksInProgram}",
+                    text = "• ${bumperState.breakNumber}/${bumperState.totalBreaksInProgram}",
                     color = CyanAccent,
                     fontSize = if (compactInPreview) 10.sp else 11.5.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -2619,85 +2701,94 @@ private fun CommercialBreakBumperScreen(
             }
         }
 
-        if (showEndingTeaser) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .fillMaxWidth()
-                    .widthIn(max = if (compactInPreview) 320.dp else 540.dp)
-                    .padding(vertical = if (compactInPreview) 24.dp else 44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compactInPreview) 8.dp else 14.dp, Alignment.CenterHorizontally)
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.zing_tv_logo),
-                    contentDescription = stringResource(R.string.zing_tv_title),
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .width(if (compactInPreview) 58.dp else 94.dp)
-                        .wrapContentHeight()
-                        .testTag("zing_tv_break_logo")
-                )
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = if (compactInPreview) 4.dp else 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val availableH = maxHeight
+            val availableW = maxWidth
 
-                ZingTvBreakEndingTeaserStage(
-                    programTitle = snapshot.program.title,
-                    mediaUrl = snapshot.program.mediaUrl,
-                    teaserStartMs = snapshot.endingTeaserStartMs,
-                    teaserDurationMs = snapshot.endingTeaserDurationMs,
-                    teaserPositionMs = snapshot.endingTeaserPositionMs,
-                    isPreviewFallbackMode = isPreviewFallbackMode,
-                    compactInPreview = compactInPreview,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .widthIn(max = if (compactInPreview) 190.dp else 360.dp)
-                )
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .widthIn(max = if (compactInPreview) 280.dp else 420.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (compactInPreview) 8.dp else 16.dp)
-            ) {
-                Image(
-                    painter = painterResource(
-                        id = if (channel == ZingChannel.ZING_KIDS) R.drawable.zing_kids_logo else R.drawable.zing_tv_logo
-                    ),
-                    contentDescription = stringResource(
-                        if (channel == ZingChannel.ZING_KIDS) R.string.zing_kids_title else R.string.zing_tv_title
-                    ),
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth(if (compactInPreview) 0.50f else 0.66f)
-                        .widthIn(max = if (compactInPreview) 180.dp else 320.dp)
-                        .wrapContentHeight()
-                        .testTag("zing_tv_break_logo")
-                )
+            if (showEndingTeaser) {
+                val requestedLogoW = if (compactInPreview) 76.dp else 112.dp
+                val gapDp = if (compactInPreview) 10.dp else 16.dp
+                val maxLogoH = (availableH - 4.dp).coerceIn(32.dp, if (compactInPreview) 66.dp else 102.dp)
+                val maxStageByHeight = ((availableH - 4.dp).coerceAtLeast(48.dp)) * (16f / 9f)
+                val maxStageByWidth = (availableW - requestedLogoW - gapDp - 8.dp).coerceAtLeast(96.dp)
+                val stageW = minOf(if (compactInPreview) 204.dp else 360.dp, maxStageByHeight, maxStageByWidth)
 
-                if (!compactInPreview) {
-                    Text(
-                        text = stringResource(R.string.zing_tv_break_subtext),
-                        color = TextWhite.copy(alpha = 0.9f),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = if (compactInPreview) 340.dp else 560.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(gapDp, Alignment.CenterHorizontally)
+                ) {
+                    Image(
+                        painter = painterResource(id = breakLogoResId),
+                        contentDescription = breakLogoContentDesc,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .width(requestedLogoW)
+                            .heightIn(max = maxLogoH)
+                            .testTag("zing_tv_break_logo")
                     )
-                    Text(
-                        text = snapshot.program.title,
-                        color = TextSlate,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
+
+                    ZingTvBreakEndingTeaserStage(
+                        programTitle = bumperState.program.title,
+                        mediaUrl = bumperState.program.mediaUrl,
+                        teaserStartMs = bumperState.endingTeaserStartMs,
+                        teaserDurationMs = bumperState.endingTeaserDurationMs,
+                        teaserPositionMs = bumperState.endingTeaserPositionMs,
+                        teaserCountdownSec = bumperState.endingTeaserCountdownSec,
+                        isPreviewFallbackMode = isPreviewFallbackMode,
+                        compactInPreview = compactInPreview,
+                        modifier = Modifier.width(stageW)
                     )
+                }
+            } else {
+                val maxLogoH = (availableH - (if (compactInPreview) 6.dp else 48.dp))
+                    .coerceIn(36.dp, if (compactInPreview) 76.dp else 128.dp)
+                Column(
+                    modifier = Modifier.widthIn(max = if (compactInPreview) 280.dp else 420.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(if (compactInPreview) 6.dp else 12.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = breakLogoResId),
+                        contentDescription = breakLogoContentDesc,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .widthIn(max = if (compactInPreview) 160.dp else 280.dp)
+                            .heightIn(max = maxLogoH)
+                            .wrapContentHeight()
+                            .testTag("zing_tv_break_logo")
+                    )
+
+                    if (!compactInPreview && availableH >= 150.dp) {
+                        Text(
+                            text = stringResource(R.string.zing_tv_break_subtext),
+                            color = TextWhite.copy(alpha = 0.9f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = bumperState.program.title,
+                            color = TextSlate,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
         }
 
         Column(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .then(
                     if (compactInPreview) {
                         Modifier.padding(horizontal = 54.dp)
@@ -2756,12 +2847,16 @@ private fun ZingTvBreakEndingTeaserStage(
     teaserStartMs: Long,
     teaserDurationMs: Long,
     teaserPositionMs: Long,
+    teaserCountdownSec: Long,
     isPreviewFallbackMode: Boolean,
     compactInPreview: Boolean,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var teaserPlayerHasError by remember(mediaUrl, teaserStartMs) {
+        mutableStateOf(false)
+    }
+    var teaserBlurEnabled by remember(context, mediaUrl, teaserStartMs, isPreviewFallbackMode) {
         mutableStateOf(false)
     }
     val teaserPlayer: ExoPlayer? = remember(context, mediaUrl, teaserStartMs, isPreviewFallbackMode) {
@@ -2775,6 +2870,7 @@ private fun ZingTvBreakEndingTeaserStage(
                 ExoPlayer.Builder(context)
                     .setLoadControl(teaserLoadControl)
                     .build().apply {
+                        teaserBlurEnabled = CornerWatermarkBlurGlEffect.applyToPlayerIfSupported(this)
                         repeatMode = Player.REPEAT_MODE_OFF
                         setMediaItem(MediaItem.fromUri(Uri.parse(mediaUrl)))
                         prepare()
@@ -2789,7 +2885,26 @@ private fun ZingTvBreakEndingTeaserStage(
         if (teaserPlayer != null) {
             val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    if (teaserBlurEnabled && CornerWatermarkBlurGlEffect.isVideoFrameProcessingError(error)) {
+                        teaserBlurEnabled = false
+                        runCatching {
+                            teaserPlayer.setVideoEffects(emptyList())
+                            teaserPlayer.seekTo(teaserStartMs)
+                            teaserPlayer.prepare()
+                            teaserPlayer.playWhenReady = true
+                        }
+                        return
+                    }
                     teaserPlayerHasError = true
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) {
+                        runCatching {
+                            teaserPlayer.seekTo(teaserStartMs)
+                            teaserPlayer.playWhenReady = true
+                        }
+                    }
                 }
             }
             teaserPlayer.addListener(listener)
@@ -2808,13 +2923,13 @@ private fun ZingTvBreakEndingTeaserStage(
 
     LaunchedEffect(teaserPlayer, teaserPositionMs, teaserPlayerHasError) {
         if (teaserPlayer != null && !teaserPlayerHasError && teaserPlayer.playbackState == Player.STATE_READY) {
-            if (kotlin.math.abs(teaserPlayer.currentPosition - teaserPositionMs) > 3_500L) {
+            if (kotlin.math.abs(teaserPlayer.currentPosition - teaserPositionMs) > 4_000L) {
                 teaserPlayer.seekTo(teaserPositionMs)
             }
         }
     }
 
-    val teaserSecondsTotal = (teaserDurationMs / 1000L).coerceIn(1L, 15L)
+    val safeBadgeSeconds = teaserCountdownSec.coerceIn(1L, (teaserDurationMs / 1000L).coerceIn(1L, 15L))
 
     Column(
         modifier = modifier
@@ -2876,6 +2991,12 @@ private fun ZingTvBreakEndingTeaserStage(
                 }
             }
 
+            ChannelOtherLogoBlurOverlay(
+                tagPrefix = "zing_tv_teaser",
+                compact = true,
+                modifier = Modifier.fillMaxSize()
+            )
+
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -2887,7 +3008,7 @@ private fun ZingTvBreakEndingTeaserStage(
                     .testTag("zing_tv_break_teaser_badge")
             ) {
                 Text(
-                    text = "${stringResource(R.string.zing_tv_break_teaser_badge)} • ${teaserSecondsTotal}s",
+                    text = "${stringResource(R.string.zing_tv_break_teaser_badge)} • ${safeBadgeSeconds}s",
                     color = GoldHdLight,
                     fontSize = if (compactInPreview) 6.5.sp else 8.5.sp,
                     fontWeight = FontWeight.ExtraBold,
@@ -2913,6 +3034,10 @@ private fun ZingTvCornerPromoOverlay(
         mutableStateOf(false)
     }
 
+    var promoBlurEnabled by remember(context, promo.slotId, promo.video.mediaUrl, isPreviewFallbackMode) {
+        mutableStateOf(false)
+    }
+
     val promoPlayer: ExoPlayer? = remember(context, promo.slotId, promo.video.mediaUrl, isPreviewFallbackMode) {
         if (isPreviewFallbackMode) {
             null
@@ -2924,6 +3049,7 @@ private fun ZingTvCornerPromoOverlay(
                 ExoPlayer.Builder(context)
                     .setLoadControl(promoLoadControl)
                     .build().apply {
+                        promoBlurEnabled = CornerWatermarkBlurGlEffect.applyToPlayerIfSupported(this)
                         volume = 0f
                         repeatMode = Player.REPEAT_MODE_ALL
                         setMediaItem(MediaItem.fromUri(Uri.parse(promo.video.mediaUrl)))
@@ -2941,6 +3067,15 @@ private fun ZingTvCornerPromoOverlay(
         if (promoPlayer != null) {
             val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    if (promoBlurEnabled && CornerWatermarkBlurGlEffect.isVideoFrameProcessingError(error)) {
+                        promoBlurEnabled = false
+                        runCatching {
+                            promoPlayer.setVideoEffects(emptyList())
+                            promoPlayer.prepare()
+                            promoPlayer.playWhenReady = true
+                        }
+                        return
+                    }
                     promoPlayerHasError = true
                 }
             }
@@ -3054,6 +3189,11 @@ private fun ZingTvCornerPromoOverlay(
                             contentScale = ContentScale.Crop
                         )
                     }
+                    ChannelOtherLogoBlurOverlay(
+                        tagPrefix = "zing_tv_promo",
+                        compact = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
 
@@ -3420,48 +3560,6 @@ private fun ZingKidsNoSignalStripBadge(
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 1.4.sp
         )
-    }
-}
-
-@Composable
-private fun ZingKidsOtherChannelLogoBlurMasks(
-    compact: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val edgePad = if (compact) 6.dp else 12.dp
-    val cornerW = if (compact) 74.dp else 112.dp
-    val cornerH = if (compact) 26.dp else 38.dp
-    val wideCornerW = if (compact) 84.dp else 126.dp
-
-    @Composable
-    fun CornerBlurPad(tag: String, width: androidx.compose.ui.unit.Dp, padModifier: Modifier) {
-        Box(
-            modifier = padModifier
-                .padding(edgePad)
-                .width(width)
-                .height(cornerH)
-                .clip(RoundedCornerShape(14.dp))
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xE80A1128),
-                            Color(0xC20F1B3D),
-                            Color(0x550A1128),
-                            Color.Transparent
-                        )
-                    )
-                )
-                .blur(12.dp)
-                .testTag(tag)
-        )
-    }
-
-    Box(modifier = modifier) {
-        // Frosted blur behind Zing Kids watermark & over third-party top-right, bottom-left, bottom-right channel bugs
-        CornerBlurPad("zing_kids_other_logo_blur_top_left", cornerW, Modifier.align(Alignment.TopStart))
-        CornerBlurPad("zing_kids_other_logo_blur_top_right", cornerW, Modifier.align(Alignment.TopEnd))
-        CornerBlurPad("zing_kids_other_logo_blur_bottom_left", wideCornerW, Modifier.align(Alignment.BottomStart))
-        CornerBlurPad("zing_kids_other_logo_blur_bottom_right", cornerW, Modifier.align(Alignment.BottomEnd))
     }
 }
 

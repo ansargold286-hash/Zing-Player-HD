@@ -2153,6 +2153,11 @@ class ExampleRobolectricTest {
             }
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("player_brand_watermark").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_top_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_top_right").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_bottom_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_bottom_right").assertIsDisplayed()
             composeTestRule.onNodeWithTag("player_back_button").assertIsDisplayed()
 
             composeTestRule.runOnUiThread {
@@ -2160,6 +2165,7 @@ class ExampleRobolectricTest {
             }
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("player_brand_watermark").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("player_other_logo_blur_overlay").assertDoesNotExist()
         } finally {
             viewModel.closeVideo()
         }
@@ -3852,10 +3858,13 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_short_watermark_logo").assertDoesNotExist()
 
-            // Shorts screen while watching shorts displays Zing Short watermark cleanly
+            // Shorts screen while watching shorts displays Zing Short watermark cleanly above corner blur overlay
             activeMode = "shorts_active"
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_short_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_short_other_logo_blur_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_short_other_logo_blur_top_right").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_short_other_logo_blur_bottom_right").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertDoesNotExist()
             composeTestRule.onNodeWithTag("player_brand_watermark").assertDoesNotExist()
         } finally {
@@ -4837,17 +4846,24 @@ class ExampleRobolectricTest {
             val slotOffsetMs = breakContentSec * 1000L + idx * tvBreakDurationMs
             val breakEpochMs = tvProgramStartMs + slotOffsetMs
 
-            // 18s before break -> outside 12s pre-break window
+            // 18s before break -> outside 15s pre-break window
             val outsideSnap = ZingTvScheduler.resolveAt(breakEpochMs - 18_000L, library, tz)
                 as com.example.model.ZingTvBroadcastSnapshot.Playing
             assertFalse("Should not activate pre-break bumper 18s early", outsideSnap.isPreBreakBumperActive)
             assertEquals(18_000L, outsideSnap.msUntilNextBreak)
             assertEquals(idx + 1, outsideSnap.upcomingBreakIndex)
 
-            // 12s and 3s before break -> inside pre-break window (10–15s closing clip)
+            // 15s, 12s, and 3s before break -> inside 15s pre-break window with ~88% ending-scene teaser
+            val entry15Snap = ZingTvScheduler.resolveAt(breakEpochMs - 15_000L, library, tz)
+                as com.example.model.ZingTvBroadcastSnapshot.Playing
+            assertTrue("Should activate pre-break second layout at 15s before break #${idx + 1}", entry15Snap.isPreBreakBumperActive)
+            assertEquals(15_000L, entry15Snap.msUntilNextBreak)
+            assertEquals(12_000L, entry15Snap.preBreakTeaserDurationMs)
+            assertEquals(idx + 1, entry15Snap.upcomingBreakIndex)
+
             val entrySnap = ZingTvScheduler.resolveAt(breakEpochMs - 12_000L, library, tz)
                 as com.example.model.ZingTvBroadcastSnapshot.Playing
-            assertTrue("Should activate pre-break bumper at 12s before break #${idx + 1}", entrySnap.isPreBreakBumperActive)
+            assertTrue("Should stay active at 12s before break #${idx + 1}", entrySnap.isPreBreakBumperActive)
             assertEquals(12_000L, entrySnap.msUntilNextBreak)
             assertEquals(idx + 1, entrySnap.upcomingBreakIndex)
 
@@ -4948,90 +4964,82 @@ class ExampleRobolectricTest {
             }
             composeTestRule.waitForIdle()
 
-            // 1) Outside 12s pre-break window -> Coming Up Next banner & transition fx hidden
+            // 1) Outside 15s pre-break window -> normal playback with watermark logo, NO first-layout banner & NO break screen
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertDoesNotExist()
 
-            // 2) Enter 11s before Break #1 in Guide Preview -> banner, artwork, countdown & transition fx appear,
-            //    and fullscreen button remains completely clear & visible
-            mockNowMs = break1Ms - 11_000L
+            // 2) Enter 15s before Break #1 in Guide Preview -> opens Second Layout (dark blue break screen with
+            //    BREAK badge, left channel logo, actual ending-scene teaser & timer bar) — NEVER first screenshot banner!
+            mockNowMs = break1Ms - 15_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
-            val logoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
-            val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed().getBoundsInRoot()
-            val bannerWidthDp = bannerBounds.right - bannerBounds.left
-            val logoWidthDp = logoBounds.right - logoBounds.left
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_badge").assertIsDisplayed()
+            val breakLogoBounds = composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed().getBoundsInRoot()
+            val teaserBounds = composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed().getBoundsInRoot()
             assertTrue(
-                "Pre-break poster width ($bannerWidthDp) must stay compact at channel logo scale ($logoWidthDp)",
-                bannerWidthDp <= logoWidthDp + 10.dp && bannerWidthDp >= logoWidthDp - 10.dp
+                "Channel logo (${breakLogoBounds.left}) must sit cleanly to the left of the ending teaser (${teaserBounds.left})",
+                breakLogoBounds.left < teaserBounds.left
             )
-            assertTrue(
-                "Pre-break poster (${bannerBounds.top}) must sit directly below channel logo (${logoBounds.bottom}) with only a slight gap",
-                bannerBounds.top >= logoBounds.bottom - 4.dp && (bannerBounds.top - logoBounds.bottom) <= 14.dp
-            )
-            assertTrue(
-                "Pre-break poster bottom-left edge (${bannerBounds.left}) must align near channel logo (${logoBounds.left})",
-                kotlin.math.abs((bannerBounds.left - logoBounds.left).value) <= 6f
-            )
+            composeTestRule.onNodeWithTag("zing_tv_break_teaser_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_countdown").assertIsDisplayed()
+            assertFalse("Main show exoPlayer must pause during pre-break ending teaser", viewModel.exoPlayer.playWhenReady)
+            composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed()
 
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_countdown_badge").assertIsDisplayed()
-            composeTestRule.onNodeWithText("BREAK IN 11s", substring = true).assertIsDisplayed()
-            val fsBtnBounds = composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed().getBoundsInRoot()
-            assertTrue(
-                "Pre-break banner right edge (${bannerBounds.right}) must not overlap fullscreen button (${fsBtnBounds.left})",
-                bannerBounds.right <= fsBtnBounds.left + 4.dp
-            )
-
-            // 3) Timer reaches 0 -> cuts smoothly into Commercial Break #1 and hides pre-break bumper
+            // 3) Timer reaches 0 -> enters Commercial Break #1 while keeping Zing TV channel logo continuously visible!
             mockNowMs = break1Ms
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertDoesNotExist()
 
-            // 4) Advance to 10s before Break #2 of same program -> automatically re-triggers!
-            mockNowMs = break2Ms - 10_000L
+            // 4) Advance to 14s before Break #2 of same program -> automatically re-triggers Second Layout!
+            mockNowMs = break2Ms - 14_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
-            composeTestRule.onNodeWithText("BREAK IN 10s", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
 
-            // 5) Full-Screen Daily 8 PM Movie at 11s before Break #1 -> triggers compact below logo on movies too!
+            // 5) Full-Screen Daily 8 PM Movie at 12s before Break #1 -> Second Layout shows left logo, teaser & countdown cleanly!
             fullScreenState = true
-            mockNowMs = movieBreak1Ms - 11_000L
+            mockNowMs = movieBreak1Ms - 12_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
 
-            val fsLogoBounds = composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed().getBoundsInRoot()
-            val fsBannerBounds = composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertIsDisplayed().getBoundsInRoot()
-            val fsBannerWidthDp = fsBannerBounds.right - fsBannerBounds.left
-            val fsLogoWidthDp = fsLogoBounds.right - fsLogoBounds.left
+            val fsBreakLogoBounds = composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed().getBoundsInRoot()
+            val fsTeaserBounds = composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed().getBoundsInRoot()
             assertTrue(
-                "Full-screen pre-break poster width ($fsBannerWidthDp) must match channel logo ($fsLogoWidthDp)",
-                fsBannerWidthDp <= fsLogoWidthDp + 12.dp && fsBannerWidthDp >= fsLogoWidthDp - 12.dp
+                "Fullscreen channel logo (${fsBreakLogoBounds.left}) must appear on left beside ending teaser (${fsTeaserBounds.left})",
+                fsBreakLogoBounds.left < fsTeaserBounds.left
             )
-            assertTrue(
-                "Full-screen pre-break poster (${fsBannerBounds.top}) must sit directly below logo (${fsLogoBounds.bottom})",
-                fsBannerBounds.top >= fsLogoBounds.bottom - 4.dp && (fsBannerBounds.top - fsLogoBounds.bottom) <= 16.dp
-            )
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner_image").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_transition_fx").assertIsDisplayed()
-            composeTestRule.onNodeWithText("BREAK IN 11s", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
 
-            // And hides seamlessly when the movie enters Commercial Break
+            // And keeps channel logo visible when the movie enters Commercial Break (both teaser & post-teaser)
             mockNowMs = movieBreak1Ms
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
+
+            mockNowMs = movieBreak1Ms + 20_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
         } finally {
             disposeViewModelForTest(viewModel)
         }
@@ -6489,11 +6497,16 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_bottom_left").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_bottom_right").assertIsDisplayed()
 
-            // 4. Switching to Zing TV keeps Zing TV completely untouched: NO blur masks, NO M3U8 button, NO No Signal!
+            // 4. Switching to Zing TV applies Zing TV's own clean corner logo blur across all 4 corners while keeping Zing Kids's M3U8 button / No Signal isolated!
             activeChannel = ZingChannel.ZING_TV
             viewModel.openZingTv()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_other_logo_blur_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_other_logo_blur_top_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_other_logo_blur_top_right").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_other_logo_blur_bottom_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_other_logo_blur_bottom_right").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_top_right").assertDoesNotExist()
@@ -6553,7 +6566,7 @@ class ExampleRobolectricTest {
                 hasKnownDuration = true
             )
 
-            // 1. Mid-show (30s in, 470s before break) -> lower-left blue show banner stays HIDDEN
+            // 1. Mid-show (30s in, 470s before break) -> normal playback with Zing TV watermark logo; no pre-break overlays
             var mockNowMs = slotStartMs + 30_000L
             viewModel.setZingTvClockForTest({ mockNowMs }, tz)
             viewModel.applyScannedVideosForTest(listOf(drama25))
@@ -6574,34 +6587,38 @@ class ExampleRobolectricTest {
                 }
             }
             composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertDoesNotExist()
 
-            // 2. 12 seconds before Break #1 (488s) -> lower-left blue cut banner slides in with show name ONLY!
-            mockNowMs = slotStartMs + 488_000L
+            // 2. 15 seconds before Break #1 (485s) -> opens Second Layout (dark-blue break screen with BREAK • 1/2,
+            //    left channel logo, actual ending-scene preview & COMING UP NEAR THE END • 12s, and BACK IN timer),
+            //    and NEVER shows the first screenshot banner!
+            mockNowMs = slotStartMs + 485_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.mainClock.advanceTimeBy(450L)
             composeTestRule.waitForIdle()
 
-            val frameBounds = composeTestRule.onNodeWithTag("zing_tv_preview_frame").assertIsDisplayed().getBoundsInRoot()
-            val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertIsDisplayed().getBoundsInRoot()
-            val fsBtnBounds = composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed().getBoundsInRoot()
-            assertTrue(
-                "Lower-left banner left (${bannerBounds.left}) must sit near preview left (${frameBounds.left})",
-                bannerBounds.left >= frameBounds.left && (bannerBounds.left - frameBounds.left) <= 24.dp
-            )
-            assertTrue(
-                "Lower-left banner bottom (${bannerBounds.bottom}) must sit near preview bottom (${frameBounds.bottom})",
-                bannerBounds.bottom <= frameBounds.bottom && (frameBounds.bottom - bannerBounds.bottom) <= 24.dp
-            )
-            assertTrue(
-                "Lower-left banner right (${bannerBounds.right}) must clear fullscreen button (${fsBtnBounds.left})",
-                bannerBounds.right <= fsBtnBounds.left + 4.dp
-            )
-            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_title")
-                .assertIsDisplayed()
-                .assertTextEquals("Starlight Romance Ep 12")
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_pre_break_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("BREAK").assertIsDisplayed()
+            composeTestRule.onNodeWithText("• 1/2").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_ending_teaser_stage").assertIsDisplayed()
+            composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText("02:45").assertIsDisplayed()
 
-            // 3. Enter Break #1 (500s = 12:08:20) -> lower-left banner hides cleanly, English "BREAK" stripe, 02:30 timer, 12s ending teaser
+            // At 12 seconds before Break #1 (488s) -> BACK IN counts down cleanly (02:42) with logo intact
+            mockNowMs = slotStartMs + 488_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithText("02:42").assertIsDisplayed()
+
+            // 3. Enter Break #1 (500s = 12:08:20) -> channel logo stays cleanly visible (never disappears!), 02:30 timer & teaser continue
             mockNowMs = slotStartMs + 500_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.mainClock.advanceTimeBy(350L)
@@ -6609,6 +6626,7 @@ class ExampleRobolectricTest {
 
             composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_break_badge").assertIsDisplayed()
             composeTestRule.onNodeWithText("BREAK").assertIsDisplayed()
             composeTestRule.onNodeWithText("• 1/2").assertIsDisplayed()
@@ -6617,7 +6635,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_break_teaser_badge").assertIsDisplayed()
             composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
 
-            // 4. After 12s teaser finishes (512s) -> teaser hides cleanly while break countdown continues ("02:18")
+            // 4. After 12s teaser finishes (512s) -> break channel logo stays visible cleanly while countdown continues ("02:18")
             mockNowMs = slotStartMs + 512_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()

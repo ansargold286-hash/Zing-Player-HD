@@ -97,6 +97,7 @@ import com.example.model.VideoItem
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
+import com.example.ui.components.ChannelOtherLogoBlurOverlay
 import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
@@ -458,6 +459,18 @@ fun ShortsPlayerScreen(
                     tint = TextWhite
                 )
             }
+        }
+
+        // Auto-blur external corner watermarks on Shorts playback cleanly without dark spots,
+        // layered strictly below Zing Short's own watermark logo.
+        if (shortVideos.isNotEmpty() && uiState.playbackErrorMessage == null) {
+            ChannelOtherLogoBlurOverlay(
+                tagPrefix = "zing_short",
+                compact = false,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(0.5f)
+            )
         }
 
         // Custom Zing Short channel watermark logo — shown ONLY inside Shorts view while watching shorts

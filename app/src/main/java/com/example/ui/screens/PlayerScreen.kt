@@ -143,6 +143,7 @@ import com.example.model.AspectMode
 import com.example.model.formatDurationClock
 import com.example.ui.PlaybackProgress
 import com.example.ui.ZingUiState
+import com.example.ui.components.ChannelOtherLogoBlurOverlay
 import com.example.ui.components.ImmersivePlaybackEffect
 import com.example.ui.components.KeepScreenAwakeEffect
 import com.example.ui.components.ToastPill
@@ -625,6 +626,16 @@ fun PlayerScreen(
                         } else {
                             ContentScale.Fit
                         }
+                    )
+                }
+
+                if (uiState.playbackErrorMessage == null && (isActivelyPlaying || hasStartedPlaying)) {
+                    ChannelOtherLogoBlurOverlay(
+                        tagPrefix = "player",
+                        compact = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(0.5f)
                     )
                 }
             }

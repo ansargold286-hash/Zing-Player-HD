@@ -39,6 +39,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.example.BuildConfig
 import com.example.audio.BoostAudioProcessor
+import com.example.media.CornerWatermarkBlurGlEffect
 import com.example.data.CapturedYouTubeStream
 import com.example.data.DeviceDeleteResult
 import com.example.data.DeviceVideoFileDeleter
@@ -282,6 +283,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private val boostAudioProcessor = BoostAudioProcessor()
+    private var videoWatermarkBlurEnabled: Boolean = false
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(
         appContext,
@@ -512,6 +514,20 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (videoWatermarkBlurEnabled && CornerWatermarkBlurGlEffect.isVideoFrameProcessingError(error)) {
+                videoWatermarkBlurEnabled = false
+                val resumePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val shouldPlay = exoPlayer.playWhenReady
+                runCatching {
+                    exoPlayer.setVideoEffects(emptyList())
+                    if (exoPlayer.mediaItemCount > 0) {
+                        exoPlayer.seekTo(resumePosMs)
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = shouldPlay
+                    }
+                }
+                return
+            }
             val state = _uiState.value
             if (state.isZingKidsActive) {
                 val activeKidsProgram = state.currentVideo
@@ -575,6 +591,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 previousVolumeBeforeMute = if (initialVolPct > 0) initialVolPct else 75
             )
         }
+        videoWatermarkBlurEnabled = CornerWatermarkBlurGlEffect.applyToPlayerIfSupported(exoPlayer)
         exoPlayer.addListener(playerListener)
         exoPlayer.volume = if (initialVolPct == 0) 0f else 1.0f
         exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
@@ -5391,7 +5408,56 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 val isNewProgram = zingTvLoadedVideoId != program.id
                 val needsLoad = isNewProgram || forcePrepare ||
                     (!_uiState.value.isPreviewFallbackMode && exoPlayer.playbackState == Player.STATE_IDLE)
-                if (needsLoad) {
+
+                if (snapshot.isPreBreakBumperActive) {
+                    zingTvWasInBreak = true
+                    zingTvBufferingStallMs = 0L
+                    if (needsLoad) {
+                        zingTvLoadedVideoId = program.id
+                        _uiState.update {
+                            it.copy(
+                                zingTvLibrary = library,
+                                zingTvSnapshot = snapshot,
+                                zingTvActiveWindow = activeWin,
+                                zingTvGuideEntries = guideEntries,
+                                zingTvPromoOverlay = promoOverlay,
+                                currentVideo = program,
+                                detectedPortrait = program.aspectHintPortrait,
+                                detectedAspectRatio = if (program.aspectHintPortrait) 9f / 16f else 16f / 9f,
+                                isPreviewFallbackMode = false,
+                                playbackErrorMessage = null,
+                                isPlaying = false,
+                                isPlayWhenReady = false,
+                                isBuffering = false
+                            )
+                        }
+                        prepareZingTvMedia(
+                            url = program.mediaUrl,
+                            positionMs = targetPosMs,
+                            playWhenReady = false
+                        )
+                    } else {
+                        if (exoPlayer.playWhenReady || exoPlayer.isPlaying) {
+                            exoPlayer.playWhenReady = false
+                            exoPlayer.pause()
+                        }
+                        _uiState.update {
+                            it.copy(
+                                zingTvLibrary = library,
+                                zingTvSnapshot = snapshot,
+                                zingTvActiveWindow = activeWin,
+                                zingTvGuideEntries = guideEntries,
+                                zingTvPromoOverlay = promoOverlay,
+                                currentVideo = program,
+                                isPreviewFallbackMode = false,
+                                playbackErrorMessage = null,
+                                isPlaying = false,
+                                isPlayWhenReady = false,
+                                isBuffering = false
+                            )
+                        }
+                    }
+                } else if (needsLoad) {
                     zingTvLoadedVideoId = program.id
                     zingTvWasInBreak = false
                     zingTvBufferingStallMs = 0L
