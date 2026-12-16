@@ -108,6 +108,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -211,7 +212,8 @@ fun ZingTvScreen(
     onClearZingKidsPlaylist: () -> Unit = {},
     onStartEditZingKidsItem: (String) -> Unit = {},
     onCancelEditZingKidsItem: () -> Unit = {},
-    onDeleteZingKidsItem: (String) -> Unit = {}
+    onDeleteZingKidsItem: (String) -> Unit = {},
+    onSelectZingKidsM3u8Stream: (String) -> Unit = {}
 ) {
     val profile = rememberZingScreenProfile()
     val context = LocalContext.current
@@ -430,6 +432,7 @@ fun ZingTvScreen(
                     onToggleFullScreen = toggleFullScreenMode,
                     onToggleRotate = toggleOrientation,
                     onRetryZingKids = onRetryZingKids,
+                    onOpenZingKidsPlaylistDialog = onOpenZingKidsPlaylistDialog,
                     onBack = handleBackNavigation,
                     label = "fullScreenBreakTransition",
                     modifier = Modifier.fillMaxSize()
@@ -496,7 +499,8 @@ fun ZingTvScreen(
                 onClearPlaylist = { onClearZingKidsPlaylist() },
                 onStartEditItem = onStartEditZingKidsItem,
                 onCancelEditItem = onCancelEditZingKidsItem,
-                onDeleteItem = onDeleteZingKidsItem
+                onDeleteItem = onDeleteZingKidsItem,
+                onSelectItem = onSelectZingKidsM3u8Stream
             )
         }
     }
@@ -692,6 +696,7 @@ private fun ZingTvGuideBroadcastLayout(
                             onToggleFullScreen = onToggleFullScreen,
                             onToggleRotate = onToggleRotate,
                             onRetryZingKids = onRetryZingKids,
+                            onOpenZingKidsPlaylistDialog = onOpenZingKidsPlaylistDialog,
                             onBack = onBack,
                             label = "wideGuideBreakTransition",
                             modifier = Modifier.fillMaxSize()
@@ -794,6 +799,7 @@ private fun ZingTvGuideBroadcastLayout(
                     onToggleFullScreen = onToggleFullScreen,
                     onToggleRotate = onToggleRotate,
                     onRetryZingKids = onRetryZingKids,
+                    onOpenZingKidsPlaylistDialog = onOpenZingKidsPlaylistDialog,
                     onBack = onBack,
                     label = "compactGuideBreakTransition",
                     modifier = Modifier.fillMaxSize()
@@ -1113,6 +1119,7 @@ private fun ZingTvStageOrBreakContent(
     onToggleFullScreen: () -> Unit,
     onToggleRotate: () -> Unit,
     onRetryZingKids: () -> Unit,
+    onOpenZingKidsPlaylistDialog: () -> Unit = {},
     onBack: () -> Unit,
     label: String,
     modifier: Modifier = Modifier
@@ -1162,6 +1169,7 @@ private fun ZingTvStageOrBreakContent(
                 onToggleFullScreen = onToggleFullScreen,
                 onToggleRotate = onToggleRotate,
                 onRetryZingKids = onRetryZingKids,
+                onOpenZingKidsPlaylistDialog = onOpenZingKidsPlaylistDialog,
                 onBack = onBack,
                 modifier = Modifier.fillMaxSize()
             )
@@ -1187,6 +1195,7 @@ private fun ZingTvLiveVideoStageBox(
     onToggleFullScreen: () -> Unit,
     onToggleRotate: () -> Unit,
     onRetryZingKids: () -> Unit,
+    onOpenZingKidsPlaylistDialog: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1243,6 +1252,16 @@ private fun ZingTvLiveVideoStageBox(
         }
     }
 
+    val isKidsChannel = channel == ZingChannel.ZING_KIDS
+    val isKidsNoSignal = isKidsChannel && (
+        uiState.zingKidsIsOffline ||
+            !uiState.zingKidsErrorMessage.isNullOrBlank() ||
+            !uiState.playbackErrorMessage.isNullOrBlank() ||
+            snapshot == null ||
+            (!uiState.isPlaying && !uiState.isBuffering && !(uiState.isPreviewFallbackMode && uiState.isPlayWhenReady))
+        )
+    val isKidsBlurActive = isKidsChannel && !isKidsNoSignal && snapshot != null
+
     val cutFlashAlpha = if (isPreBreakActive && msUntilNextBreak != null && msUntilNextBreak in 1L..700L) {
         ((700L - msUntilNextBreak) / 700f).coerceIn(0f, 1f) * 0.48f
     } else {
@@ -1281,7 +1300,7 @@ private fun ZingTvLiveVideoStageBox(
                     .aspectRatio(resolvedAspectRatio)
             }
 
-            if (uiState.isPreviewFallbackMode) {
+            if (uiState.isPreviewFallbackMode && !isKidsNoSignal) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1337,6 +1356,15 @@ private fun ZingTvLiveVideoStageBox(
                             contentScale = ContentScale.Fit
                         )
                     }
+
+                    if (isKidsBlurActive) {
+                        ZingKidsOtherChannelLogoBlurMasks(
+                            compact = compactHeaderMode,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1.2f)
+                        )
+                    }
                 }
             }
 
@@ -1361,7 +1389,7 @@ private fun ZingTvLiveVideoStageBox(
                 }
             }
 
-            if (uiState.isBuffering && !uiState.isPreviewFallbackMode && !(channel == ZingChannel.ZING_KIDS && uiState.zingKidsIsOffline)) {
+            if (uiState.isBuffering && !uiState.isPreviewFallbackMode && !isKidsNoSignal) {
                 CircularProgressIndicator(
                     color = CyanAccent,
                     modifier = Modifier.size(36.dp)
@@ -1369,11 +1397,11 @@ private fun ZingTvLiveVideoStageBox(
             }
         }
 
-        if (channel == ZingChannel.ZING_KIDS && uiState.zingKidsIsOffline) {
+        if (isKidsChannel && uiState.zingKidsIsOffline) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xE6040816))
+                    .background(Color(0xEB040816))
                     .zIndex(2.4f)
                     .testTag("zing_kids_offline_overlay"),
                 contentAlignment = Alignment.Center
@@ -1385,25 +1413,26 @@ private fun ZingTvLiveVideoStageBox(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    ZingKidsNoSignalStripBadge(compact = compactHeaderMode)
                     Icon(
                         imageVector = Icons.Filled.WifiOff,
                         contentDescription = null,
                         tint = GoldHdLight,
-                        modifier = Modifier.size(if (compactHeaderMode) 28.dp else 38.dp)
+                        modifier = Modifier.size(if (compactHeaderMode) 24.dp else 34.dp)
                     )
                     Text(
                         text = stringResource(R.string.zing_kids_offline_title),
                         color = TextWhite,
-                        fontSize = (if (compactHeaderMode) 14f else 17f * profile.textScale).sp,
+                        fontSize = (if (compactHeaderMode) 13.5f else 16.5f * profile.textScale).sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = TextAlign.Center
                     )
                     Text(
                         text = stringResource(R.string.zing_kids_offline_subtitle),
                         color = TextSlate,
-                        fontSize = (if (compactHeaderMode) 11f else 13f * profile.textScale).sp,
+                        fontSize = (if (compactHeaderMode) 10.5f else 12.5f * profile.textScale).sp,
                         textAlign = TextAlign.Center,
-                        lineHeight = if (compactHeaderMode) 15.sp else 18.sp
+                        lineHeight = if (compactHeaderMode) 14.sp else 18.sp
                     )
                     Button(
                         onClick = onRetryZingKids,
@@ -1420,10 +1449,79 @@ private fun ZingTvLiveVideoStageBox(
                     }
                 }
             }
+        } else if (isKidsNoSignal) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xF5040816), Color(0xF50B122E), Color(0xF5040816))
+                        )
+                    )
+                    .zIndex(2.4f)
+                    .testTag("zing_kids_no_signal_overlay"),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 380.dp)
+                        .padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(if (compactHeaderMode) 6.dp else 10.dp)
+                ) {
+                    ZingKidsNoSignalStripBadge(compact = compactHeaderMode)
+                    Text(
+                        text = uiState.playbackErrorMessage
+                            ?: uiState.zingKidsErrorMessage
+                            ?: stringResource(R.string.zing_kids_no_signal_subtitle),
+                        color = TextSlate,
+                        fontSize = (if (compactHeaderMode) 10.5f else 13f * profile.textScale).sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = if (compactHeaderMode) 14.sp else 18.sp
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = onOpenZingKidsPlaylistDialog,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E7490)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("zing_kids_no_signal_m3u8_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.zing_kids_playlist_button),
+                                color = TextWhite,
+                                fontSize = (11.5f * profile.textScale).sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onRetryZingKids,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, CyanAccent.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("zing_kids_no_signal_retry_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.zing_kids_retry),
+                                color = TextWhite,
+                                fontSize = (11.5f * profile.textScale).sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Star Plus / Star Utsav style pre-break stinger light-sweep + broadcast cut flash overlay
-        if (isPreBreakActive) {
+        if (isPreBreakActive && !isKidsNoSignal) {
             ZingTvPreBreakTransitionOverlay(
                 impactPulse = impactPulse.value,
                 lightSweepProgress = lightSweepProgress.value,
@@ -1438,87 +1536,114 @@ private fun ZingTvLiveVideoStageBox(
         val logoWidth = if (compactHeaderMode) (88f * profile.iconScale).dp else (116f * profile.iconScale).dp
 
         // Top-Left Channel Identity Stack:
-        // 1) Permanent VIP ZING TV channel logo watermark with 10-second Star-Network motion & gleam
-        // 2) Compact "Zing TV Coming Up Next" break poster matched to logo width directly below logo
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .zIndex(3f)
-                .then(
-                    if (compactHeaderMode) {
-                        Modifier.padding(start = 10.dp, top = 8.dp)
-                    } else {
-                        Modifier
-                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
-                            .padding(start = 14.dp, top = 12.dp)
-                    }
-                ),
-            horizontalAlignment = Alignment.Start,
-            verticalArrangement = Arrangement.spacedBy(if (compactHeaderMode) 4.dp else 6.dp)
-        ) {
-            ZingTvAnimatedChannelLogoWatermark(
-                logoResId = if (channel == ZingChannel.ZING_KIDS) R.drawable.zing_kids_logo else R.drawable.zing_tv_logo,
-                contentDesc = stringResource(
-                    if (channel == ZingChannel.ZING_KIDS) R.string.zing_kids_watermark_desc else R.string.zing_tv_watermark_desc
-                ),
-                watermarkTestTag = if (channel == ZingChannel.ZING_KIDS) "zing_kids_watermark_logo" else "zing_tv_watermark_logo",
-                logoWidth = logoWidth
-            )
-
-            // Animated "Zing TV Coming Up Next" Break Poster (last 10–15s clip before EVERY break)
-            var lastBannerTitle by remember { mutableStateOf("") }
-            if (snapshot != null && isPreBreakActive) {
-                lastBannerTitle = snapshot.program.title
-            }
-            AnimatedVisibility(
-                visible = isPreBreakActive,
-                enter = slideInHorizontally(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
+        // Hidden cleanly on Zing Kids whenever No Signal / offline / stream stopped or errored so no logo sits over a dead screen.
+        if (!isKidsNoSignal) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(3f)
+                    .then(
+                        if (compactHeaderMode) {
+                            Modifier.padding(start = 10.dp, top = 8.dp)
+                        } else {
+                            Modifier
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
+                                .padding(start = 14.dp, top = 12.dp)
+                        }
                     ),
-                    initialOffsetX = { fullWidth -> -fullWidth - (fullWidth / 3) }
-                ) + slideInVertically(
-                    animationSpec = tween(240, easing = FastOutSlowInEasing),
-                    initialOffsetY = { fullHeight -> -fullHeight / 3 }
-                ) + fadeIn(tween(220)),
-                exit = slideOutHorizontally(
-                    animationSpec = tween(220, easing = FastOutSlowInEasing),
-                    targetOffsetX = { fullWidth -> -fullWidth }
-                ) + fadeOut(tween(200))
+                horizontalAlignment = Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(if (compactHeaderMode) 4.dp else 6.dp)
             ) {
-                ZingTvPreBreakComingUpBanner(
-                    programTitle = snapshot?.program?.title ?: lastBannerTitle,
-                    msUntilBreak = snapshot?.msUntilNextBreak ?: 0L,
-                    logoWidth = logoWidth,
-                    compact = compactHeaderMode,
-                    profile = profile
+                ZingTvAnimatedChannelLogoWatermark(
+                    logoResId = if (isKidsChannel) R.drawable.zing_kids_logo else R.drawable.zing_tv_logo,
+                    contentDesc = stringResource(
+                        if (isKidsChannel) R.string.zing_kids_watermark_desc else R.string.zing_tv_watermark_desc
+                    ),
+                    watermarkTestTag = if (isKidsChannel) "zing_kids_watermark_logo" else "zing_tv_watermark_logo",
+                    logoWidth = logoWidth
                 )
+
+                // Animated "Zing TV Coming Up Next" Break Poster (last 10–15s clip before EVERY break)
+                var lastBannerTitle by remember { mutableStateOf("") }
+                if (snapshot != null && isPreBreakActive) {
+                    lastBannerTitle = snapshot.program.title
+                }
+                AnimatedVisibility(
+                    visible = isPreBreakActive,
+                    enter = slideInHorizontally(
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
+                        initialOffsetX = { fullWidth -> -fullWidth - (fullWidth / 3) }
+                    ) + slideInVertically(
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        initialOffsetY = { fullHeight -> -fullHeight / 3 }
+                    ) + fadeIn(tween(220)),
+                    exit = slideOutHorizontally(
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        targetOffsetX = { fullWidth -> -fullWidth }
+                    ) + fadeOut(tween(200))
+                ) {
+                    ZingTvPreBreakComingUpBanner(
+                        programTitle = snapshot?.program?.title ?: lastBannerTitle,
+                        msUntilBreak = snapshot?.msUntilNextBreak ?: 0L,
+                        logoWidth = logoWidth,
+                        compact = compactHeaderMode,
+                        profile = profile
+                    )
+                }
             }
         }
 
-        if (channel == ZingChannel.ZING_TV && !isBreakPromoMode && snapshot != null) {
-            ZingTvLowerLeftShowBanner(
-                showTitle = snapshot.program.title,
-                triggerKey = "${snapshot.program.id}_${snapshot.completedBreaksInProgram}",
-                compact = compactHeaderMode,
-                profile = profile,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .zIndex(2.6f)
-                    .then(
-                        if (compactHeaderMode) {
-                            Modifier.padding(start = 10.dp, bottom = 10.dp)
-                        } else {
-                            Modifier
-                                .windowInsetsPadding(
-                                    WindowInsets.displayCutout.only(
-                                        WindowInsetsSides.Bottom + WindowInsetsSides.Start
-                                    )
+        // Zing TV Lower-Left Slanted Blue Banner:
+        // Triggers with blue cut motion ONLY 10–15s before an ad/commercial break starts, then hides cleanly.
+        var lastLowerLeftTitle by remember { mutableStateOf("") }
+        if (snapshot != null && snapshot.isPreBreakBumperActive) {
+            lastLowerLeftTitle = snapshot.program.title
+        }
+        val showLowerLeftPreBreakBanner =
+            channel == ZingChannel.ZING_TV &&
+                !isBreakPromoMode &&
+                snapshot != null &&
+                snapshot.isPreBreakBumperActive
+        val lowerLeftTriggerKey = "${snapshot?.program?.id.orEmpty()}_${snapshot?.upcomingBreakIndex ?: 0}"
+
+        AnimatedVisibility(
+            visible = showLowerLeftPreBreakBanner,
+            enter = slideInHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                initialOffsetX = { fullWidth -> -fullWidth - (fullWidth / 3) }
+            ) + fadeIn(tween(180)),
+            exit = slideOutHorizontally(
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                targetOffsetX = { fullWidth -> -fullWidth - (fullWidth / 4) }
+            ) + fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .zIndex(2.6f)
+                .then(
+                    if (compactHeaderMode) {
+                        Modifier.padding(start = 10.dp, bottom = 10.dp)
+                    } else {
+                        Modifier
+                            .windowInsetsPadding(
+                                WindowInsets.displayCutout.only(
+                                    WindowInsetsSides.Bottom + WindowInsetsSides.Start
                                 )
-                                .padding(start = 14.dp, bottom = 14.dp)
-                        }
-                    )
+                            )
+                            .padding(start = 14.dp, bottom = 14.dp)
+                    }
+                )
+        ) {
+            ZingTvLowerLeftShowBanner(
+                showTitle = snapshot?.program?.title ?: lastLowerLeftTitle,
+                triggerKey = lowerLeftTriggerKey,
+                compact = compactHeaderMode,
+                profile = profile
             )
         }
 
@@ -3134,14 +3259,8 @@ private fun ZingKidsEmptyOrLoadingScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.zing_kids_logo),
-                contentDescription = stringResource(R.string.zing_kids_title),
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .width((200f * profile.iconScale).dp)
-                    .wrapContentHeight()
-            )
+            // Hide Zing Kids channel logo whenever no video is playing or stream fails/stops.
+            ZingKidsNoSignalStripBadge(compact = false)
             if (isOffline) {
                 Icon(
                     imageVector = Icons.Filled.WifiOff,
@@ -3180,7 +3299,7 @@ private fun ZingKidsEmptyOrLoadingScreen(
             } else {
                 if (!seriesName.isNullOrBlank()) {
                     Text(
-                        text = "3-Hour Cartoon Block: $seriesName",
+                        text = seriesName,
                         color = CyanAccent,
                         fontSize = (13.5f * profile.textScale).sp,
                         fontWeight = FontWeight.Bold,
@@ -3197,31 +3316,49 @@ private fun ZingKidsEmptyOrLoadingScreen(
                     Text(
                         text = stringResource(R.string.zing_kids_loading),
                         color = TextWhite,
-                        fontSize = (16f * profile.textScale).sp,
+                        fontSize = (15f * profile.textScale).sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center
                     )
                 } else {
                     Text(
-                        text = errorMessage ?: "Unable to load Zing Kids episodes right now.",
+                        text = errorMessage ?: stringResource(R.string.zing_kids_no_signal_subtitle),
                         color = TextWhite,
                         fontSize = (15f * profile.textScale).sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                         lineHeight = 20.sp
                     )
-                    Button(
-                        onClick = onRetry,
-                        colors = ButtonDefaults.buttonColors(containerColor = IndigoCore),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("zing_kids_retry_button")
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = stringResource(R.string.zing_kids_retry),
-                            color = TextWhite,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Button(
+                            onClick = onOpenPlaylistDialog,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E7490)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("zing_kids_empty_m3u8_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.zing_kids_playlist_button),
+                                color = TextWhite,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Button(
+                            onClick = onRetry,
+                            colors = ButtonDefaults.buttonColors(containerColor = IndigoCore),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("zing_kids_retry_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.zing_kids_retry),
+                                color = TextWhite,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -3244,6 +3381,87 @@ private fun ZingKidsEmptyOrLoadingScreen(
                 Text("Back to Home", color = TextWhite, fontWeight = FontWeight.Bold)
             }
         }
+    }
+}
+
+@Composable
+private fun ZingKidsNoSignalStripBadge(
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(Color(0xFF7F1D1D), Color(0xFFDC2626), Color(0xFF7F1D1D))
+                )
+            )
+            .border(1.dp, Color(0xFFFCA5A5).copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+            .padding(
+                horizontal = if (compact) 12.dp else 18.dp,
+                vertical = if (compact) 5.dp else 8.dp
+            )
+            .testTag("zing_kids_no_signal_banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Filled.LiveTv,
+            contentDescription = null,
+            tint = TextWhite,
+            modifier = Modifier.size(if (compact) 15.dp else 19.dp)
+        )
+        Text(
+            text = stringResource(R.string.zing_kids_no_signal_title),
+            color = TextWhite,
+            fontFamily = OutfitFontFamily,
+            fontSize = if (compact) 12.sp else 15.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 1.4.sp
+        )
+    }
+}
+
+@Composable
+private fun ZingKidsOtherChannelLogoBlurMasks(
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val edgePad = if (compact) 6.dp else 12.dp
+    val cornerW = if (compact) 74.dp else 112.dp
+    val cornerH = if (compact) 26.dp else 38.dp
+    val wideCornerW = if (compact) 84.dp else 126.dp
+
+    @Composable
+    fun CornerBlurPad(tag: String, width: androidx.compose.ui.unit.Dp, padModifier: Modifier) {
+        Box(
+            modifier = padModifier
+                .padding(edgePad)
+                .width(width)
+                .height(cornerH)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xE80A1128),
+                            Color(0xC20F1B3D),
+                            Color(0x550A1128),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .blur(12.dp)
+                .testTag(tag)
+        )
+    }
+
+    Box(modifier = modifier) {
+        // Frosted blur behind Zing Kids watermark & over third-party top-right, bottom-left, bottom-right channel bugs
+        CornerBlurPad("zing_kids_other_logo_blur_top_left", cornerW, Modifier.align(Alignment.TopStart))
+        CornerBlurPad("zing_kids_other_logo_blur_top_right", cornerW, Modifier.align(Alignment.TopEnd))
+        CornerBlurPad("zing_kids_other_logo_blur_bottom_left", wideCornerW, Modifier.align(Alignment.BottomStart))
+        CornerBlurPad("zing_kids_other_logo_blur_bottom_right", cornerW, Modifier.align(Alignment.BottomEnd))
     }
 }
 
@@ -3291,7 +3509,7 @@ private fun ZingKidsPlaylistHeaderButton(
             )
         } else {
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.PlaylistPlay,
+                imageVector = Icons.Filled.LiveTv,
                 contentDescription = stringResource(R.string.cd_zing_kids_playlist),
                 tint = if (hasCustomPlaylist) GoldHdLight else CyanAccent,
                 modifier = Modifier.size((17f * profile.iconScale).dp)
@@ -3325,7 +3543,8 @@ private fun ZingKidsPlaylistDialog(
     onClearPlaylist: () -> Unit,
     onStartEditItem: (String) -> Unit,
     onCancelEditItem: () -> Unit,
-    onDeleteItem: (String) -> Unit
+    onDeleteItem: (String) -> Unit,
+    onSelectItem: (String) -> Unit = {}
 ) {
     val clipboardManager = LocalClipboardManager.current
     val editingIndex = remember(savedVideos, editingItemId) {
@@ -3586,9 +3805,9 @@ private fun ZingKidsPlaylistDialog(
                         )
                         Text(
                             text = if (editingItem != null) {
-                                "Updating link & refreshing timetable…"
+                                "Updating M3U8 stream & refreshing…"
                             } else {
-                                "Resolving YouTube video & updating loop…"
+                                "Verifying M3U8 stream & tuning live…"
                             },
                             color = CyanAccent,
                             fontSize = (12f * profile.textScale).sp,
@@ -3604,7 +3823,7 @@ private fun ZingKidsPlaylistDialog(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = currentTitle?.takeIf { it.isNotBlank() } ?: "Saved Video Links",
+                            text = currentTitle?.takeIf { it.isNotBlank() } ?: "Saved M3U8 Streams",
                             color = CyanAccent,
                             fontSize = (12f * profile.textScale).sp,
                             fontWeight = FontWeight.Bold,
@@ -3613,7 +3832,7 @@ private fun ZingKidsPlaylistDialog(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "${savedVideos.size} saved • Looping 24/7",
+                            text = "${savedVideos.size} M3U8 • Tap to Play",
                             color = GoldHdLight,
                             fontSize = (11f * profile.textScale).sp,
                             fontWeight = FontWeight.Bold
@@ -3657,6 +3876,7 @@ private fun ZingKidsPlaylistDialog(
                                         },
                                         shape = RoundedCornerShape(10.dp)
                                     )
+                                    .clickable(enabled = !isUpdating, onClick = { onSelectItem(item.id) })
                                     .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
                                     .testTag("zing_kids_saved_item_$idx"),
                                 verticalAlignment = Alignment.CenterVertically,

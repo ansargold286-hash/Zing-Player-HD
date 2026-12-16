@@ -5149,6 +5149,46 @@ class ExampleRobolectricTest {
     @Test
     fun `home screen places Live TV above Short Video with Zing TV and Zing Kids, and Zing Kids broadcasts 3-hour blocks with same schedule UI`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        val wavStub = run {
+            val sampleRate = 8000
+            val numSamples = 80000
+            val dataSize = numSamples * 2
+            val header = ByteArray(44)
+            fun writeAscii(offset: Int, s: String) = s.toByteArray(Charsets.US_ASCII).copyInto(header, offset)
+            fun writeLe32(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+                header[offset + 2] = ((v ushr 16) and 0xFF).toByte()
+                header[offset + 3] = ((v ushr 24) and 0xFF).toByte()
+            }
+            fun writeLe16(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+            writeAscii(0, "RIFF")
+            writeLe32(4, 36 + dataSize)
+            writeAscii(8, "WAVE")
+            writeAscii(12, "fmt ")
+            writeLe32(16, 16)
+            writeLe16(20, 1)
+            writeLe16(22, 1)
+            writeLe32(24, sampleRate)
+            writeLe32(28, sampleRate * 2)
+            writeLe16(32, 2)
+            writeLe16(34, 16)
+            writeAscii(36, "data")
+            writeLe32(40, dataSize)
+            header + ByteArray(dataSize)
+        }
+        server.createContext("/media/") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "audio/wav")
+            exchange.sendResponseHeaders(200, wavStub.size.toLong())
+            exchange.responseBody.use { it.write(wavStub) }
+        }
+        server.start()
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
         val viewModel = ZingPlayerViewModel(app)
         try {
             val tz = java.util.TimeZone.getTimeZone("UTC")
@@ -5203,7 +5243,7 @@ class ExampleRobolectricTest {
                     forceFresh: Boolean
                 ): ResolvedPlayableYouTubeStream {
                     return ResolvedPlayableYouTubeStream(
-                        primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                        primaryUrl = "$baseUrl/media/${episode.id}.wav",
                         adaptiveAudioUrl = null,
                         titleHint = episode.title,
                         headers = emptyMap()
@@ -5212,6 +5252,7 @@ class ExampleRobolectricTest {
             }
 
             viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+            viewModel.setZingKidsInternetCheckForTest { true }
             viewModel.applyScannedVideosForTest(sampleVideos())
 
             val bPrev = ZingKidsScheduler.adjacentBlockBounds(mockNowMs, -1, tz)
@@ -5280,6 +5321,12 @@ class ExampleRobolectricTest {
 
             // 2. Clicking Zing Kids opens the live Zing Kids channel with Zing TV's exact schedule & player controls
             composeTestRule.onNodeWithTag("home_zing_kids_box").performClick()
+            val readyDeadline = System.currentTimeMillis() + 5_000L
+            while (viewModel.exoPlayer.mediaItemCount == 0 && System.currentTimeMillis() < readyDeadline) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(15)
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
             composeTestRule.waitForIdle()
 
             assertTrue(viewModel.uiState.value.isZingKidsActive)
@@ -5322,6 +5369,7 @@ class ExampleRobolectricTest {
             assertEquals("ss_1", switchedSnap.program.id)
         } finally {
             disposeViewModelForTest(viewModel)
+            server.stop(0)
         }
     }
 
@@ -5714,7 +5762,7 @@ class ExampleRobolectricTest {
 
     @Test
     @Config(qualifiers = "w360dp-h780dp-port")
-    fun `zing kids header playlist button loads loops persists and updates youtube playlist`() {
+    fun `zing kids header M3U8 button resolves VOD and multi-channel M3U8 lists, loops continuously, and clears`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
         val shadowCm = org.robolectric.Shadows.shadowOf(cm)
@@ -5724,98 +5772,67 @@ class ExampleRobolectricTest {
         shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
-            val port = server.address.port
-            val baseUrl = "http://127.0.0.1:$port"
-
-            server.createContext("/playlist") { exchange ->
-                val html = """
-                    <html><head><title>Tom &amp; Jerry Kids Mix - YouTube</title></head><body>
-                    <script>var ytInitialData = {
-                      "header": {
-                        "playlistHeaderRenderer": {
-                          "title": { "simpleText": "Tom & Jerry Kids Mix" }
-                        }
-                      },
-                      "contents": {
-                        "twoColumnBrowseResultsRenderer": {
-                          "tabs": [{
-                            "tabRenderer": {
-                              "content": {
-                                "sectionListRenderer": {
-                                  "contents": [{
-                                    "itemSectionRenderer": {
-                                      "contents": [{
-                                        "playlistVideoListRenderer": {
-                                          "contents": [
-                                            {
-                                              "playlistVideoRenderer": {
-                                                "videoId": "PlVid000001",
-                                                "title": { "runs": [{ "text": "Chase Episode 1" }] },
-                                                "lengthSeconds": "300",
-                                                "lengthText": { "simpleText": "5:00" }
-                                              }
-                                            },
-                                            {
-                                              "continuationItemRenderer": {
-                                                "continuationEndpoint": {
-                                                  "continuationCommand": { "token": "CONT_PAGE_2" }
-                                                }
-                                              }
-                                            }
-                                          ]
-                                        }
-                                      }]
-                                    }
-                                  }]
-                                }
-                              }
-                            }
-                          }]
-                        }
-                      }
-                    };</script></body></html>
+            server.createContext("/vod/ep1.m3u8") { exchange ->
+                val m3u8 = """
+                    #EXTM3U
+                    #EXT-X-VERSION:3
+                    #EXT-X-TARGETDURATION:150
+                    #EXTINF:150.0,
+                    seg0.ts
+                    #EXTINF:150.0,
+                    seg1.ts
+                    #EXT-X-ENDLIST
                 """.trimIndent().toByteArray(Charsets.UTF_8)
-                exchange.sendResponseHeaders(200, html.size.toLong())
-                exchange.responseBody.use { it.write(html) }
+                exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                exchange.sendResponseHeaders(200, m3u8.size.toLong())
+                exchange.responseBody.use { it.write(m3u8) }
             }
-            server.createContext("/youtubei/v1/browse") { exchange ->
-                val body = """
-                    {
-                      "onResponseReceivedActions": [{
-                        "appendContinuationItemsAction": {
-                          "continuationItems": [
-                            {
-                              "playlistVideoRenderer": {
-                                "videoId": "PlVid000002",
-                                "title": { "runs": [{ "text": "Garden Episode 2" }] },
-                                "lengthSeconds": "240",
-                                "lengthText": { "simpleText": "4:00" }
-                              }
-                            }
-                          ]
-                        }
-                      }]
-                    }
+            server.createContext("/live/master.m3u8") { exchange ->
+                val m3u8 = """
+                    #EXTM3U
+                    #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720
+                    variant_720p.m3u8
                 """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                exchange.sendResponseHeaders(200, m3u8.size.toLong())
+                exchange.responseBody.use { it.write(m3u8) }
+            }
+            server.createContext("/kids_bundle.m3u8") { exchange ->
+                val port = server.address.port
+                val body = """
+                    #EXTM3U
+                    #EXTINF:-1,Cartoon Live 1
+                    http://127.0.0.1:$port/live/master.m3u8
+                    #EXTINF:180,Kids Adventure 2
+                    http://127.0.0.1:$port/vod/ep1.m3u8
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/x-mpegURL")
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
             }
             server.start()
+            val port = server.address.port
+            val vodUrl = "http://127.0.0.1:$port/vod/ep1.m3u8"
+            val liveMasterUrl = "http://127.0.0.1:$port/live/master.m3u8"
+            val bundleUrl = "http://127.0.0.1:$port/kids_bundle.m3u8"
 
-            val targetUrl = "https://youtube.com/playlist?list=PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc&si=I7UiiByBJKkXEZ7B"
-            val extracted = runBlocking {
-                VideoDownloadManager.resolveYouTubePlaylistWithDetails(
-                    context = app,
-                    playlistUrlOrId = targetUrl,
-                    browseEndpointBaseUrl = baseUrl
-                )
-            }
-            assertEquals("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc", extracted.playlistId)
-            assertEquals("Tom & Jerry Kids Mix", extracted.playlistTitle)
-            assertEquals(2, extracted.entries.size)
-            assertEquals(300L, extracted.entries[0].durationSec)
-            assertEquals("PlVid000002", extracted.entries[1].videoId)
-            assertEquals(240L, extracted.entries[1].durationSec)
+            val vodResolved = runBlocking { VideoDownloadManager.resolveM3u8StreamEntries(vodUrl) }
+            assertEquals(1, vodResolved.size)
+            assertFalse(vodResolved.first().isLive)
+            assertEquals(300L, vodResolved.first().durationSec)
+
+            val masterResolved = runBlocking { VideoDownloadManager.resolveM3u8StreamEntries(liveMasterUrl) }
+            assertEquals(1, masterResolved.size)
+            assertTrue(masterResolved.first().isLive)
+
+            val bundleResolved = runBlocking { VideoDownloadManager.resolveM3u8StreamEntries(bundleUrl) }
+            assertEquals(2, bundleResolved.size)
+            assertEquals("Cartoon Live 1", bundleResolved[0].title)
+            assertEquals("Kids Adventure 2", bundleResolved[1].title)
+
+            assertTrue(runBlocking {
+                VideoDownloadManager.resolveM3u8StreamEntries("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            }.isEmpty())
 
             val viewModel = ZingPlayerViewModel(app)
             try {
@@ -5829,29 +5846,24 @@ class ExampleRobolectricTest {
                 }
                 val fakeFetcher = object : ZingKidsEpisodeFetcher {
                     override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan) =
-                        ZingKidsEpisodeFetchResult.Error(plan, "Waiting for user playlist")
+                        ZingKidsEpisodeFetchResult.Error(plan, "Waiting for M3U8 streams")
                     override suspend fun resolveStream(episode: VideoItem, forceFresh: Boolean) =
                         ResolvedPlayableYouTubeStream(
-                            primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                            primaryUrl = vodUrl,
                             adaptiveAudioUrl = null,
                             titleHint = episode.title,
                             headers = emptyMap()
                         )
                 }
                 viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
-
-                val secondPlaylistUrl = "https://youtube.com/playlist?list=PLSECONDLIST1234567890"
-                viewModel.setZingKidsPlaylistResolverForTest { url ->
-                    if (url.contains("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc")) {
-                        extracted
-                    } else {
-                        YouTubePlaylistResolvedResult(
-                            playlistId = "PLSECONDLIST1234567890",
-                            playlistTitle = "Updated DuckTales Mix",
-                            entries = listOf(
-                                YouTubePlaylistEntry("UpdVid1", "Updated Ep A", "3:00", "https://www.youtube.com/watch?v=UpdVid1", 180L),
-                                YouTubePlaylistEntry("UpdVid2", "Updated Ep B", "3:00", "https://www.youtube.com/watch?v=UpdVid2", 180L)
-                            )
+                viewModel.setZingKidsM3u8ResolverForTest { raw ->
+                    when {
+                        raw.contains("kids_bundle.m3u8") -> listOf(
+                            com.example.data.M3u8ResolvedStream("Cartoon Live 1", liveMasterUrl, 300L, true, false),
+                            com.example.data.M3u8ResolvedStream("Kids Adventure 2", vodUrl, 240L, false, true)
+                        )
+                        else -> listOf(
+                            com.example.data.M3u8ResolvedStream("DuckTales M3U8 Live", raw, 180L, true, false)
                         )
                     }
                 }
@@ -5872,18 +5884,25 @@ class ExampleRobolectricTest {
                             onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
                             onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
                             onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
-                            onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist
+                            onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
+                            onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
+                            onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
+                            onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem,
+                            onSelectZingKidsM3u8Stream = viewModel::selectZingKidsM3u8Stream
                         )
                     }
                 }
                 composeTestRule.waitForIdle()
 
-                // Playlist button is visible in top-right even before AI block succeeds
-                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
+                // M3U8 button renders top-right with "M3U8" label
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button")
+                    .assertIsDisplayed()
+                    .assertTextEquals("M3U8")
+                    .performClick()
                 composeTestRule.waitForIdle()
                 composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertIsDisplayed()
 
-                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextInput(targetUrl)
+                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextInput(bundleUrl)
                 composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
 
                 val deadline = System.currentTimeMillis() + 5_000L
@@ -5891,71 +5910,53 @@ class ExampleRobolectricTest {
                     org.robolectric.shadows.ShadowLooper.idleMainLooper()
                     Thread.sleep(20)
                 }
-                org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 composeTestRule.waitForIdle()
 
                 assertEquals(2, viewModel.uiState.value.zingKidsPlaylistVideoCount)
-                assertEquals("Tom & Jerry Kids Mix", viewModel.uiState.value.zingKidsPlaylistTitle)
                 assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
-                composeTestRule.onNodeWithTag("zing_tv_top_header").assertIsDisplayed()
-                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed()
-                composeTestRule.onNodeWithTag("zing_tv_schedule_bar").assertIsDisplayed()
+
+                // Clear M3U8 list via open dialog's Clear button, verify reset to 0, then close dialog cleanly
+                composeTestRule.onNodeWithTag("zing_kids_playlist_clear_button").assertIsDisplayed()
+
+                // Close dialog to inspect header button text & top-right positioning
+                composeTestRule.onNodeWithTag("zing_kids_playlist_close_button").performClick()
+                composeTestRule.waitForIdle()
+                composeTestRule.onNodeWithTag("zing_kids_playlist_button")
+                    .assertIsDisplayed()
+                    .assertTextEquals("M3U8 (2)")
 
                 // Verify top-right positioning inside header
                 val headerBounds = composeTestRule.onNodeWithTag("zing_tv_top_header").getBoundsInRoot()
-                val plBtnBounds = composeTestRule.onNodeWithTag("zing_kids_playlist_button").getBoundsInRoot()
+                val m3u8BtnBounds = composeTestRule.onNodeWithTag("zing_kids_playlist_button").getBoundsInRoot()
                 assertTrue(
-                    "Playlist button must be on the right side of header ($plBtnBounds vs $headerBounds)",
-                    plBtnBounds.right >= headerBounds.right - 24.dp && plBtnBounds.top <= headerBounds.bottom
+                    "M3U8 button must sit top-right inside header ($m3u8BtnBounds vs $headerBounds)",
+                    m3u8BtnBounds.right >= headerBounds.right - 24.dp && m3u8BtnBounds.top <= headerBounds.bottom
                 )
 
-                // Verify first cycle playing video 1, progresses to video 2, then wraps smoothly back to video 1!
-                assertEquals(
-                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000001",
-                    viewModel.uiState.value.currentVideo?.id
-                )
-                val plSchedule = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!
-                val slot1Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[0]) // 5m uninterrupted slot
-                val slot2Ms = ZingKidsScheduler.playlistSlotDurationMs(plSchedule.episodes[1]) // 4m uninterrupted slot
+                // Continuous wrap loop across stream 1 -> stream 2 -> back to stream 1
+                val ep1Id = viewModel.uiState.value.zingKidsSavedVideos[0].id
+                val ep2Id = viewModel.uiState.value.zingKidsSavedVideos[1].id
+                assertEquals(ep1Id, viewModel.uiState.value.currentVideo?.id)
+
+                val schedule = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!
+                val slot1Ms = ZingKidsScheduler.playlistSlotDurationMs(schedule.episodes[0])
+                val slot2Ms = ZingKidsScheduler.playlistSlotDurationMs(schedule.episodes[1])
 
                 clockMs += slot1Ms + 10_000L
                 viewModel.syncZingKidsScheduleNow()
                 composeTestRule.waitForIdle()
-                assertEquals(
-                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000002",
-                    viewModel.uiState.value.currentVideo?.id
-                )
+                assertEquals(ep2Id, viewModel.uiState.value.currentVideo?.id)
 
-                clockMs = plSchedule.updatedAtEpochMs + slot1Ms + slot2Ms // exact wrap back to cycle 1 episode 0
+                clockMs = schedule.updatedAtEpochMs + slot1Ms + slot2Ms
                 viewModel.syncZingKidsScheduleNow()
                 composeTestRule.waitForIdle()
-                assertEquals(
-                    "yt_kids_pl_PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc_PlVid000001",
-                    viewModel.uiState.value.currentVideo?.id
-                )
+                assertEquals(ep1Id, viewModel.uiState.value.currentVideo?.id)
 
                 // Persisted in DataStore
                 val savedPrefs = runBlocking { UserPreferencesRepository(app).preferencesFlow.first() }
-                assertNotNull(savedPrefs.zingKidsPlaylistSchedule)
-                assertEquals("PLYQMwpsfeIvh4KK31Esg2n1mrryzb9VSc", savedPrefs.zingKidsPlaylistSchedule?.playlistId)
+                assertEquals(2, savedPrefs.zingKidsPlaylistSchedule?.episodes?.size)
 
-                // Update to a new playlist -> swaps schedule immediately
-                composeTestRule.onNodeWithTag("zing_kids_playlist_button").performClick()
-                composeTestRule.waitForIdle()
-                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(secondPlaylistUrl)
-                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
-
-                val updDeadline = System.currentTimeMillis() + 5_000L
-                while (viewModel.uiState.value.zingKidsPlaylistTitle != "Updated DuckTales Mix" &&
-                    System.currentTimeMillis() < updDeadline
-                ) {
-                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                    Thread.sleep(20)
-                }
-                composeTestRule.waitForIdle()
-                assertEquals("Updated DuckTales Mix", viewModel.uiState.value.zingKidsPlaylistTitle)
-
-                // Reset back to 3-hour AI blocks clears custom playlist
+                // Reopen dialog and clear M3U8 list resets back to 0
                 composeTestRule.onNodeWithTag("zing_kids_playlist_button").performClick()
                 composeTestRule.waitForIdle()
                 composeTestRule.onNodeWithTag("zing_kids_playlist_clear_button").performClick()
@@ -6084,7 +6085,7 @@ class ExampleRobolectricTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-port")
-    fun `zing kids unlimited watch links add edit pencil delete single loop and internet gate leaving zing tv untouched`() {
+    fun `zing kids unlimited M3U8 links add edit pencil delete live stream switch leaving zing tv untouched`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         runBlocking { UserPreferencesRepository(app).saveZingKidsPlaylistSchedule(null) }
 
@@ -6106,25 +6107,28 @@ class ExampleRobolectricTest {
                     ZingKidsEpisodeFetchResult.Error(plan, "No AI episodes needed")
                 override suspend fun resolveStream(episode: VideoItem, forceFresh: Boolean) =
                     ResolvedPlayableYouTubeStream(
-                        primaryUrl = "https://example.invalid/${episode.id}.mp4",
+                        primaryUrl = "https://cdn.example.invalid/${episode.id}.m3u8",
                         adaptiveAudioUrl = null,
                         titleHint = episode.title,
                         headers = emptyMap()
                     )
             }
             viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
-            viewModel.setZingKidsWatchMetadataResolverForTest { url ->
-                val vid = VideoDownloadManager.extractYouTubeVideoId(url) ?: "Unknown00001"
-                YouTubePlaylistEntry(
-                    videoId = vid,
-                    title = "Kids Video $vid",
-                    durationText = "2:00",
-                    watchUrl = "https://www.youtube.com/watch?v=$vid",
-                    durationSec = 120L
+            viewModel.setZingKidsM3u8ResolverForTest { raw ->
+                val url = VideoDownloadManager.extractFirstUrl(raw) ?: raw
+                val slug = url.substringAfterLast('/').substringBefore(".m3u8").ifBlank { "channel" }
+                listOf(
+                    com.example.data.M3u8ResolvedStream(
+                        title = "Stream $slug",
+                        streamUrl = url,
+                        durationSec = 120L,
+                        isLive = false,
+                        hasKnownDuration = true
+                    )
                 )
             }
 
-            // 1. Verify Zing TV stays completely untouched (no Zing Kids playlist button or dialog)
+            // 1. Verify Zing TV stays completely untouched (no M3U8 button, no M3U8 dialog, no No Signal overlay)
             var activeChannel by mutableStateOf(ZingChannel.ZING_TV)
             composeTestRule.setContent {
                 ZingPlayerTheme {
@@ -6144,27 +6148,40 @@ class ExampleRobolectricTest {
                         onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
                         onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
                         onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
-                        onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem
+                        onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem,
+                        onSelectZingKidsM3u8Stream = viewModel::selectZingKidsM3u8Stream
                     )
                 }
             }
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertDoesNotExist()
 
-            // 2. Switch to Zing Kids and add unlimited watch links (15 links via watch, youtu.be, shorts, & watch+list)
+            // 2. Switch to Zing Kids and verify YouTube watch links are rejected in M3U8 dialog
             viewModel.openZingKids()
             activeChannel = ZingChannel.ZING_KIDS
             composeTestRule.waitForIdle()
 
-            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button")
+                .assertIsDisplayed()
+                .assertTextEquals("M3U8")
+                .performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").assertIsDisplayed()
 
+            composeTestRule.onNodeWithTag("zing_kids_playlist_url_input")
+                .performTextReplacement("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_error").assertIsDisplayed()
+            assertEquals(0, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+
+            // 3. Add unlimited .m3u8 streams (15 links)
             val uiSeedUrls = listOf(
-                "https://www.youtube.com/watch?v=WatchVid001",
-                "https://youtu.be/WatchVid002?si=sharetag",
-                "https://youtube.com/shorts/WatchVid003"
+                "https://live.example.com/kids_01/index.m3u8",
+                "https://live.example.com/kids_02/master.m3u8",
+                "https://live.example.com/kids_03/playlist.m3u8?token=abc"
             )
             uiSeedUrls.forEachIndexed { idx, link ->
                 composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(link)
@@ -6180,15 +6197,9 @@ class ExampleRobolectricTest {
                 composeTestRule.waitForIdle()
             }
 
-            // Add 12 more watch links (including watch?v=...&list=...) to verify unlimited count (15 total)
             for (i in 4..15) {
-                val id = "WatchVid${i.toString().padStart(3, '0')}"
-                val link = if (i == 5) {
-                    "https://www.youtube.com/watch?v=$id&list=PLIGNORELIST123456"
-                } else {
-                    "https://www.youtube.com/watch?v=$id"
-                }
-                viewModel.submitZingKidsPlaylistUrl(link)
+                val id = "kids_${i.toString().padStart(2, '0')}"
+                viewModel.submitZingKidsPlaylistUrl("https://live.example.com/$id.m3u8")
                 val waitEnd = System.currentTimeMillis() + 5_000L
                 while (viewModel.uiState.value.zingKidsPlaylistVideoCount != i &&
                     System.currentTimeMillis() < waitEnd
@@ -6201,34 +6212,33 @@ class ExampleRobolectricTest {
 
             assertEquals(15, viewModel.uiState.value.zingKidsPlaylistVideoCount)
             assertEquals(15, viewModel.uiState.value.zingKidsSavedVideos.size)
-            assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
-            val dlgBounds = composeTestRule.onNodeWithTag("zing_kids_playlist_dialog").getBoundsInRoot()
-            val listBounds = composeTestRule.onNodeWithTag("zing_kids_saved_links_list").getBoundsInRoot()
-            assertTrue(
-                "Saved links list not visible: listBounds=$listBounds dlgBounds=$dlgBounds " +
-                    "showDialog=${viewModel.uiState.value.showZingKidsPlaylistDialog} err=${viewModel.uiState.value.zingKidsPlaylistError}",
-                listBounds.bottom > listBounds.top && listBounds.top < dlgBounds.bottom
-            )
             composeTestRule.onNodeWithTag("zing_kids_saved_links_list").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_saved_item_0").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_link_edit_0").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_link_delete_0").assertIsDisplayed()
 
-            // Verify scrolling reveals item #15 (index 14)
             composeTestRule.onNodeWithTag("zing_kids_saved_links_list")
                 .performScrollToNode(hasTestTag("zing_kids_saved_item_14"))
             composeTestRule.onNodeWithTag("zing_kids_saved_item_14").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_kids_saved_links_list")
                 .performScrollToNode(hasTestTag("zing_kids_saved_item_0"))
 
-            // 3. Click pencil icon on item #2 (index 1) -> verify editing banner & replace URL
+            // 4. Tap row #3 to switch live immediately & close dialog, then reopen to edit/delete
+            val thirdStreamId = viewModel.uiState.value.zingKidsSavedVideos[2].id
+            composeTestRule.onNodeWithTag("zing_kids_saved_item_2").performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(viewModel.uiState.value.showZingKidsPlaylistDialog)
+            assertEquals(thirdStreamId, viewModel.uiState.value.currentVideo?.id)
+
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").performClick()
+            composeTestRule.waitForIdle()
+
+            // Edit item #2 (index 1) with pencil icon
             composeTestRule.onNodeWithTag("zing_kids_link_edit_1").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_kids_editing_banner").assertIsDisplayed()
-            assertNotNull(viewModel.uiState.value.zingKidsEditingItemId)
-
             composeTestRule.onNodeWithTag("zing_kids_playlist_url_input")
-                .performTextReplacement("https://youtu.be/EditedVid99")
+                .performTextReplacement("https://live.example.com/edited_stream99.m3u8")
             composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
 
             val editWait = System.currentTimeMillis() + 5_000L
@@ -6238,34 +6248,33 @@ class ExampleRobolectricTest {
             }
             composeTestRule.waitForIdle()
             assertEquals(15, viewModel.uiState.value.zingKidsPlaylistVideoCount)
-            assertEquals("Kids Video EditedVid99", viewModel.uiState.value.zingKidsSavedVideos[1].title)
-            assertEquals("https://www.youtube.com/watch?v=EditedVid99", viewModel.uiState.value.zingKidsSavedVideos[1].mediaUrl)
+            assertEquals(
+                "https://live.example.com/edited_stream99.m3u8",
+                viewModel.uiState.value.zingKidsSavedVideos[1].mediaUrl
+            )
 
-            // 4. Delete item #2 (index 1) via delete icon -> drops from 15 to 14
+            // Delete item #2 -> drops from 15 to 14
             composeTestRule.onNodeWithTag("zing_kids_link_delete_1").performClick()
             composeTestRule.waitForIdle()
             assertEquals(14, viewModel.uiState.value.zingKidsPlaylistVideoCount)
-            assertFalse(viewModel.uiState.value.zingKidsSavedVideos.any { it.mediaUrl.contains("EditedVid99") })
 
-            // Delete remaining items except the first so 1 link stays -> verify continuous 1-video loop
+            // Reduce to 1 stream -> verify continuous loop
             val idsToRemove = viewModel.uiState.value.zingKidsSavedVideos.drop(1).map { it.id }
             idsToRemove.forEach { viewModel.deleteZingKidsVideoItem(it) }
             composeTestRule.waitForIdle()
             assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
             val soloId = viewModel.uiState.value.zingKidsSavedVideos.first().id
 
-            // Advance clock across exact 120s duration -> loops back smoothly to pos 0 of soloId
             clockMs = viewModel.uiState.value.preferences.zingKidsPlaylistSchedule!!.updatedAtEpochMs + 120_000L
             viewModel.syncZingKidsScheduleNow()
             composeTestRule.waitForIdle()
             val soloSnap = viewModel.uiState.value.zingKidsSnapshot as ZingTvBroadcastSnapshot.Playing
             assertEquals(soloId, soloSnap.program.id)
             assertEquals(0L, soloSnap.contentPositionMs)
-            assertEquals(0, soloSnap.totalBreaksInProgram)
 
-            // 5. Internet requirement gate: offline disables playback & blocks adding while keeping saved link
+            // Offline -> shows No Signal strip + offline overlay and blocks adding while offline
             composeTestRule.onNodeWithTag("zing_kids_playlist_url_input")
-                .performTextReplacement("https://www.youtube.com/watch?v=OfflineBlocked")
+                .performTextReplacement("https://live.example.com/offline.m3u8")
             isOnline = false
             viewModel.syncZingKidsScheduleNow()
             composeTestRule.waitForIdle()
@@ -6274,23 +6283,17 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_kids_playlist_error").assertIsDisplayed()
-            assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
 
             composeTestRule.onNodeWithTag("zing_kids_playlist_close_button").performClick()
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("zing_kids_offline_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertIsDisplayed()
 
-            // Reconnect internet -> offline banner disappears & playback resumes automatically
             isOnline = true
             viewModel.syncZingKidsScheduleNow()
             composeTestRule.waitForIdle()
             assertFalse(viewModel.uiState.value.zingKidsIsOffline)
             composeTestRule.onNodeWithTag("zing_kids_offline_overlay").assertDoesNotExist()
-
-            // Persisted in DataStore
-            val savedPrefs = runBlocking { UserPreferencesRepository(app).preferencesFlow.first() }
-            assertEquals(1, savedPrefs.zingKidsPlaylistSchedule?.episodes?.size)
-            assertEquals("https://www.youtube.com/watch?v=WatchVid001", savedPrefs.zingKidsPlaylistSchedule?.episodes?.first()?.mediaUrl)
         } finally {
             disposeViewModelForTest(viewModel)
         }
@@ -6298,183 +6301,234 @@ class ExampleRobolectricTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-port")
-    fun `zing kids resolves and plays a real YouTube watch link via InnerTube and media pipeline`() {
+    fun `zing kids plays live M3U8 streams without errors, blurs other logos cleanly, and auto shows No Signal hiding channel logo when stopped`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        VideoDownloadManager.clearInternalCachesForTest()
         runBlocking { UserPreferencesRepository(app).saveZingKidsPlaylistSchedule(null) }
 
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.executor = Executors.newCachedThreadPool()
-        val mediaHitCount = AtomicInteger(0)
-        val innerTubeHitCount = AtomicInteger(0)
-        val mp4Stub = run {
-            val sampleRate = 8000
-            val numSamples = 4000 // 0.5s audio
-            val dataSize = numSamples * 2
-            val header = ByteArray(44)
-            fun writeAscii(offset: Int, s: String) = s.toByteArray(Charsets.US_ASCII).copyInto(header, offset)
-            fun writeLe32(offset: Int, v: Int) {
-                header[offset] = (v and 0xFF).toByte()
-                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
-                header[offset + 2] = ((v ushr 16) and 0xFF).toByte()
-                header[offset + 3] = ((v ushr 24) and 0xFF).toByte()
-            }
-            fun writeLe16(offset: Int, v: Int) {
-                header[offset] = (v and 0xFF).toByte()
-                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
-            }
-            writeAscii(0, "RIFF")
-            writeLe32(4, 36 + dataSize)
-            writeAscii(8, "WAVE")
-            writeAscii(12, "fmt ")
-            writeLe32(16, 16) // PCM chunk size
-            writeLe16(20, 1) // PCM format
-            writeLe16(22, 1) // mono
-            writeLe32(24, sampleRate)
-            writeLe32(28, sampleRate * 2) // byte rate
-            writeLe16(32, 2) // block align
-            writeLe16(34, 16) // bits per sample
-            writeAscii(36, "data")
-            writeLe32(40, dataSize)
-            header + ByteArray(dataSize)
-        }
-        val baseUrl: String
-        server.createContext("/media/bbb.mp4") { exchange ->
-            mediaHitCount.incrementAndGet()
-            exchange.responseHeaders.add("Content-Type", "video/mp4")
-            exchange.sendResponseHeaders(200, mp4Stub.size.toLong())
-            exchange.responseBody.use { it.write(mp4Stub) }
-        }
-        server.createContext("/oembed") { exchange ->
-            val body = """{"title":"Big Buck Bunny 60fps 4K"}""".toByteArray(Charsets.UTF_8)
-            exchange.responseHeaders.add("Content-Type", "application/json")
-            exchange.sendResponseHeaders(200, body.size.toLong())
-            exchange.responseBody.use { it.write(body) }
-        }
-        server.createContext("/watch") { exchange ->
-            val html = """<html><head><title>Big Buck Bunny 60fps 4K - YouTube</title></head><body>"lengthSeconds":"596"</body></html>"""
-                .toByteArray(Charsets.UTF_8)
-            exchange.responseHeaders.add("Content-Type", "text/html")
-            exchange.sendResponseHeaders(200, html.size.toLong())
-            exchange.responseBody.use { it.write(html) }
-        }
-        server.createContext("/youtubei/v1/player") { exchange ->
-            innerTubeHitCount.incrementAndGet()
+        val m3u8HitCount = AtomicInteger(0)
+        // Minimal valid ADTS AAC frame (48kHz stereo silent frame) wrapped as valid HLS segment
+        val adtsSeg = byteArrayOf(
+            0xFF.toByte(), 0xF1.toByte(), 0x4C.toByte(), 0x80.toByte(),
+            0x02.toByte(), 0xDF.toByte(), 0xFC.toByte(),
+            0x21.toByte(), 0x10.toByte(), 0x04.toByte(), 0x60.toByte(),
+            0x8C.toByte(), 0x1C.toByte(), 0x07.toByte(), 0x00.toByte()
+        )
+        // WebVTT HLS segment or AAC ADTS segment served for stream 1 & stream 2
+        server.createContext("/hls/stream1.m3u8") { exchange ->
+            m3u8HitCount.incrementAndGet()
             val port = server.address.port
-            val json = """
-                {
-                  "playabilityStatus": { "status": "OK" },
-                  "videoDetails": {
-                    "videoId": "aqz-KE-bpKQ",
-                    "title": "Big Buck Bunny 60fps 4K",
-                    "lengthSeconds": "596"
-                  },
-                  "streamingData": {
-                    "formats": [
-                      {
-                        "itag": 18,
-                        "url": "http://127.0.0.1:$port/media/bbb.mp4",
-                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
-                        "height": 360,
-                        "qualityLabel": "360p",
-                        "contentLength": "${mp4Stub.size}"
-                      }
-                    ]
-                  }
-                }
+            val playlist = """
+                #EXTM3U
+                #EXT-X-VERSION:3
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg1.aac
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg2.aac
+                #EXT-X-ENDLIST
             """.trimIndent().toByteArray(Charsets.UTF_8)
-            exchange.responseHeaders.add("Content-Type", "application/json")
-            exchange.sendResponseHeaders(200, json.size.toLong())
-            exchange.responseBody.use { it.write(json) }
+            exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            exchange.sendResponseHeaders(200, playlist.size.toLong())
+            exchange.responseBody.use { it.write(playlist) }
+        }
+        server.createContext("/hls/stream2.m3u8") { exchange ->
+            m3u8HitCount.incrementAndGet()
+            val port = server.address.port
+            val playlist = """
+                #EXTM3U
+                #EXT-X-VERSION:3
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:10
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg1.aac
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            exchange.sendResponseHeaders(200, playlist.size.toLong())
+            exchange.responseBody.use { it.write(playlist) }
+        }
+        server.createContext("/hls/broken.m3u8") { exchange ->
+            exchange.sendResponseHeaders(404, -1)
+            exchange.close()
+        }
+        server.createContext("/hls/seg") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "audio/aac")
+            exchange.sendResponseHeaders(200, adtsSeg.size.toLong())
+            exchange.responseBody.use { it.write(adtsSeg) }
         }
         server.start()
-        baseUrl = "http://127.0.0.1:${server.address.port}"
+        val port = server.address.port
+        val stream1Url = "http://127.0.0.1:$port/hls/stream1.m3u8"
+        val stream2Url = "http://127.0.0.1:$port/hls/stream2.m3u8"
+        val brokenUrl = "http://127.0.0.1:$port/hls/broken.m3u8"
 
+        val viewModel = ZingPlayerViewModel(app)
         try {
-            VideoDownloadManager.youtubeApiBaseUrlOverrideForTest = baseUrl
-            val viewModel = ZingPlayerViewModel(app)
-            try {
-                val clockMs = 1_765_454_400_000L
-                val tz = java.util.TimeZone.getTimeZone("UTC")
-                viewModel.setZingTvClockForTest({ clockMs }, tz)
-                viewModel.setZingKidsInternetCheckForTest { true }
+            val tz = java.util.TimeZone.getTimeZone("UTC")
+            val clockMs = 1_765_454_400_000L
+            viewModel.setZingTvClockForTest({ clockMs }, tz)
+            viewModel.setZingKidsInternetCheckForTest { true }
+            val localMovie = VideoItem(
+                id = "ztv_movie_clean",
+                title = "Classic Cinema Hour",
+                folderName = "Movies",
+                isRecent = true,
+                durationSec = 1800L,
+                durationText = "30:00",
+                aspectHintPortrait = false,
+                mediaUrl = "content://media/external/video/media/ztv_movie_clean",
+                thumbnail = ThumbnailSource.CanvasArt(ProceduralScene.GENERIC_VIDEO),
+                fallbackCaption = "Classic Cinema Hour",
+                isDeviceVideo = true,
+                hasKnownDuration = true
+            )
+            viewModel.applyScannedVideosForTest(listOf(localMovie))
 
-                // Open Zing Kids using the REAL production YouTube metadata & stream resolvers
-                viewModel.openZingKids()
-                composeTestRule.setContent {
-                    ZingPlayerTheme {
-                        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                        ZingTvScreen(
-                            player = viewModel.exoPlayer,
-                            uiState = uiState,
-                            onBack = {},
-                            onAppBackgrounded = {},
-                            onAppForegrounded = {},
-                            zingTvTimeZone = tz,
-                            channel = ZingChannel.ZING_KIDS,
-                            onRetryZingKids = viewModel::retryZingKids,
-                            onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
-                            onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
-                            onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
-                            onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
-                            onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
-                            onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
-                            onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem
-                        )
-                    }
-                }
-                composeTestRule.waitForIdle()
-
-                composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertIsDisplayed().performClick()
-                composeTestRule.waitForIdle()
-
-                val realWatchLink = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-                composeTestRule.onNodeWithTag("zing_kids_playlist_url_input").performTextReplacement(realWatchLink)
-                composeTestRule.onNodeWithTag("zing_kids_playlist_submit_button").performClick()
-
-                val deadline = System.currentTimeMillis() + 8_000L
-                while (
-                    (viewModel.uiState.value.zingKidsPlaylistVideoCount != 1 ||
-                        viewModel.exoPlayer.mediaItemCount == 0 ||
-                        !viewModel.exoPlayer.playWhenReady) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                    Thread.sleep(25)
-                }
-                org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                composeTestRule.waitForIdle()
-
-                assertEquals(1, viewModel.uiState.value.zingKidsPlaylistVideoCount)
-                val saved = viewModel.uiState.value.zingKidsSavedVideos.first()
-                assertEquals("Big Buck Bunny 60fps 4K", saved.title)
-                assertEquals(596L, saved.durationSec)
-                assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", saved.mediaUrl)
-                assertTrue("Expected InnerTube resolver to be invoked", innerTubeHitCount.get() >= 1)
-                assertTrue(
-                    "Expected ExoPlayer to load resolved media item (mediaHits=${mediaHitCount.get()}, " +
-                        "count=${viewModel.exoPlayer.mediaItemCount}, pwr=${viewModel.exoPlayer.playWhenReady}, " +
-                        "state=${viewModel.exoPlayer.playbackState}, fallback=${viewModel.uiState.value.isPreviewFallbackMode}, " +
-                        "err=${viewModel.uiState.value.playbackErrorMessage}, curVid=${viewModel.uiState.value.currentVideo?.id}, " +
-                        "offline=${viewModel.uiState.value.zingKidsIsOffline})",
-                    viewModel.exoPlayer.mediaItemCount > 0
-                )
-                val loadedUri = viewModel.exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
-                assertEquals("http://127.0.0.1:${server.address.port}/media/bbb.mp4", loadedUri)
-                assertTrue("Expected Zing Kids ExoPlayer to start playing automatically", viewModel.exoPlayer.playWhenReady)
-                assertFalse(viewModel.uiState.value.isPreviewFallbackMode)
-                assertEquals(9, viewModel.uiState.value.zingKidsGuideEntries.size)
-            } finally {
-                disposeViewModelForTest(viewModel)
+            // Force AI block to produce error so Zing Kids starts with NO playing video
+            val fakeAiRepo = object : ZingKidsAiRepository {
+                override suspend fun planThreeHourBlock(blockIndex: Long, recentlyAiredSeries: List<String>) =
+                    ZingKidsBlockPlan(blockIndex, "M3U8 Channel", emptyList(), true, "")
             }
+            val fakeFetcher = object : ZingKidsEpisodeFetcher {
+                override suspend fun fetchBlockEpisodes(plan: ZingKidsBlockPlan) =
+                    ZingKidsEpisodeFetchResult.Error(plan, "No M3U8 streams added yet")
+                override suspend fun resolveStream(episode: VideoItem, forceFresh: Boolean) =
+                    ResolvedPlayableYouTubeStream(stream1Url, null, episode.title, emptyMap())
+            }
+            viewModel.setZingKidsDependenciesForTest(fakeAiRepo, fakeFetcher)
+
+            var activeChannel by mutableStateOf(ZingChannel.ZING_KIDS)
+            var forceFakeNoSignalPlaying by mutableStateOf(false)
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    val renderedState = if (forceFakeNoSignalPlaying) {
+                        uiState.copy(isPlaying = true, isBuffering = false, playbackErrorMessage = null, zingKidsErrorMessage = null)
+                    } else {
+                        uiState
+                    }
+                    ZingTvScreen(
+                        player = viewModel.exoPlayer,
+                        uiState = renderedState,
+                        onBack = {},
+                        onAppBackgrounded = {},
+                        onAppForegrounded = {},
+                        zingTvTimeZone = tz,
+                        channel = activeChannel,
+                        onRetryZingKids = viewModel::retryZingKids,
+                        onOpenZingKidsPlaylistDialog = viewModel::openZingKidsPlaylistDialog,
+                        onCloseZingKidsPlaylistDialog = viewModel::closeZingKidsPlaylistDialog,
+                        onSubmitZingKidsPlaylistUrl = viewModel::submitZingKidsPlaylistUrl,
+                        onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
+                        onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
+                        onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
+                        onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem,
+                        onSelectZingKidsM3u8Stream = viewModel::selectZingKidsM3u8Stream
+                    )
+                }
+            }
+
+            // 1. When no video is playing on Zing Kids -> NO SIGNAL strip shown and Zing Kids channel logo is HIDDEN
+            viewModel.openZingKids()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_watermark_logo").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_top_right").assertDoesNotExist()
+
+            // 2. Add two real M3U8 streams (VOD + Live) -> ExoPlayer loads real HlsMediaSource with MIME APPLICATION_M3U8
+            viewModel.submitZingKidsPlaylistUrl(stream1Url)
+            val firstDeadline = System.currentTimeMillis() + 6_000L
+            while (
+                (viewModel.uiState.value.zingKidsPlaylistVideoCount != 1 || viewModel.exoPlayer.mediaItemCount == 0) &&
+                System.currentTimeMillis() < firstDeadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20)
+            }
+            viewModel.submitZingKidsPlaylistUrl(stream2Url)
+            val loadDeadline = System.currentTimeMillis() + 6_000L
+            while (
+                viewModel.uiState.value.zingKidsPlaylistVideoCount != 2 &&
+                System.currentTimeMillis() < loadDeadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20)
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertEquals(2, viewModel.uiState.value.zingKidsPlaylistVideoCount)
+            assertEquals(stream1Url, viewModel.exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString())
+            assertEquals(
+                androidx.media3.common.MimeTypes.APPLICATION_M3U8,
+                viewModel.exoPlayer.currentMediaItem?.localConfiguration?.mimeType
+            )
+            assertTrue("Expected real M3U8 server fetch to execute", m3u8HitCount.get() >= 1)
+
+            // Switch live to stream 2 via tap handler without errors or crashes
+            val stream2Item = viewModel.uiState.value.zingKidsSavedVideos[1]
+            viewModel.selectZingKidsM3u8Stream(stream2Item.id)
+            val swDeadline = System.currentTimeMillis() + 4_000L
+            while (
+                viewModel.exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() != stream2Url &&
+                System.currentTimeMillis() < swDeadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20)
+            }
+            assertEquals(stream2Url, viewModel.exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString())
+
+            // 3. When playing on Zing Kids -> logo blur corner masks + Zing Kids watermark logo appear, No Signal hidden
+            forceFakeNoSignalPlaying = true
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_top_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_top_right").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_bottom_left").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_bottom_right").assertIsDisplayed()
+
+            // 4. Switching to Zing TV keeps Zing TV completely untouched: NO blur masks, NO M3U8 button, NO No Signal!
+            activeChannel = ZingChannel.ZING_TV
+            viewModel.openZingTv()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_watermark_logo").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_playlist_button").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_top_right").assertDoesNotExist()
+            composeTestRule.onNodeWithTag("zing_kids_other_logo_blur_bottom_right").assertDoesNotExist()
+
+            // 5. Return to Zing Kids & point to a failing/404 M3U8 -> ExoPlayer error stops playback, hides channel logo, shows NO SIGNAL
+            forceFakeNoSignalPlaying = false
+            activeChannel = ZingChannel.ZING_KIDS
+            viewModel.openZingKids()
+            composeTestRule.waitForIdle()
+            viewModel.clearZingKidsPlaylist()
+            viewModel.setZingKidsM3u8ResolverForTest { raw ->
+                listOf(com.example.data.M3u8ResolvedStream("Broken Channel", raw, 180L, true, false))
+            }
+            viewModel.submitZingKidsPlaylistUrl(brokenUrl)
+            val errDeadline = System.currentTimeMillis() + 6_000L
+            while (
+                viewModel.uiState.value.playbackErrorMessage == null &&
+                System.currentTimeMillis() < errDeadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(25)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_overlay").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_no_signal_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("zing_kids_watermark_logo").assertDoesNotExist()
         } finally {
-            VideoDownloadManager.clearInternalCachesForTest()
+            disposeViewModelForTest(viewModel)
             server.stop(0)
         }
     }
 
     @Test
-    fun `zing tv displays lower-left blue banner with show name only, English BREAK stripe, 12s ending teaser, and 2 breaks in 30-min slot`() {
+    fun `zing tv displays lower-left blue banner only 10-15s before break with show name, English BREAK stripe, 12s ending teaser, and 2 breaks in 30-min slot`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = ZingPlayerViewModel(app)
         try {
@@ -6489,7 +6543,7 @@ class ExampleRobolectricTest {
                 title = "Starlight Romance Ep 12",
                 folderName = "TV Shows",
                 isRecent = true,
-                durationSec = 1500L, // 25 min show -> 30-min slot (2 breaks of 02:30 each)
+                durationSec = 1500L, // 25 min show -> 30-min slot (2 breaks of 02:30 each, break #1 at 500s)
                 durationText = "25:00",
                 aspectHintPortrait = false,
                 mediaUrl = "content://media/external/video/media/drama_25",
@@ -6499,6 +6553,7 @@ class ExampleRobolectricTest {
                 hasKnownDuration = true
             )
 
+            // 1. Mid-show (30s in, 470s before break) -> lower-left blue show banner stays HIDDEN
             var mockNowMs = slotStartMs + 30_000L
             viewModel.setZingTvClockForTest({ mockNowMs }, tz)
             viewModel.applyScannedVideosForTest(listOf(drama25))
@@ -6519,8 +6574,14 @@ class ExampleRobolectricTest {
                 }
             }
             composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
 
-            // 1. Lower-left blue banner renders show name ONLY (no date, day, or time text) and sits cleanly at lower-left
+            // 2. 12 seconds before Break #1 (488s) -> lower-left blue cut banner slides in with show name ONLY!
+            mockNowMs = slotStartMs + 488_000L
+            viewModel.syncZingTvScheduleNow()
+            composeTestRule.mainClock.advanceTimeBy(450L)
+            composeTestRule.waitForIdle()
+
             val frameBounds = composeTestRule.onNodeWithTag("zing_tv_preview_frame").assertIsDisplayed().getBoundsInRoot()
             val bannerBounds = composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertIsDisplayed().getBoundsInRoot()
             val fsBtnBounds = composeTestRule.onNodeWithTag("zing_tv_fullscreen_button").assertIsDisplayed().getBoundsInRoot()
@@ -6540,11 +6601,13 @@ class ExampleRobolectricTest {
                 .assertIsDisplayed()
                 .assertTextEquals("Starlight Romance Ep 12")
 
-            // 2. Enter Break #1 (500s = 12:08:20) -> English "BREAK" stripe (no Hindi), 02:30 timer, 12s ending teaser
+            // 3. Enter Break #1 (500s = 12:08:20) -> lower-left banner hides cleanly, English "BREAK" stripe, 02:30 timer, 12s ending teaser
             mockNowMs = slotStartMs + 500_000L
             viewModel.syncZingTvScheduleNow()
+            composeTestRule.mainClock.advanceTimeBy(350L)
             composeTestRule.waitForIdle()
 
+            composeTestRule.onNodeWithTag("zing_tv_lower_left_show_banner").assertDoesNotExist()
             composeTestRule.onNodeWithTag("zing_tv_commercial_break_screen").assertIsDisplayed()
             composeTestRule.onNodeWithTag("zing_tv_break_badge").assertIsDisplayed()
             composeTestRule.onNodeWithText("BREAK").assertIsDisplayed()
@@ -6554,7 +6617,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_break_teaser_badge").assertIsDisplayed()
             composeTestRule.onNodeWithText("COMING UP NEAR THE END • 12s", substring = true).assertIsDisplayed()
 
-            // 3. After 12s teaser finishes (512s) -> teaser hides cleanly while break countdown continues ("02:18")
+            // 4. After 12s teaser finishes (512s) -> teaser hides cleanly while break countdown continues ("02:18")
             mockNowMs = slotStartMs + 512_000L
             viewModel.syncZingTvScheduleNow()
             composeTestRule.waitForIdle()

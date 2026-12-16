@@ -66,7 +66,13 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
-      all { it.maxHeapSize = "2048m" }
+      all {
+        it.maxHeapSize = "2048m"
+        it.systemProperty(
+          "robolectric.dependency.repo.url",
+          "https://maven-central.storage-download.googleapis.com/maven2"
+        )
+      }
     }
   }
   dependenciesInfo {
@@ -109,6 +115,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.exoplayer.hls)
   implementation(libs.androidx.media3.ui.compose)
   implementation(libs.androidx.navigation.compose)
   implementation(libs.jump3r)

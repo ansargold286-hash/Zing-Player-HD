@@ -1209,7 +1209,8 @@ fun ZingAppRoot(
                     onClearZingKidsPlaylist = viewModel::clearZingKidsPlaylist,
                     onStartEditZingKidsItem = viewModel::startEditZingKidsVideoItem,
                     onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
-                    onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem
+                    onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem,
+                    onSelectZingKidsM3u8Stream = viewModel::selectZingKidsM3u8Stream
                 )
             }
         }

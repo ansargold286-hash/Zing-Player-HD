@@ -101,6 +101,14 @@ data class YouTubeQualityOption(
     val hasDirectAudio: Boolean = true
 )
 
+data class M3u8ResolvedStream(
+    val streamUrl: String,
+    val title: String,
+    val durationSec: Long,
+    val isLive: Boolean,
+    val hasKnownDuration: Boolean
+)
+
 data class YouTubeQualityInspectResult(
     val videoTitle: String? = null,
     val qualities: List<YouTubeQualityOption> = emptyList(),
@@ -6136,5 +6144,228 @@ object VideoDownloadManager {
 
         // If every probe timed out or failed due to test harness isolation, return first non-HLS option if any
         primaryOptions.firstOrNull() ?: tier2Options.firstOrNull()
+    }
+
+    fun isM3u8StreamUrl(url: String): Boolean {
+        val clean = extractFirstUrl(url) ?: url.trim()
+        val parsed = runCatching { URL(clean) }.getOrNull() ?: return false
+        val scheme = parsed.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        if (isYouTubeUrl(clean)) return false
+        val path = parsed.path.lowercase()
+        val query = parsed.query.orEmpty().lowercase()
+        return path.endsWith(".m3u8") ||
+            path.endsWith(".m3u") ||
+            path.contains(".m3u8") ||
+            query.contains(".m3u8") ||
+            query.contains("format=m3u8") ||
+            query.contains("type=m3u8") ||
+            clean.contains("manifest/hls", ignoreCase = true)
+    }
+
+    private fun deriveTitleFromM3u8Url(url: String): String {
+        val parsed = runCatching { URL(url) }.getOrNull() ?: return "M3U8 Live Stream"
+        val rawSeg = parsed.path
+            .substringAfterLast('/')
+            .substringBefore('?')
+            .trim()
+        val stem = rawSeg
+            .replace(Regex("""\.(m3u8?|ts|mp4)$""", RegexOption.IGNORE_CASE), "")
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        val genericNames = setOf("index", "master", "playlist", "stream", "live", "chunklist", "manifest", "prog_index")
+        if (stem.isNotBlank() && stem.lowercase() !in genericNames) {
+            return stem.split(' ').joinToString(" ") { word ->
+                word.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+            }
+        }
+        val parentSeg = parsed.path
+            .split('/')
+            .filter { it.isNotBlank() }
+            .dropLast(1)
+            .lastOrNull()
+            ?.replace('_', ' ')
+            ?.replace('-', ' ')
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it.lowercase() !in setOf("hls", "live", "tv", "streams", "stream") }
+        if (!parentSeg.isNullOrBlank()) {
+            return parentSeg.split(' ').joinToString(" ") { word ->
+                word.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+            }
+        }
+        return parsed.host.removePrefix("www.").ifBlank { "M3U8 Live Stream" }
+    }
+
+    private fun parseM3u8ChannelListBody(
+        body: String,
+        baseUrl: String?
+    ): List<M3u8ResolvedStream> {
+        val lines = body.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.none { it.startsWith("#EXTM3U", ignoreCase = true) } &&
+            lines.none { it.startsWith("#EXTINF", ignoreCase = true) }
+        ) {
+            return emptyList()
+        }
+        val isHlsMediaOrMaster = lines.any {
+            it.startsWith("#EXT-X-TARGETDURATION", ignoreCase = true) ||
+                it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                it.startsWith("#EXT-X-MEDIA-SEQUENCE", ignoreCase = true)
+        }
+        if (isHlsMediaOrMaster) return emptyList()
+
+        val result = ArrayList<M3u8ResolvedStream>()
+        val seen = HashSet<String>()
+        var pendingTitle: String? = null
+        for (line in lines) {
+            if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                val afterComma = line.substringAfter(',', "").trim()
+                val tvName = Regex("""tvg-name\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+                    .find(line)
+                    ?.groupValues
+                    ?.getOrNull(1)
+                    ?.trim()
+                pendingTitle = afterComma.ifBlank { tvName }?.takeIf { it.isNotBlank() }
+            } else if (!line.startsWith("#")) {
+                val resolvedUrl = when {
+                    isValidHttpUrl(line) -> line
+                    baseUrl != null -> resolveRelativeUrl(baseUrl, line)
+                    else -> null
+                }
+                if (resolvedUrl != null && !isYouTubeUrl(resolvedUrl) && seen.add(resolvedUrl)) {
+                    val title = pendingTitle ?: deriveTitleFromM3u8Url(resolvedUrl)
+                    result.add(
+                        M3u8ResolvedStream(
+                            streamUrl = resolvedUrl,
+                            title = title,
+                            durationSec = 3600L,
+                            isLive = true,
+                            hasKnownDuration = false
+                        )
+                    )
+                }
+                pendingTitle = null
+            }
+        }
+        return result
+    }
+
+    private fun inspectSingleHlsManifestBody(
+        streamUrl: String,
+        body: String
+    ): M3u8ResolvedStream {
+        val lines = body.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val explicitPlaylistTitle = lines.firstOrNull { it.startsWith("#PLAYLIST:", ignoreCase = true) }
+            ?.substringAfter(':', "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val isMaster = lines.any { it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) }
+        val hasEndList = lines.any { it.equals("#EXT-X-ENDLIST", ignoreCase = true) }
+        var sumSeconds = 0.0
+        for (line in lines) {
+            if (line.startsWith("#EXTINF:", ignoreCase = true)) {
+                val durToken = line.substringAfter(':', "")
+                    .substringBefore(',')
+                    .trim()
+                    .toDoubleOrNull()
+                if (durToken != null && durToken > 0.0) {
+                    sumSeconds += durToken
+                }
+            }
+        }
+        val roundedVodSec = kotlin.math.ceil(sumSeconds).toLong()
+        val isLive = isMaster || !hasEndList || roundedVodSec <= 0L
+        val finalDurationSec = if (!isLive && roundedVodSec >= 2L) roundedVodSec else 3600L
+        return M3u8ResolvedStream(
+            streamUrl = streamUrl,
+            title = explicitPlaylistTitle ?: deriveTitleFromM3u8Url(streamUrl),
+            durationSec = finalDurationSec,
+            isLive = isLive,
+            hasKnownDuration = !isLive && roundedVodSec >= 2L
+        )
+    }
+
+    suspend fun resolveM3u8StreamEntries(rawInput: String): List<M3u8ResolvedStream> = withContext(Dispatchers.IO) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        // 1. If user pasted an M3U / #EXTM3U channel list directly in text:
+        if (trimmed.contains("#EXTM3U", ignoreCase = true) || trimmed.contains("#EXTINF", ignoreCase = true)) {
+            val inlineChannels = parseM3u8ChannelListBody(trimmed, baseUrl = null)
+            if (inlineChannels.isNotEmpty()) return@withContext inlineChannels
+        }
+
+        // 2. Extract multiple HTTP/HTTPS URLs if user pasted several M3U8 links separated by whitespace/newlines
+        val urls = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+            .findAll(trimmed)
+            .map { it.value.trimEnd('.', ',', ';', ')') }
+            .distinct()
+            .toList()
+        if (urls.isEmpty()) return@withContext emptyList()
+
+        val resolved = ArrayList<M3u8ResolvedStream>()
+        val seen = HashSet<String>()
+        for (candidateUrl in urls) {
+            if (isYouTubeUrl(candidateUrl) || !isValidHttpUrl(candidateUrl)) continue
+            val looksM3u8 = isM3u8StreamUrl(candidateUrl)
+            val probedResult = runCatching {
+                val hop = openFollowingRedirects(
+                    startUrl = candidateUrl,
+                    baseHeaders = mapOf("User-Agent" to CHROME_MOBILE_UA),
+                    connectTimeoutMs = 4_000,
+                    readTimeoutMs = 5_000,
+                    allowGzip = true,
+                    maxConnectAttempts = 1
+                )
+                val conn = hop.connection
+                if (conn != null) {
+                    try {
+                        val code = conn.responseCode
+                        val contentType = conn.contentType.orEmpty().lowercase()
+                        if (code in 200..299) {
+                            val body = readDecodedTextStream(conn, maxChars = 256_000)
+                            val finalUrl = hop.finalUrl?.takeIf { it.isNotBlank() } ?: candidateUrl
+                            val multiChannel = parseM3u8ChannelListBody(body, finalUrl)
+                            if (multiChannel.isNotEmpty()) {
+                                multiChannel
+                            } else if (body.trimStart().startsWith("#EXTM3U", ignoreCase = true) ||
+                                contentType.contains("mpegurl") ||
+                                looksM3u8
+                            ) {
+                                listOf(inspectSingleHlsManifestBody(candidateUrl, body))
+                            } else {
+                                emptyList()
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+
+            if (probedResult.isNotEmpty()) {
+                for (item in probedResult) {
+                    if (seen.add(item.streamUrl)) {
+                        resolved.add(item)
+                    }
+                }
+            } else if (looksM3u8 && seen.add(candidateUrl)) {
+                resolved.add(
+                    M3u8ResolvedStream(
+                        streamUrl = candidateUrl,
+                        title = deriveTitleFromM3u8Url(candidateUrl),
+                        durationSec = 3600L,
+                        isLive = true,
+                        hasKnownDuration = false
+                    )
+                )
+            }
+        }
+        resolved
     }
 }
