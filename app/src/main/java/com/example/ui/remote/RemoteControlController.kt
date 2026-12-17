@@ -2,6 +2,7 @@ package com.example.ui.remote
 
 import android.view.KeyEvent
 import androidx.compose.runtime.Immutable
+import com.example.ROUTE_OTT_APP
 import com.example.ROUTE_PLAYER
 import com.example.ROUTE_SHORTS
 import com.example.ROUTE_TIKTOK
@@ -438,6 +439,11 @@ fun buildStripActionsForContext(
             RemoteStripAction.VOL_UP,
             RemoteStripAction.DOWNLOADS,
             RemoteStripAction.SETTINGS,
+            RemoteStripAction.BACK
+        )
+        ROUTE_OTT_APP -> listOf(
+            RemoteStripAction.VOL_DOWN,
+            RemoteStripAction.VOL_UP,
             RemoteStripAction.BACK
         )
         else -> listOf(

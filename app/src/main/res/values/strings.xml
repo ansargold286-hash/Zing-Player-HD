@@ -91,4 +91,20 @@
     <string name="zing_kids_no_signal_title">NO SIGNAL</string>
     <string name="zing_kids_no_signal_subtitle">No M3U8 stream is playing right now. Add an M3U8 link or tap Retry to reconnect.</string>
     <string name="zing_kids_other_logo_blur_desc">Blurred corner mask for other channel logos</string>
+    <string name="section_ott_apps">OTT Apps</string>
+    <string name="ott_apps_count_badge">2 Apps</string>
+    <string name="ott_ary_plus_title">ARY Plus</string>
+    <string name="ott_ary_plus_subtitle">ARY Dramas, Live TV &amp; Sports</string>
+    <string name="ott_tamasha_title">Tamasha</string>
+    <string name="ott_tamasha_subtitle">Live Pakistani TV, Cricket &amp; Movies</string>
+    <string name="ott_status_installed">INSTALLED</string>
+    <string name="ott_status_in_app">IN-APP</string>
+    <string name="ott_action_open_app">Open App</string>
+    <string name="ott_action_launch_device_app">Launch Device App</string>
+    <string name="ott_action_install_app">Install App</string>
+    <string name="ott_action_add_stream">Add M3U8</string>
+    <string name="ott_action_refresh_channels">Refresh</string>
+    <string name="ott_add_stream_dialog_title">Add Live M3U8 Stream</string>
+    <string name="ott_add_stream_url_hint">https://example.com/live/channel.m3u8</string>
+    <string name="ott_add_stream_title_hint">Channel name (optional)</string>
 </resources>

@@ -5387,7 +5387,9 @@ class ExampleRobolectricTest {
             val app = ApplicationProvider.getApplicationContext<Application>()
             val tz = java.util.TimeZone.getTimeZone("UTC")
             var mockNowMs = java.util.Calendar.getInstance(tz).apply {
-                set(2026, java.util.Calendar.DECEMBER, 11, 14, 5, 0)
+                set(java.util.Calendar.HOUR_OF_DAY, 14)
+                set(java.util.Calendar.MINUTE, 5)
+                set(java.util.Calendar.SECOND, 0)
                 set(java.util.Calendar.MILLISECOND, 0)
             }.timeInMillis
 
@@ -6644,6 +6646,214 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("zing_tv_break_logo").assertIsDisplayed()
         } finally {
             disposeViewModelForTest(viewModel)
+        }
+    }
+
+    @Test
+    fun `ott apps category appears directly below live tv with ary plus and tamasha native apps and no website links`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowPm = org.robolectric.Shadows.shadowOf(app.packageManager)
+
+        val adtsSeg = byteArrayOf(
+            0xFF.toByte(), 0xF1.toByte(), 0x4C.toByte(), 0x80.toByte(),
+            0x02.toByte(), 0xDF.toByte(), 0xFC.toByte(),
+            0x21.toByte(), 0x10.toByte(), 0x04.toByte(), 0x60.toByte(),
+            0x8C.toByte(), 0x1C.toByte(), 0x07.toByte(), 0x00.toByte()
+        )
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/ary.m3u8") { ex ->
+            val port = server.address.port
+            val body = """
+                #EXTM3U
+                #EXT-X-VERSION:3
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg1.aac
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg2.aac
+                #EXT-X-ENDLIST
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/tamasha.m3u8") { ex ->
+            val port = server.address.port
+            val body = """
+                #EXTM3U
+                #EXT-X-VERSION:3
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg1.aac
+                #EXTINF:2.0,
+                http://127.0.0.1:$port/hls/seg2.aac
+                #EXT-X-ENDLIST
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/hls/seg") { ex ->
+            ex.responseHeaders.add("Content-Type", "audio/aac")
+            ex.sendResponseHeaders(200, adtsSeg.size.toLong())
+            ex.responseBody.use { it.write(adtsSeg) }
+        }
+        server.start()
+        val aryUrl = "http://127.0.0.1:${server.address.port}/ary.m3u8"
+        val ptvUrl = "http://127.0.0.1:${server.address.port}/ptv.m3u8"
+        val customTamashaUrl = "http://127.0.0.1:${server.address.port}/tamasha.m3u8"
+
+        val viewModel = ZingPlayerViewModel(app)
+        try {
+            viewModel.setZingKidsInternetCheckForTest { true }
+            viewModel.setOttM3uResolverForTest { raw ->
+                if (raw == com.example.ott.OttAppManager.PK_LIVE_DIRECTORY_M3U_URL) {
+                    listOf(
+                        com.example.data.M3u8ResolvedStream(streamUrl = aryUrl, title = "ARY Digital HD", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+                        com.example.data.M3u8ResolvedStream(streamUrl = aryUrl, title = "ARY News Live", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+                        com.example.data.M3u8ResolvedStream(streamUrl = ptvUrl, title = "PTV Home", durationSec = 3600L, isLive = true, hasKnownDuration = false)
+                    )
+                } else {
+                    listOf(
+                        com.example.data.M3u8ResolvedStream(streamUrl = raw, title = "Custom Stream", durationSec = 3600L, isLive = true, hasKnownDuration = false)
+                    )
+                }
+            }
+            viewModel.applyScannedVideosForTest(sampleVideos())
+
+            composeTestRule.setContent {
+                ZingPlayerTheme {
+                    ZingAppRoot(viewModel = viewModel)
+                }
+            }
+            composeTestRule.waitForIdle()
+            org.robolectric.Shadows.shadowOf(app).clearNextStartedActivities()
+
+            // 1. Live TV remains intact and OTT Apps section renders directly below Live TV above Short Videos
+            val liveTvBounds = composeTestRule.onNodeWithTag("home_live_tv_section").assertIsDisplayed().getBoundsInRoot()
+            val ottBounds = composeTestRule.onNodeWithTag("home_ott_apps_section").assertIsDisplayed().getBoundsInRoot()
+            val shortsBounds = composeTestRule.onNodeWithTag("home_category_short_videos").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(
+                "OTT Apps (${ottBounds.top}) must sit below Live TV (${liveTvBounds.bottom})",
+                ottBounds.top >= liveTvBounds.bottom - 2.dp
+            )
+            assertTrue(
+                "OTT Apps (${ottBounds.bottom}) must appear above Short Videos (${shortsBounds.top})",
+                ottBounds.bottom <= shortsBounds.top + 8.dp
+            )
+
+            composeTestRule.onNodeWithText("Live TV").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_zing_tv_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_zing_kids_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_ott_apps_header").assertIsDisplayed()
+            composeTestRule.onNodeWithText("OTT Apps").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_ott_ary_plus_box").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("home_ott_tamasha_box").assertIsDisplayed()
+            composeTestRule.onNodeWithText("ARY Plus").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Tamasha").assertIsDisplayed()
+
+            // 2. When ARY Plus is not installed externally, tapping ARY Plus opens integrated native OTT app screen (NEVER a website link)
+            composeTestRule.onNodeWithTag("home_ott_ary_plus_box").performClick()
+            composeTestRule.waitForIdle()
+            val startedBeforeInstall = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+            assertNull("Must NOT launch any browser or https website link", startedBeforeInstall)
+
+            composeTestRule.onNodeWithTag("ott_app_screen_ary_plus").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ott_app_player_watermark").assertIsDisplayed()
+
+            // Wait for ARY filtered channels to populate & ExoPlayer to load
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (
+                (viewModel.uiState.value.ottAppChannels.isEmpty() || viewModel.exoPlayer.mediaItemCount == 0) &&
+                System.currentTimeMillis() < deadline
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20)
+            }
+            composeTestRule.waitForIdle()
+            assertEquals(listOf("ARY Digital HD", "ARY News Live"), viewModel.uiState.value.ottAppChannels.map { it.title })
+            assertTrue(viewModel.exoPlayer.mediaItemCount > 0)
+            assertNull(viewModel.uiState.value.ottAppErrorMessage)
+            composeTestRule.onNodeWithTag("ott_ary_plus_other_logo_blur_overlay").assertIsDisplayed()
+
+            // 3. Add and persist a custom M3U8 channel inside the integrated OTT app screen
+            composeTestRule.onNodeWithTag("ott_app_add_stream_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("ott_add_stream_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ott_add_stream_title_input").performTextReplacement("ARY Qtv HD")
+            composeTestRule.onNodeWithTag("ott_add_stream_url_input").performTextReplacement(customTamashaUrl)
+            composeTestRule.onNodeWithTag("ott_add_stream_submit").performClick()
+            composeTestRule.waitForIdle()
+
+            assertEquals(3, viewModel.uiState.value.ottAppChannels.size)
+            assertEquals("ARY Qtv HD", viewModel.uiState.value.ottAppChannels.first().title)
+
+            // Verify custom stream JSON round-trip persistence
+            val customMap = mapOf(com.example.ott.OttAppId.ARY_PLUS to listOf(viewModel.uiState.value.ottAppChannels.first()))
+            val encodedJson = com.example.ott.OttAppManager.serializeCustomStreamsMap(customMap)
+            val decodedMap = com.example.ott.OttAppManager.deserializeCustomStreamsMap(encodedJson)
+            assertEquals("ARY Qtv HD", decodedMap[com.example.ott.OttAppId.ARY_PLUS]?.firstOrNull()?.title)
+            assertEquals(customTamashaUrl, decodedMap[com.example.ott.OttAppId.ARY_PLUS]?.firstOrNull()?.mediaUrl)
+
+            // 4. Verify Install triggers Play Store native market:// URI targeted at com.android.vending (never https:// website)
+            val vendingPackage = android.content.pm.PackageInfo().apply {
+                packageName = com.example.ott.OttAppManager.PLAY_STORE_PACKAGE
+                versionName = "40.0"
+                applicationInfo = android.content.pm.ApplicationInfo().apply {
+                    packageName = com.example.ott.OttAppManager.PLAY_STORE_PACKAGE
+                    enabled = true
+                }
+            }
+            shadowPm.installPackage(vendingPackage)
+            composeTestRule.onNodeWithTag("ott_app_install_or_launch_button").performClick()
+            composeTestRule.waitForIdle()
+            val marketIntent = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+            assertNotNull("Expected native Play Store market:// intent", marketIntent)
+            assertEquals("market", marketIntent!!.data?.scheme)
+            assertEquals(com.example.ott.OttAppManager.PLAY_STORE_PACKAGE, marketIntent.`package`)
+            assertFalse("Must never launch http/https website link", marketIntent.dataString?.startsWith("http") == true)
+
+            // Navigate back to Home cleanly
+            composeTestRule.onNodeWithTag("ott_app_back_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("home_ott_apps_section").assertIsDisplayed()
+
+            // 5. Register Tamasha (com.spbtv.mobilinktv) as installed on Android -> badge switches to INSTALLED and tap launches native app directly
+            val tamashaPkg = "com.spbtv.mobilinktv"
+            val tamashaComponent = android.content.ComponentName(tamashaPkg, "com.spbtv.mobilinktv.MainActivity")
+            val tamashaPkgInfo = android.content.pm.PackageInfo().apply {
+                packageName = tamashaPkg
+                versionName = "7.5.0"
+                applicationInfo = android.content.pm.ApplicationInfo().apply {
+                    packageName = tamashaPkg
+                    enabled = true
+                }
+            }
+            shadowPm.installPackage(tamashaPkgInfo)
+            shadowPm.addActivityIfNotPresent(tamashaComponent)
+            shadowPm.addIntentFilterForActivity(
+                tamashaComponent,
+                android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply {
+                    addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                }
+            )
+
+            viewModel.refreshOttInstallStates()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithText("INSTALLED").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("home_ott_tamasha_box").performClick()
+            composeTestRule.waitForIdle()
+            val launchedTamasha = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+            assertNotNull("Installed Tamasha app must launch via native Android Intent", launchedTamasha)
+            assertEquals(tamashaPkg, launchedTamasha?.component?.packageName ?: launchedTamasha?.`package`)
+            assertNull("Direct Android app launch must never carry a website URI", launchedTamasha?.data)
+        } finally {
+            disposeViewModelForTest(viewModel)
+            server.stop(0)
         }
     }
 }

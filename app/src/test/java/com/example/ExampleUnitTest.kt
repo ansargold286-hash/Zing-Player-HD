@@ -1287,5 +1287,50 @@ class ExampleUnitTest {
         assertTrue(shader.contains("clamp(uv, vec2(0.002, 0.002), vec2(0.998, 0.998))"))
         assertFalse(shader.contains("0x0A") || shader.contains("vec3(0.0"))
     }
+
+    @Test
+    fun ottAppManagerRegistersAryPlusAndTamashaWithZeroWebsiteLinksAndCleanFiltering() {
+        val apps = com.example.ott.OttAppManager.APPS
+        assertEquals(2, apps.size)
+        assertEquals(listOf(com.example.ott.OttAppId.ARY_PLUS, com.example.ott.OttAppId.TAMASHA), apps.map { it.id })
+        assertEquals("ARY Plus", com.example.ott.OttAppManager.specFor(com.example.ott.OttAppId.ARY_PLUS).title)
+        assertEquals("Tamasha", com.example.ott.OttAppManager.specFor(com.example.ott.OttAppId.TAMASHA).title)
+
+        // Strictly zero website links in app specs
+        for (spec in apps) {
+            assertTrue(spec.primaryPackageName.isNotBlank())
+            assertTrue(spec.candidatePackageNames.isNotEmpty())
+            assertFalse(spec.subtitle.contains("http", ignoreCase = true))
+            assertFalse(spec.primaryPackageName.contains("http", ignoreCase = true))
+        }
+
+        // Route key parsing defaults safely
+        assertEquals(com.example.ott.OttAppId.ARY_PLUS, com.example.ott.OttAppId.fromRouteKey("ary_plus"))
+        assertEquals(com.example.ott.OttAppId.TAMASHA, com.example.ott.OttAppId.fromRouteKey("tamasha"))
+        assertEquals(com.example.ott.OttAppId.ARY_PLUS, com.example.ott.OttAppId.fromRouteKey("unknown"))
+
+        // Stream directory filtering isolates ARY Plus channels while keeping Tamasha general PK lineup
+        val sampleStreams = listOf(
+            com.example.data.M3u8ResolvedStream(streamUrl = "https://stream.test/ary_digital.m3u8", title = "ARY Digital HD", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+            com.example.data.M3u8ResolvedStream(streamUrl = "https://stream.test/ary_news.m3u8", title = "ARY News", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+            com.example.data.M3u8ResolvedStream(streamUrl = "https://stream.test/asports.m3u8", title = "A-Sports HD", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+            com.example.data.M3u8ResolvedStream(streamUrl = "https://stream.test/ptv_sports.m3u8", title = "PTV Sports", durationSec = 3600L, isLive = true, hasKnownDuration = false)
+        )
+        val aryFiltered = com.example.ott.OttAppManager.filterStreamsForApp(com.example.ott.OttAppId.ARY_PLUS, sampleStreams)
+        assertEquals(listOf("ARY Digital HD", "ARY News", "A-Sports HD"), aryFiltered.map { it.title })
+        val tamashaFiltered = com.example.ott.OttAppManager.filterStreamsForApp(com.example.ott.OttAppId.TAMASHA, sampleStreams)
+        assertEquals(4, tamashaFiltered.size)
+
+        // Custom stream conversion sets safe OTT folder & metadata
+        val customAry = com.example.ott.OttAppManager.streamToVideoItem(
+            appId = com.example.ott.OttAppId.ARY_PLUS,
+            stream = com.example.data.M3u8ResolvedStream(streamUrl = "https://custom.test/ary.m3u8", title = "Custom ARY", durationSec = 3600L, isLive = true, hasKnownDuration = false),
+            isCustom = true,
+            index = 0
+        )
+        assertTrue(customAry.id.startsWith("ott_custom_ary_plus_"))
+        assertEquals("ARY Plus", customAry.folderName)
+        assertEquals("https://custom.test/ary.m3u8", customAry.mediaUrl)
+    }
 }
 

@@ -93,6 +93,9 @@ import com.example.model.ZingTvLibrary
 import com.example.model.ZingTvPromoOverlayState
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
+import com.example.ott.OttAppId
+import com.example.ott.OttAppInstallState
+import com.example.ott.OttAppManager
 import com.example.ui.remote.RemoteControlController
 import com.example.model.classifyHomeVideoCategory
 import com.example.model.formatDurationClock
@@ -272,7 +275,14 @@ data class ZingUiState(
     val zingKidsIsOffline: Boolean = false,
     val zingKidsIsUpdatingPlaylist: Boolean = false,
     val zingKidsPlaylistError: String? = null,
-    val showZingKidsPlaylistDialog: Boolean = false
+    val showZingKidsPlaylistDialog: Boolean = false,
+    val ottAppInstallStates: Map<OttAppId, OttAppInstallState> = emptyMap(),
+    val activeOttAppId: OttAppId? = null,
+    val ottAppChannels: List<VideoItem> = emptyList(),
+    val ottAppSelectedChannelId: String? = null,
+    val ottAppIsLoading: Boolean = false,
+    val ottAppErrorMessage: String? = null,
+    val showOttAddStreamDialog: Boolean = false
 )
 
 @OptIn(UnstableApi::class)
@@ -430,6 +440,13 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private var zingKidsHomePrefetchRequested: Boolean = false
     private var lastHomeKidsSummaryTickMs: Long = 0L
 
+    private var ottDirectoryLoadJob: Job? = null
+    private var ottDirectoryCache: List<M3u8ResolvedStream>? = null
+    private var ottLiveWindowRecoveryCount: Int = 0
+    private var ottM3uResolver: suspend (String) -> List<M3u8ResolvedStream> = { rawInput ->
+        VideoDownloadManager.resolveM3u8StreamEntries(rawInput)
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (!_uiState.value.isPreviewFallbackMode) {
@@ -567,6 +584,30 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 return
             }
+            if (state.activeOttAppId != null) {
+                val isBehindLiveWindow = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
+                    error.cause is BehindLiveWindowException
+                if (isBehindLiveWindow && ottLiveWindowRecoveryCount < 3) {
+                    ottLiveWindowRecoveryCount += 1
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return
+                }
+                exoPlayer.playWhenReady = false
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                _uiState.update {
+                    it.copy(
+                        isBuffering = false,
+                        isPreviewFallbackMode = false,
+                        isPlaying = false,
+                        isPlayWhenReady = false,
+                        ottAppErrorMessage = error.localizedMessage ?: "Stream unavailable — select another channel or add an M3U8 stream"
+                    )
+                }
+                return
+            }
             val isBroadcast = state.isZingTvActive
             _uiState.update {
                 it.copy(
@@ -595,6 +636,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         exoPlayer.addListener(playerListener)
         exoPlayer.volume = if (initialVolPct == 0) 0f else 1.0f
         exoPlayer.repeatMode = Player.REPEAT_MODE_ONE
+        refreshOttInstallStates()
 
         viewModelScope.launch {
             prefsRepo.preferencesFlow.collect { rawPrefs ->
@@ -715,6 +757,11 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
                             }
                         )
                     }
+                }
+                if (effectivePrefs.ottCustomStreams != _uiState.value.preferences.ottCustomStreams &&
+                    _uiState.value.activeOttAppId != null
+                ) {
+                    rebuildActiveOttChannelList()
                 }
                 if (firstLoad) {
                     downloadController.updatePreferencesFromUi(effectivePrefs)
@@ -5606,7 +5653,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onPlayerBackgrounded(isInPip: Boolean) {
-        if (_uiState.value.isZingTvActive || _uiState.value.isZingKidsActive) {
+        if (_uiState.value.isZingTvActive || _uiState.value.isZingKidsActive || _uiState.value.activeOttAppId != null) {
             shouldResumeOnForeground = true
             exoPlayer.playWhenReady = false
             exoPlayer.pause()
@@ -6068,6 +6115,253 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { prefsRepo.setSubtitlesDefault(enabled) }
     }
 
+    fun refreshOttInstallStates() {
+        val states = OttAppManager.resolveInstallStates(appContext)
+        _uiState.update { it.copy(ottAppInstallStates = states) }
+    }
+
+    /**
+     * Opens ARY Plus or Tamasha cleanly with zero website links:
+     * - If the standalone Android app is installed on device, launches it directly via PackageManager Intent.
+     * - Otherwise prepares and opens the integrated in-app OTT App screen inside Zing Player.
+     */
+    fun openOttApp(appId: OttAppId): Boolean {
+        val spec = OttAppManager.specFor(appId)
+        val states = OttAppManager.resolveInstallStates(appContext)
+        _uiState.update { it.copy(ottAppInstallStates = states) }
+        if (states[appId]?.isInstalledOnDevice == true) {
+            if (OttAppManager.launchInstalledApp(appContext, spec)) {
+                return true
+            }
+        }
+        openOttInAppExperience(appId)
+        return false
+    }
+
+    fun openOttInAppExperience(appId: OttAppId) {
+        seekDebounceJob?.cancel()
+        pendingSeekTargetMs = null
+        speedBeforeBoost = null
+        shouldResumeOnForeground = false
+        isScrubbing = false
+        unregisterZingKidsNetworkCallback()
+        zingKidsStreamResolveJob?.cancel()
+        zingTvLoadedVideoId = null
+        zingKidsLoadedVideoId = null
+        ottLiveWindowRecoveryCount = 0
+
+        val savedCustom = _uiState.value.preferences.ottCustomStreams[appId].orEmpty()
+        val cachedDirectory = ottDirectoryCache?.let { OttAppManager.filterStreamsForApp(appId, it) }.orEmpty()
+        val initialChannels = (savedCustom + cachedDirectory).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+        val firstChannel = initialChannels.firstOrNull()
+
+        _uiState.update {
+            it.copy(
+                activeOttAppId = appId,
+                isZingTvActive = false,
+                isZingKidsActive = false,
+                isShortsActive = false,
+                showPlayerControls = false,
+                isPreviewFallbackMode = false,
+                playbackErrorMessage = null,
+                ottAppChannels = initialChannels,
+                ottAppSelectedChannelId = firstChannel?.id,
+                ottAppIsLoading = cachedDirectory.isEmpty(),
+                ottAppErrorMessage = null,
+                showOttAddStreamDialog = false,
+                currentVideo = firstChannel
+            )
+        }
+
+        if (firstChannel != null) {
+            playOttChannel(firstChannel)
+        } else {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+        }
+        refreshActiveOttChannels(autoPlayIfEmpty = firstChannel == null)
+    }
+
+    fun closeOttApp() {
+        ottDirectoryLoadJob?.cancel()
+        ottLiveWindowRecoveryCount = 0
+        exoPlayer.playWhenReady = false
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        exoPlayer.repeatMode = _uiState.value.repeatMode
+        exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
+        _uiState.update {
+            it.copy(
+                activeOttAppId = null,
+                ottAppChannels = emptyList(),
+                ottAppSelectedChannelId = null,
+                ottAppIsLoading = false,
+                ottAppErrorMessage = null,
+                showOttAddStreamDialog = false,
+                currentVideo = null,
+                isPlaying = false,
+                isPlayWhenReady = false,
+                isBuffering = false,
+                playbackErrorMessage = null
+            )
+        }
+    }
+
+    fun playOttChannel(channel: VideoItem) {
+        ottLiveWindowRecoveryCount = 0
+        _uiState.update {
+            it.copy(
+                ottAppSelectedChannelId = channel.id,
+                ottAppErrorMessage = null,
+                playbackErrorMessage = null,
+                currentVideo = channel,
+                isPreviewFallbackMode = false
+            )
+        }
+        val isLive = channel.durationText == "LIVE" || !channel.hasKnownDuration
+        prepareZingTvMedia(
+            url = channel.mediaUrl,
+            positionMs = 0L,
+            playWhenReady = true,
+            isLiveStream = isLive
+        )
+    }
+
+    fun refreshActiveOttChannels(autoPlayIfEmpty: Boolean = true) {
+        val appId = _uiState.value.activeOttAppId ?: return
+        ottDirectoryLoadJob?.cancel()
+        _uiState.update { it.copy(ottAppIsLoading = true, ottAppErrorMessage = null) }
+        ottDirectoryLoadJob = viewModelScope.launch {
+            val resolved = runCatching {
+                ottM3uResolver(OttAppManager.PK_LIVE_DIRECTORY_M3U_URL)
+            }.getOrDefault(emptyList())
+            if (resolved.isNotEmpty()) {
+                ottDirectoryCache = resolved
+            }
+            if (_uiState.value.activeOttAppId != appId) return@launch
+            val savedCustom = _uiState.value.preferences.ottCustomStreams[appId].orEmpty()
+            val dirStreams = (ottDirectoryCache ?: emptyList()).let {
+                OttAppManager.filterStreamsForApp(appId, it)
+            }
+            val merged = (savedCustom + dirStreams).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+            val currentSelectedId = _uiState.value.ottAppSelectedChannelId
+            val currentStillPresent = merged.firstOrNull { it.id == currentSelectedId }
+            val chosen = currentStillPresent ?: merged.firstOrNull()
+            _uiState.update {
+                it.copy(
+                    ottAppChannels = merged,
+                    ottAppSelectedChannelId = chosen?.id,
+                    ottAppIsLoading = false,
+                    ottAppErrorMessage = if (merged.isEmpty() && !zingKidsInternetCheck()) {
+                        "Connect to internet or tap Add M3U8 to play streams"
+                    } else {
+                        null
+                    }
+                )
+            }
+            if (autoPlayIfEmpty && currentStillPresent == null && chosen != null) {
+                playOttChannel(chosen)
+            }
+        }
+    }
+
+    fun openOttAddStreamDialog() {
+        _uiState.update { it.copy(showOttAddStreamDialog = true) }
+    }
+
+    fun closeOttAddStreamDialog() {
+        _uiState.update { it.copy(showOttAddStreamDialog = false) }
+    }
+
+    fun addOttCustomStream(rawUrlOrM3u: String, customTitle: String?) {
+        val appId = _uiState.value.activeOttAppId ?: return
+        val trimmed = rawUrlOrM3u.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch {
+            val resolved = runCatching { ottM3uResolver(trimmed) }.getOrDefault(emptyList())
+            if (resolved.isEmpty()) {
+                showToast("Enter a valid .m3u8 or streaming playlist URL")
+                return@launch
+            }
+            val newItems = resolved.mapIndexed { idx, stream ->
+                val titledStream = if (!customTitle.isNullOrBlank() && resolved.size == 1) {
+                    stream.copy(title = customTitle.trim())
+                } else {
+                    stream
+                }
+                OttAppManager.streamToVideoItem(appId = appId, stream = titledStream, isCustom = true, index = idx)
+            }
+            val currentMap = _uiState.value.preferences.ottCustomStreams.toMutableMap()
+            val updatedAppList = (newItems + currentMap[appId].orEmpty()).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+            currentMap[appId] = updatedAppList
+            val updatedPrefs = _uiState.value.preferences.copy(ottCustomStreams = currentMap)
+            val dirStreams = (ottDirectoryCache ?: emptyList()).let { OttAppManager.filterStreamsForApp(appId, it) }
+            val merged = (updatedAppList + dirStreams).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+            val firstNew = newItems.first()
+            _uiState.update {
+                it.copy(
+                    preferences = updatedPrefs,
+                    ottAppChannels = merged,
+                    showOttAddStreamDialog = false,
+                    ottAppErrorMessage = null
+                )
+            }
+            playOttChannel(firstNew)
+            prefWriteMutex.withLock {
+                prefsRepo.saveOttCustomStreams(currentMap)
+            }
+            showToast("Added ${newItems.size} stream(s) to ${OttAppManager.specFor(appId).title}")
+        }
+    }
+
+    fun deleteOttCustomStream(channelId: String) {
+        val appId = _uiState.value.activeOttAppId ?: return
+        val currentMap = _uiState.value.preferences.ottCustomStreams.toMutableMap()
+        val existing = currentMap[appId].orEmpty()
+        val updated = existing.filterNot { it.id == channelId }
+        if (updated.size == existing.size) return
+        if (updated.isEmpty()) currentMap.remove(appId) else currentMap[appId] = updated
+        val updatedPrefs = _uiState.value.preferences.copy(ottCustomStreams = currentMap)
+        val dirStreams = (ottDirectoryCache ?: emptyList()).let { OttAppManager.filterStreamsForApp(appId, it) }
+        val merged = (updated + dirStreams).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+        val needSwitch = _uiState.value.ottAppSelectedChannelId == channelId
+        _uiState.update {
+            it.copy(
+                preferences = updatedPrefs,
+                ottAppChannels = merged,
+                ottAppSelectedChannelId = if (needSwitch) merged.firstOrNull()?.id else it.ottAppSelectedChannelId
+            )
+        }
+        if (needSwitch) {
+            val next = merged.firstOrNull()
+            if (next != null) {
+                playOttChannel(next)
+            } else {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                _uiState.update { it.copy(currentVideo = null, isPlaying = false, isPlayWhenReady = false) }
+            }
+        }
+        viewModelScope.launch {
+            prefWriteMutex.withLock {
+                prefsRepo.saveOttCustomStreams(currentMap)
+            }
+        }
+    }
+
+    private fun rebuildActiveOttChannelList() {
+        val appId = _uiState.value.activeOttAppId ?: return
+        val savedCustom = _uiState.value.preferences.ottCustomStreams[appId].orEmpty()
+        val dirStreams = (ottDirectoryCache ?: emptyList()).let { OttAppManager.filterStreamsForApp(appId, it) }
+        val merged = (savedCustom + dirStreams).distinctBy { "${it.title.trim().lowercase()}|${it.mediaUrl}" }
+        _uiState.update { it.copy(ottAppChannels = merged) }
+    }
+
+    @VisibleForTesting
+    fun setOttM3uResolverForTest(resolver: suspend (String) -> List<M3u8ResolvedStream>) {
+        ottM3uResolver = resolver
+    }
+
     @VisibleForTesting
     fun disposeForTest() {
         onCleared()
@@ -6090,6 +6384,7 @@ class ZingPlayerViewModel(application: Application) : AndroidViewModel(applicati
         zingKidsBlockLoadJob?.cancel()
         zingKidsPlaylistLoadJob?.cancel()
         zingKidsStreamResolveJob?.cancel()
+        ottDirectoryLoadJob?.cancel()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
         super.onCleared()

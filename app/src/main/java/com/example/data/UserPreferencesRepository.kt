@@ -17,6 +17,9 @@ import com.example.model.ZingKidsScheduler
 import com.example.model.ZingTvBreakPromoCampaign
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
+import com.example.ott.OttAppId
+import com.example.ott.OttAppManager
+import com.example.model.VideoItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
@@ -47,7 +50,8 @@ data class UserPreferences(
     val maxConcurrentDownloads: Int = 3,
     val zingTvScheduledSlots: List<ZingTvScheduledSlot> = emptyList(),
     val zingTvBreakPromo: ZingTvBreakPromoCampaign? = null,
-    val zingKidsPlaylistSchedule: ZingKidsPlaylistSchedule? = null
+    val zingKidsPlaylistSchedule: ZingKidsPlaylistSchedule? = null,
+    val ottCustomStreams: Map<OttAppId, List<VideoItem>> = emptyMap()
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -77,6 +81,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ZING_TV_SCHEDULED_SLOTS_JSON = stringPreferencesKey("zing_tv_scheduled_slots_json")
         val ZING_TV_BREAK_PROMO_JSON = stringPreferencesKey("zing_tv_break_promo_json")
         val ZING_KIDS_PLAYLIST_JSON = stringPreferencesKey("zing_kids_playlist_json")
+        val OTT_CUSTOM_STREAMS_JSON = stringPreferencesKey("ott_custom_streams_json")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.zingDataStore.data.map { prefs ->
@@ -113,6 +118,9 @@ class UserPreferencesRepository(private val context: Context) {
         val zingKidsPlaylistSchedule = ZingKidsScheduler.deserializePlaylistSchedule(
             prefs[Keys.ZING_KIDS_PLAYLIST_JSON]
         )
+        val ottCustomStreams = OttAppManager.deserializeCustomStreamsMap(
+            prefs[Keys.OTT_CUSTOM_STREAMS_JSON]
+        )
 
         UserPreferences(
             favoriteIds = favorites,
@@ -138,7 +146,8 @@ class UserPreferencesRepository(private val context: Context) {
             maxConcurrentDownloads = maxConcurrentDownloads,
             zingTvScheduledSlots = zingTvScheduledSlots,
             zingTvBreakPromo = zingTvBreakPromo,
-            zingKidsPlaylistSchedule = zingKidsPlaylistSchedule
+            zingKidsPlaylistSchedule = zingKidsPlaylistSchedule,
+            ottCustomStreams = ottCustomStreams
         )
     }
 
@@ -341,6 +350,16 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs.remove(Keys.ZING_KIDS_PLAYLIST_JSON)
             } else {
                 prefs[Keys.ZING_KIDS_PLAYLIST_JSON] = ZingKidsScheduler.serializePlaylistSchedule(schedule)
+            }
+        }
+    }
+
+    suspend fun saveOttCustomStreams(streams: Map<OttAppId, List<VideoItem>>) {
+        context.zingDataStore.edit { prefs ->
+            if (streams.isEmpty()) {
+                prefs.remove(Keys.OTT_CUSTOM_STREAMS_JSON)
+            } else {
+                prefs[Keys.OTT_CUSTOM_STREAMS_JSON] = OttAppManager.serializeCustomStreamsMap(streams)
             }
         }
     }

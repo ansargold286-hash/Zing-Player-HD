@@ -36,10 +36,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.example.data.VideoDownloadManager
 import com.example.model.BottomNavTab
 import com.example.model.HomeVideoCategory
@@ -52,6 +54,8 @@ import com.example.ui.components.rememberZingScreenProfile
 import com.example.ui.remote.REMOTE_HOME_MENU_ENTRIES
 import com.example.ui.remote.RemoteStripAction
 import com.example.ui.remote.buildStripActionsForContext
+import com.example.ott.OttAppId
+import com.example.ui.screens.OttAppScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ShortsPlayerScreen
@@ -67,6 +71,9 @@ const val ROUTE_YOUTUBE = "youtube"
 const val ROUTE_TIKTOK = "tiktok"
 const val ROUTE_ZING_TV = "zing_tv"
 const val ROUTE_ZING_KIDS = "zing_kids"
+const val ROUTE_OTT_APP = "ott_app/{appId}"
+
+fun routeOttApp(appId: OttAppId): String = "ott_app/${appId.routeKey}"
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf<String?>(null)
@@ -325,6 +332,10 @@ fun ZingAppRoot(
                 viewModel.closeShortsPlayer()
                 navController.popBackStack()
             }
+            currentRoute == ROUTE_OTT_APP -> {
+                viewModel.closeOttApp()
+                navController.popBackStack()
+            }
             currentRoute == ROUTE_YOUTUBE || currentRoute == ROUTE_TIKTOK -> {
                 navController.popBackStack()
             }
@@ -348,8 +359,8 @@ fun ZingAppRoot(
                         HomeVideoCategory.MOVIES -> uiState.movieVideos.size
                     }.coerceAtLeast(1)
                 } else {
-                    // 0 = Zing TV, 1 = Zing Kids, 2..N = filtered videos
-                    (2 + uiState.filteredVideos.size).coerceAtLeast(2)
+                    // 0 = Zing TV, 1 = Zing Kids, 2 = ARY Plus, 3 = Tamasha, 4..N = filtered videos
+                    (4 + uiState.filteredVideos.size).coerceAtLeast(4)
                 }
             }
             BottomNavTab.VIDEOS -> uiState.filteredVideos.size.coerceAtLeast(1)
@@ -390,8 +401,16 @@ fun ZingAppRoot(
                         } else if (idx == 1) {
                             viewModel.openZingKids()
                             navController.navigate(ROUTE_ZING_KIDS) { launchSingleTop = true }
+                        } else if (idx == 2) {
+                            if (!viewModel.openOttApp(OttAppId.ARY_PLUS)) {
+                                navController.navigate(routeOttApp(OttAppId.ARY_PLUS)) { launchSingleTop = true }
+                            }
+                        } else if (idx == 3) {
+                            if (!viewModel.openOttApp(OttAppId.TAMASHA)) {
+                                navController.navigate(routeOttApp(OttAppId.TAMASHA)) { launchSingleTop = true }
+                            }
                         } else {
-                            uiState.filteredVideos.getOrNull(idx - 2)?.let { v ->
+                            uiState.filteredVideos.getOrNull(idx - 4)?.let { v ->
                                 if (viewModel.requestOpenVideo(v)) openPlayerRoute()
                             }
                         }
@@ -835,6 +854,14 @@ fun ZingAppRoot(
                             launchSingleTop = true
                         }
                     },
+                    onOpenOttApp = { ottAppId ->
+                        if (!viewModel.openOttApp(ottAppId)) {
+                            navController.navigate(routeOttApp(ottAppId)) {
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+                    onRefreshOttInstallStates = viewModel::refreshOttInstallStates,
                     onOpenHomeCategory = viewModel::openHomeCategory,
                     onCloseHomeCategory = viewModel::closeHomeCategory,
                     onOpenFolder = viewModel::openFolder,
@@ -1211,6 +1238,33 @@ fun ZingAppRoot(
                     onCancelEditZingKidsItem = viewModel::cancelEditZingKidsVideoItem,
                     onDeleteZingKidsItem = viewModel::deleteZingKidsVideoItem,
                     onSelectZingKidsM3u8Stream = viewModel::selectZingKidsM3u8Stream
+                )
+            }
+
+            composable(
+                route = ROUTE_OTT_APP,
+                arguments = listOf(navArgument("appId") { type = NavType.StringType })
+            ) { backStackEntry ->
+                val rawAppId = backStackEntry.arguments?.getString("appId")
+                val resolvedAppId = OttAppId.fromRouteKey(rawAppId)
+                OttAppScreen(
+                    appId = resolvedAppId,
+                    player = viewModel.exoPlayer,
+                    uiState = uiState,
+                    onBack = {
+                        viewModel.closeOttApp()
+                        navController.popBackStack()
+                    },
+                    onAppBackgrounded = viewModel::onPlayerBackgrounded,
+                    onAppForegrounded = viewModel::onPlayerForegrounded,
+                    onRefreshInstallStates = viewModel::refreshOttInstallStates,
+                    onSelectChannel = viewModel::playOttChannel,
+                    onRefreshChannels = { viewModel.refreshActiveOttChannels(autoPlayIfEmpty = true) },
+                    onOpenAddStreamDialog = viewModel::openOttAddStreamDialog,
+                    onCloseAddStreamDialog = viewModel::closeOttAddStreamDialog,
+                    onAddCustomStream = viewModel::addOttCustomStream,
+                    onDeleteCustomStream = viewModel::deleteOttCustomStream,
+                    onShowToast = viewModel::showToast
                 )
             }
         }

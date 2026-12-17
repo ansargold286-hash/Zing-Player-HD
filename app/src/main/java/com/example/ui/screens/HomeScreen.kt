@@ -52,6 +52,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -134,6 +135,9 @@ import com.example.model.ZingTvBroadcastSnapshot
 import com.example.model.ZingTvScheduledSlot
 import com.example.model.ZingTvScheduler
 import com.example.model.formatDurationClock
+import com.example.ott.OttAppId
+import com.example.ott.OttAppInstallState
+import com.example.ott.OttAppManager
 import java.util.TimeZone
 import com.example.ui.ActiveDownloadItem
 import com.example.ui.CompletedDownloadItem
@@ -188,6 +192,8 @@ fun HomeScreen(
     onOpenShorts: () -> Unit,
     onOpenZingTv: () -> Unit = {},
     onOpenZingKids: () -> Unit = {},
+    onOpenOttApp: (OttAppId) -> Unit = {},
+    onRefreshOttInstallStates: () -> Unit = {},
     onOpenHomeCategory: (HomeVideoCategory) -> Unit,
     onCloseHomeCategory: () -> Unit,
     onOpenFolder: (String) -> Unit,
@@ -347,6 +353,7 @@ fun HomeScreen(
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (uiState.prefsLoaded) {
+            onRefreshOttInstallStates()
             onSyncDeviceVideos()
             onCheckUpdatesIfDue()
         }
@@ -516,6 +523,7 @@ fun HomeScreen(
                                     zingKidsSnapshot = uiState.zingKidsSnapshot,
                                     zingKidsSeriesName = uiState.zingKidsSeriesName,
                                     zingKidsIsLoading = uiState.zingKidsIsLoading,
+                                    ottAppInstallStates = uiState.ottAppInstallStates,
                                     selectedCategory = uiState.selectedHomeCategory,
                                     selectedVideoIds = uiState.selectedVideoIds,
                                     sliderCardWidth = sliderCardWidth,
@@ -527,6 +535,7 @@ fun HomeScreen(
                                     remoteUiState = remoteUiState,
                                     onOpenZingTv = onOpenZingTv,
                                     onOpenZingKids = onOpenZingKids,
+                                    onOpenOttApp = onOpenOttApp,
                                     onOpenCategory = onOpenHomeCategory,
                                     onCloseCategory = onCloseHomeCategory,
                                     onOpenVideo = handleCardTap,
@@ -1486,6 +1495,7 @@ private fun HomeTabContent(
     zingKidsSnapshot: ZingTvBroadcastSnapshot?,
     zingKidsSeriesName: String?,
     zingKidsIsLoading: Boolean,
+    ottAppInstallStates: Map<OttAppId, OttAppInstallState> = emptyMap(),
     selectedCategory: HomeVideoCategory?,
     selectedVideoIds: Set<String>,
     sliderCardWidth: Dp,
@@ -1497,6 +1507,7 @@ private fun HomeTabContent(
     remoteUiState: RemoteControlUiState = RemoteControlUiState(),
     onOpenZingTv: () -> Unit,
     onOpenZingKids: () -> Unit,
+    onOpenOttApp: (OttAppId) -> Unit = {},
     onOpenCategory: (HomeVideoCategory) -> Unit,
     onCloseCategory: () -> Unit,
     onOpenVideo: (VideoItem) -> Unit,
@@ -1585,7 +1596,7 @@ private fun HomeTabContent(
         state = listState,
         modifier = modifier.testTag("home_lazy_column"),
         contentPadding = PaddingValues(top = 4.dp, bottom = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (!isSearching) {
             item(key = "home_hero_banner", contentType = "banner") {
@@ -1620,6 +1631,22 @@ private fun HomeTabContent(
                     isZingKidsFocused = isZingKidsFocused,
                     onOpenZingTv = onOpenZingTv,
                     onOpenZingKids = onOpenZingKids
+                )
+            }
+
+            item(key = "home_ott_apps_section", contentType = "ott_apps_section") {
+                val isAryPlusFocused = remoteUiState.isRemoteModeActive &&
+                    remoteUiState.isFocusInPageContent &&
+                    remoteUiState.pageFocusIndex == 2
+                val isTamashaFocused = remoteUiState.isRemoteModeActive &&
+                    remoteUiState.isFocusInPageContent &&
+                    remoteUiState.pageFocusIndex == 3
+                OttAppsCategorySection(
+                    installStates = ottAppInstallStates,
+                    cardWidth = (sliderCardWidth * 0.46f).coerceIn(138.dp, 204.dp),
+                    isAryPlusFocused = isAryPlusFocused,
+                    isTamashaFocused = isTamashaFocused,
+                    onOpenOttApp = onOpenOttApp
                 )
             }
         }
@@ -2081,7 +2108,7 @@ private fun HeroPromoBanner(onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(88.dp)
+            .height(68.dp)
             .shadow(14.dp, RoundedCornerShape(16.dp), ambientColor = BannerBlue, spotColor = BannerBlue)
             .clip(RoundedCornerShape(16.dp))
             .border(1.dp, Color(0x5938BDF8), RoundedCornerShape(16.dp))
@@ -2111,10 +2138,10 @@ private fun HeroPromoBanner(onClick: () -> Unit) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ZingLogoMark(size = 38.dp)
+            ZingLogoMark(size = 34.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column {
                 Row(
@@ -2345,9 +2372,9 @@ private fun LiveTvChannelCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
+                .height(34.dp)
                 .background(Brush.horizontalGradient(colors = stageGradient))
-                .padding(horizontal = 8.dp, vertical = 3.dp),
+                .padding(horizontal = 8.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center
         ) {
             Image(
@@ -2356,7 +2383,7 @@ private fun LiveTvChannelCard(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(34.dp)
+                    .height(28.dp)
             )
 
             Box(
@@ -2426,6 +2453,225 @@ private fun LiveTvChannelCard(
                     modifier = Modifier.size(12.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun OttAppsCategorySection(
+    installStates: Map<OttAppId, OttAppInstallState>,
+    cardWidth: Dp,
+    isAryPlusFocused: Boolean,
+    isTamashaFocused: Boolean,
+    onOpenOttApp: (OttAppId) -> Unit
+) {
+    val rowState = rememberLazyListState()
+    val parentBusy = LocalIsScrollBusy.current
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val tileWidth = cardWidth.coerceAtLeast(156.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_ott_apps_section"),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height((20f * fontScale).dp)
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Apps,
+                    contentDescription = null,
+                    tint = CyanAccent,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = stringResource(R.string.section_ott_apps),
+                    fontFamily = OutfitFontFamily,
+                    fontSize = 14.5.sp,
+                    lineHeight = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextWhite,
+                    modifier = Modifier.testTag("home_ott_apps_header")
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CardSlate)
+                    .border(1.dp, SubtleStroke, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 7.dp, vertical = 1.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.ott_apps_count_badge),
+                    color = CyanAccent,
+                    fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        CompositionLocalProvider(
+            LocalIsScrollBusy provides { parentBusy() || rowState.isScrollInProgress }
+        ) {
+            LazyRow(
+                state = rowState,
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_ott_apps_row")
+            ) {
+                items(
+                    items = OttAppManager.APPS,
+                    key = { "ott_app_${it.id.routeKey}" },
+                    contentType = { "ott_app_card" }
+                ) { spec ->
+                    val installState = installStates[spec.id]
+                    val isInstalledOnDevice = installState?.isInstalledOnDevice == true
+                    val isRemoteFocused = when (spec.id) {
+                        OttAppId.ARY_PLUS -> isAryPlusFocused
+                        OttAppId.TAMASHA -> isTamashaFocused
+                    }
+                    OttAppCard(
+                        title = spec.title,
+                        subtitle = if (isInstalledOnDevice) {
+                            "Installed • Launch app"
+                        } else {
+                            "Stream & App"
+                        },
+                        badgeLabel = if (isInstalledOnDevice) {
+                            stringResource(R.string.ott_status_installed)
+                        } else {
+                            "APP"
+                        },
+                        badgeColor = if (isInstalledOnDevice) Color(0xFF059669) else Color(spec.badgeBgArgb),
+                        badgeTextColor = Color(spec.badgeTextArgb),
+                        iconResId = spec.iconResId,
+                        stageGradient = listOf(Color(spec.accentStartArgb), Color(spec.accentEndArgb), Color(0xFF10132A)),
+                        cardWidth = tileWidth,
+                        isRemoteFocused = isRemoteFocused,
+                        cardTestTag = "home_ott_${spec.id.routeKey}_box",
+                        onClick = { onOpenOttApp(spec.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OttAppCard(
+    title: String,
+    subtitle: String,
+    badgeLabel: String,
+    badgeColor: Color,
+    badgeTextColor: Color,
+    iconResId: Int,
+    stageGradient: List<Color>,
+    cardWidth: Dp,
+    isRemoteFocused: Boolean,
+    cardTestTag: String,
+    onClick: () -> Unit
+) {
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)
+    Row(
+        modifier = Modifier
+            .width(cardWidth)
+            .height((48f * fontScale).dp)
+            .minimumInteractiveComponentSize()
+            .shadow(6.dp, RoundedCornerShape(13.dp), ambientColor = BannerViolet, spotColor = BannerBlue)
+            .clip(RoundedCornerShape(13.dp))
+            .background(Brush.horizontalGradient(colors = stageGradient))
+            .border(
+                width = if (isRemoteFocused) 2.5.dp else 1.dp,
+                color = if (isRemoteFocused) CyanAccent else CyanAccent.copy(alpha = 0.48f),
+                shape = RoundedCornerShape(13.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag(cardTestTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Image(
+            painter = painterResource(id = iconResId),
+            contentDescription = title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(9.dp))
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = title,
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp,
+                    lineHeight = 14.sp,
+                    color = TextWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(badgeColor)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        color = badgeTextColor,
+                        fontSize = 7.sp,
+                        lineHeight = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Text(
+                text = subtitle,
+                color = Color.White.copy(alpha = 0.78f),
+                fontSize = 9.5.sp,
+                lineHeight = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(IndigoCore, VioletBright))),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.PlayArrow,
+                contentDescription = "Open $title",
+                tint = TextWhite,
+                modifier = Modifier.size(12.dp)
+            )
         }
     }
 }
